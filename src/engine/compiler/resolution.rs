@@ -1140,14 +1140,7 @@ fn resolve_import_meta(tree: &mut HirTree, consuming_function: FunctionId) -> Re
 fn function_or_ancestor_has_direct_eval(tree: &HirTree, mut function_id: FunctionId) -> bool {
     loop {
         let f = tree.func(function_id);
-        if f.blocks.iter().any(|b| {
-            b.ops.iter().any(|o| {
-                matches!(
-                    o.op,
-                    HirOp::EvalCall { .. } | HirOp::EvalCallSpread { .. }
-                )
-            })
-        }) {
+        if f.has_direct_eval {
             return true;
         }
         let Some(parent) = f.parent else {

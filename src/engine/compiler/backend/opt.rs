@@ -40,6 +40,12 @@ pub(super) struct ObjectLitPlan {
 pub(super) struct LoweringPlan {
     /// Total uses of each `VReg` across reachable blocks.
     pub(super) use_count: Vec<u32>,
+    /// Whether each `VReg` is used in a block other than its defining block.
+    pub(super) used_outside_def_block: Vec<bool>,
+    /// Starting flat op index for each `BlockId` in `skipped`.
+    pub(super) block_op_base: Vec<usize>,
+    /// Total ops across reachable blocks.
+    pub(super) total_ops: usize,
     /// Deferred pure/direct definition of a `VReg` (does not need a temp reg).
     pub(super) pure_def: Vec<Option<PureDef>>,
     /// Plain object literals keyed by `(BlockId, new_obj_op_idx)`.
@@ -50,18 +56,16 @@ pub(super) struct LoweringPlan {
     pub(super) literal_finishes: FxHashMap<(BlockId, usize), usize>,
     /// Slot count hint for non-plain `NewObject` ops.
     pub(super) object_slot_hints: FxHashMap<(BlockId, usize), u32>,
-    /// Ops to skip completely (consumed by fusion: `ConcatN`, fused `Compare`/
-    /// `IsUndefinedOrNull`, dead `ToNumeric` before `Inc`/`Dec`, elided `SetName`).
-    pub(super) skipped_ops: FxHashSet<(BlockId, usize)>,
+    /// Flat per-op skip table (`block_op_base[bb] + ii`) for fused/elided ops.
+    skipped: Vec<bool>,
     /// Root `Add` op of a `ConcatN` chain -> ordered operand `VReg`s (len >= 3).
     pub(super) concat_chains: FxHashMap<(BlockId, usize), Vec<VReg>>,
     /// Fused `ToNumeric` -> `Inc`/`Dec`: maps `Inc`/`Dec` op to the original `src` of `ToNumeric`.
     pub(super) inc_dec_bypass: FxHashMap<(BlockId, usize), VReg>,
     /// Fused `Branch` in block -> index of the producing `Compare` or `IsUndefinedOrNull` op.
     pub(super) fused_branches: FxHashMap<BlockId, usize>,
-    /// Local retargeting: maps an op producing a single-use `VReg` directly to
-    /// the uncaptured local/arg it is immediately stored into (so we emit the
-    /// op straight into that local register and skip the `PutLocal`/`PutArg`).
+    /// Local retargeting: maps an op producing a `VReg` directly to the
+    /// uncaptured local/arg it is immediately stored into.
     pub(super) direct_store_target: FxHashMap<(BlockId, usize), DirectStoreTarget>,
     /// `(BlockId, op_idx)` of `Inc` followed by `GetElem` using it as index -> hint `IncGetElem`.
     pub(super) inc_get_elem_sites: FxHashSet<(BlockId, usize)>,
@@ -74,6 +78,17 @@ pub(super) enum DirectStoreTarget {
 }
 
 impl LoweringPlan {
+    #[inline]
+    pub(super) fn is_skipped(&self, bb: BlockId, ii: usize) -> bool {
+        self.skipped[self.block_op_base[bb.index()] + ii]
+    }
+
+    #[inline]
+    fn mark_skipped(&mut self, bb: BlockId, ii: usize) {
+        let idx = self.block_op_base[bb.index()] + ii;
+        self.skipped[idx] = true;
+    }
+
     pub(super) fn build(
         function: &HirFunction,
         rpo: &[BlockId],
@@ -84,9 +99,19 @@ impl LoweringPlan {
         allow_concat: bool,
     ) -> Self {
         let nv = function.next_vreg as usize;
+        let mut block_op_base = vec![0usize; function.blocks.len()];
+        let mut total_ops = 0usize;
+        for &bb in rpo {
+            block_op_base[bb.index()] = total_ops;
+            total_ops += function.blocks[bb.index()].ops.len();
+        }
         let mut plan = Self {
             use_count: vec![0; nv],
+            used_outside_def_block: vec![false; nv],
+            block_op_base,
+            total_ops,
             pure_def: vec![None; nv],
+            skipped: vec![false; total_ops],
             ..Self::default()
         };
 
@@ -110,7 +135,6 @@ impl LoweringPlan {
         // Track block-local uses & last use index to validate direct local/arg aliases.
         let mut def_block = vec![BlockId::NONE; nv];
         let mut def_op = vec![usize::MAX; nv];
-        let mut used_outside_def_block = vec![false; nv];
         let mut last_use_in_block = vec![usize::MAX; nv];
 
         for &bb in rpo {
@@ -134,7 +158,7 @@ impl LoweringPlan {
             for (ii, insn) in block.ops.iter().enumerate() {
                 insn.op.for_each_use(&function.arg_pool, &function.cold, |v| {
                     if def_block[v.index()] != bb {
-                        used_outside_def_block[v.index()] = true;
+                        plan.used_outside_def_block[v.index()] = true;
                     } else {
                         last_use_in_block[v.index()] = ii;
                     }
@@ -143,7 +167,7 @@ impl LoweringPlan {
             let term_pos = block.ops.len();
             block.term.for_each_use(&function.arg_pool, |v| {
                 if def_block[v.index()] != bb {
-                    used_outside_def_block[v.index()] = true;
+                    plan.used_outside_def_block[v.index()] = true;
                 } else {
                     last_use_in_block[v.index()] = term_pos;
                 }
@@ -212,21 +236,18 @@ impl LoweringPlan {
                         check: false,
                     } if insn.dst.is_some()
                         && !captured_locals[usize::from(local)]
-                        && !used_outside_def_block[insn.dst.index()] =>
+                        && !plan.used_outside_def_block[insn.dst.index()] =>
                     {
                         let last_use = last_use_in_block[insn.dst.index()];
                         let next_write = last_local_write[usize::from(local)];
                         if last_use == usize::MAX || next_write >= last_use {
-                            // Also ensure if next_write == last_use, the write IS the consumer
-                            // (Wait: `PutLocal { local, val }` reads `val` before writing `local`,
-                            // so `next_write >= last_use` is safe!).
                             plan.pure_def[insn.dst.index()] = Some(PureDef::DirectLocal(local));
                         }
                     }
                     HirOp::GetArg(arg)
                         if insn.dst.is_some()
                             && !captured_args[usize::from(arg)]
-                            && !used_outside_def_block[insn.dst.index()] =>
+                            && !plan.used_outside_def_block[insn.dst.index()] =>
                     {
                         let last_use = last_use_in_block[insn.dst.index()];
                         let next_write = last_arg_write[usize::from(arg)];
@@ -248,7 +269,7 @@ impl LoweringPlan {
                         && let HirOp::MakeClosure(child_const) = ops[def_i].op
                         && named_children.get(child_const as usize) == Some(&true)
                     {
-                        plan.skipped_ops.insert((bb, ii));
+                        plan.mark_skipped(bb, ii);
                     }
                 }
             }
@@ -270,21 +291,28 @@ impl LoweringPlan {
                             src: orig,
                         } = ops[def_i].op
                     {
-                        plan.skipped_ops.insert((bb, def_i));
+                        plan.mark_skipped(bb, def_i);
                         plan.inc_dec_bypass.insert((bb, ii), orig);
                     }
                 }
             }
 
             // 3d. Static object literals (`NewObjectLit` / `InitField` / `FinishObjectLit`).
+            //     Bound scan strictly by `last_use_in_block[obj]` so unused literals
+            //     or large single-block scripts never go quadratic!
             for (ii, insn) in ops.iter().enumerate() {
                 if let HirOp::NewObject(0) = insn.op
                     && insn.dst.is_some()
                 {
                     let obj = insn.dst;
+                    let last_use = last_use_in_block[obj.index()];
+                    if last_use == usize::MAX || last_use <= ii {
+                        continue;
+                    }
+                    let scan_end = (last_use + 1).min(ops.len());
                     let mut fields: Vec<(usize, u32)> = Vec::new();
                     let mut eligible = true;
-                    for (jj, next) in ops.iter().enumerate().skip(ii + 1) {
+                    for (jj, next) in ops[..scan_end].iter().enumerate().skip(ii + 1) {
                         match next.op {
                             HirOp::DefineField {
                                 obj: target,
@@ -368,6 +396,7 @@ impl LoweringPlan {
 
             // 3e. `ConcatN` chains.
             if allow_concat {
+                let bb_base = plan.block_op_base[bb.index()];
                 let is_string_const = |v: VReg| -> bool {
                     matches!(
                         plan.pure_def[v.index()],
@@ -407,7 +436,7 @@ impl LoweringPlan {
                         lhs,
                         rhs,
                     } = ops[ii].op
-                        && !plan.skipped_ops.contains(&(bb, ii))
+                        && !plan.skipped[bb_base + ii]
                         && (is_string_const(lhs) || is_string_const(rhs))
                     {
                         let mut operands = vec![lhs, rhs];
@@ -436,7 +465,7 @@ impl LoweringPlan {
                                 && n_lhs == cur_dst
                                 && is_plain_prim_const(n_rhs)
                             {
-                                plan.skipped_ops.insert((bb, cur_idx));
+                                plan.skipped[bb_base + cur_idx] = true;
                                 operands.push(n_rhs);
                                 cur_idx = next_idx;
                                 cur_dst = ops[next_idx].dst;
@@ -485,7 +514,7 @@ impl LoweringPlan {
                     )
                 {
                     plan.fused_branches.insert(bb, def_i);
-                    plan.skipped_ops.insert((bb, def_i));
+                    plan.mark_skipped(bb, def_i);
                 }
             }
 
@@ -494,7 +523,7 @@ impl LoweringPlan {
             //     Also handles multi-use `v` (e.g. `a[++k]`) when `v` stays within `bb` and
             //     the target binding is not overwritten before `last_use_in_block[v]`.
             for ii in 1..ops.len() {
-                if plan.skipped_ops.contains(&(bb, ii)) {
+                if plan.is_skipped(bb, ii) {
                     continue;
                 }
                 let target_and_val = match ops[ii].op {
@@ -522,13 +551,13 @@ impl LoweringPlan {
                 let prod_i = def_op[val.index()];
                 if prod_i == usize::MAX
                     || prod_i + 1 != ii
-                    || plan.skipped_ops.contains(&(bb, prod_i))
+                    || plan.is_skipped(bb, prod_i)
                 {
                     continue;
                 }
                 let multi_use = plan.use_count[val.index()] > 1;
                 if multi_use {
-                    if used_outside_def_block[val.index()] {
+                    if plan.used_outside_def_block[val.index()] {
                         continue;
                     }
                     let last_use = last_use_in_block[val.index()];
@@ -576,7 +605,7 @@ impl LoweringPlan {
                     && !plan.direct_store_target.contains_key(&(bb, prod_i))
                 {
                     plan.direct_store_target.insert((bb, prod_i), target);
-                    plan.skipped_ops.insert((bb, ii));
+                    plan.mark_skipped(bb, ii);
                     if multi_use {
                         plan.pure_def[val.index()] = Some(match target {
                             DirectStoreTarget::Local(loc) => PureDef::DirectLocal(loc),
@@ -588,7 +617,7 @@ impl LoweringPlan {
 
             // 3h. `IncGetElem` hint: `Inc` (direct into local or temp) immediately followed by `GetElem { key }`.
             for ii in 0..ops.len().saturating_sub(1) {
-                if plan.skipped_ops.contains(&(bb, ii)) {
+                if plan.is_skipped(bb, ii) {
                     continue;
                 }
                 if !matches!(ops[ii].op, HirOp::Unary { op: UnaryOp::Inc, .. }) {
@@ -597,7 +626,7 @@ impl LoweringPlan {
                 // Find the next non-skipped, non-pure-deferred op.
                 let mut next = ii + 1;
                 while next < ops.len()
-                    && (plan.skipped_ops.contains(&(bb, next))
+                    && (plan.is_skipped(bb, next)
                         || (ops[next].dst.is_some()
                             && plan.pure_def[ops[next].dst.index()].is_some()
                             && !plan.direct_store_target.contains_key(&(bb, next))))

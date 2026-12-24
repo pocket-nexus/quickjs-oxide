@@ -337,6 +337,7 @@ pub(in crate::engine::compiler) struct HirFunction {
     pub(in crate::engine::compiler) this_local: Option<u16>,
     pub(in crate::engine::compiler) new_target_local: Option<u16>,
     pub(in crate::engine::compiler) needs_home_object: bool,
+    pub(in crate::engine::compiler) has_direct_eval: bool,
 
     pub(in crate::engine::compiler) parameters: Vec<Option<NameId>>,
     pub(in crate::engine::compiler) parameter_names: Vec<NameId>,
@@ -529,6 +530,7 @@ impl HirFunction {
             closure_variables: Vec::new(),
             closure_index: None,
             strict: options.strict,
+            has_direct_eval: false,
             local_info: Vec::new(),
         };
         for (index, name) in function.parameters.clone().into_iter().enumerate() {
@@ -840,20 +842,26 @@ impl HirFunction {
         }
     }
 
-    /// Release spare growth capacity once parsing completes.
+    /// Release spare growth capacity once parsing completes (only when waste is significant).
     pub(in crate::engine::compiler) fn release_growth(&mut self) {
+        let trim = |len: usize, cap: usize| cap > len.saturating_mul(2) + 32;
         for block in &mut self.blocks {
-            block.params.shrink_to_fit();
-            block.ops.shrink_to_fit();
+            if trim(block.params.len(), block.params.capacity()) {
+                block.params.shrink_to_fit();
+            }
+            if trim(block.ops.len(), block.ops.capacity()) {
+                block.ops.shrink_to_fit();
+            }
         }
-        self.blocks.shrink_to_fit();
-        self.regions.shrink_to_fit();
-        self.arg_pool.shrink_to_fit();
-        self.cold.shrink_to_fit();
-        self.constants.shrink_to_fit();
-        self.bindings.shrink_to_fit();
-        self.scopes.shrink_to_fit();
-        self.locals.shrink_to_fit();
+        if trim(self.blocks.len(), self.blocks.capacity()) {
+            self.blocks.shrink_to_fit();
+        }
+        if trim(self.arg_pool.len(), self.arg_pool.capacity()) {
+            self.arg_pool.shrink_to_fit();
+        }
+        if trim(self.constants.len(), self.constants.capacity()) {
+            self.constants.shrink_to_fit();
+        }
     }
 
     /// Compute reverse-postorder of blocks reachable from `BlockId::ENTRY`,

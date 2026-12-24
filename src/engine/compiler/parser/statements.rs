@@ -501,6 +501,7 @@ impl<'source> Parser<'source> {
         }
 
         let outer_region = self.current_region();
+        let try_start_block = self.current_ir().hir.blocks.len();
         let catch_bb = self.alloc_block_in(outer_region);
         let exc_val = self.current_ir_mut().hir.add_block_param(catch_bb);
         let try_region = self.current_ir_mut().hir.push_region(
@@ -509,7 +510,7 @@ impl<'source> Parser<'source> {
             None,
         );
         let fin_bb = self.alloc_block_in(outer_region);
-        let fin_ret_var = self.current_ir_mut().hir.alloc_ret_var()?;
+        let (fin_ret_var, fin_ret_fresh) = self.acquire_ret_var()?;
         let after_bb = self.alloc_block_in(outer_region);
 
         let try_bb = self.alloc_block_in(try_region);
@@ -753,10 +754,12 @@ impl<'source> Parser<'source> {
                 return Err(Error::internal("finally body control is malformed"));
             }
             self.terminate(HirTerminator::Ret { ret_var: fin_ret_var }, None);
+            self.release_ret_var(fin_ret_var, true, fin_ret_fresh);
         } else {
-            // No `finally` clause: rewrite every `Gosub(fin_bb)` to `Goto(ret_block)`
-            // directly so `try..catch` pays zero `Gosub`/`Ret` overhead.
-            for block in &mut self.current_ir_mut().hir.blocks {
+            // No `finally` clause: rewrite every `Gosub(fin_bb)` inside THIS try
+            // statement (`try_start_block..`) to `Goto(ret_block)` directly so
+            // `try..catch` pays zero `Gosub`/`Ret` overhead and stays O(try_size).
+            for block in &mut self.current_ir_mut().hir.blocks[try_start_block..] {
                 if let HirTerminator::Gosub {
                     target, ret_block, ..
                 } = block.term
@@ -769,6 +772,7 @@ impl<'source> Parser<'source> {
                 }
             }
             self.terminate(HirTerminator::Unreachable, None);
+            self.release_ret_var(fin_ret_var, false, fin_ret_fresh);
         }
 
         self.switch_to_block(after_bb);

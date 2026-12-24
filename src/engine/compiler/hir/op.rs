@@ -1063,16 +1063,6 @@ impl HirColdOps {
         self.unresolved_idents = Vec::new();
         self.unresolved_privates = Vec::new();
     }
-
-    pub(in crate::engine::compiler) fn shrink_to_fit(&mut self) {
-        self.spans.shrink_to_fit();
-        self.method_defs.shrink_to_fit();
-        self.method_defs_computed.shrink_to_fit();
-        self.class_defs.shrink_to_fit();
-        self.super_puts.shrink_to_fit();
-        self.unresolved_idents.shrink_to_fit();
-        self.unresolved_privates.shrink_to_fit();
-    }
 }
 
 #[cfg(test)]

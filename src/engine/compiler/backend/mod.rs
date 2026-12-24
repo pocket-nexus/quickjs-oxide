@@ -325,6 +325,7 @@ fn lower_tree_node(
     // 1. Inspect this function and its direct children while both are still in `tree`.
     let (
         prefix,
+        flags_scan,
         captured_arguments,
         captured_locals,
         child_parent_locals,
@@ -332,13 +333,13 @@ fn lower_tree_node(
         named_children,
     ) = {
         let func = tree.func(func_id);
-        let has_new_target = func_uses_new_target(func);
+        let flags_scan = scan_func_op_flags(func);
         let prefix = FrameLayout::prefix(
             func.parameters.len() as u32,
             func.locals.len() as u32,
             u32::from(func.iter_vars),
             u32::from(func.ret_vars),
-            has_new_target,
+            flags_scan.has_new_target,
         )
         .map_err(LowerError::unsupported)?;
 
@@ -376,11 +377,7 @@ fn lower_tree_node(
             }
         }
         // Mapped `arguments` aliases all formal parameters via cells.
-        if func.blocks.iter().any(|b| {
-            b.ops
-                .iter()
-                .any(|i| matches!(i.op, HirOp::Arguments { mapped: true }))
-        }) {
+        if flags_scan.has_mapped_arguments {
             captured_arguments.fill(true);
         }
 
@@ -393,6 +390,7 @@ fn lower_tree_node(
 
         (
             prefix,
+            flags_scan,
             captured_arguments,
             captured_locals,
             child_parent_locals,
@@ -429,6 +427,7 @@ fn lower_tree_node(
         source_index,
         cache,
         prefix,
+        flags_scan,
         parent_summary,
         captured_arguments,
         captured_locals,
@@ -448,44 +447,49 @@ fn lower_tree_node(
     Ok(id)
 }
 
-fn func_uses_new_target(function: &HirFunction) -> bool {
-    function.blocks.iter().any(|b| {
-        b.ops.iter().any(|i| {
-            matches!(
-                i.op,
-                HirOp::NewTarget | HirOp::CheckCtor | HirOp::InitDerived
-            )
-        })
-    })
+#[derive(Clone, Copy, Default)]
+struct FuncOpFlags {
+    has_new_target: bool,
+    has_mapped_arguments: bool,
+    has_arguments_or_rest: bool,
+    has_pseudo_ops: bool,
+    has_check_ctor: bool,
 }
 
-fn func_has_arguments_or_rest(function: &HirFunction) -> bool {
-    function.blocks.iter().any(|b| {
-        b.ops.iter().any(|i| {
-            matches!(
-                i.op,
-                HirOp::Arguments { .. } | HirOp::Rest(_) | HirOp::InitDerived
-            )
-        })
-    })
-}
-
-fn func_has_pseudo_ops(function: &HirFunction) -> bool {
-    function.blocks.iter().any(|b| {
-        b.ops.iter().any(|i| {
-            matches!(
-                i.op,
-                HirOp::This | HirOp::NewTarget | HirOp::ActiveFunction | HirOp::HomeObject
-            )
-        })
-    })
-}
-
-fn func_has_check_ctor(function: &HirFunction) -> bool {
-    function
-        .blocks
-        .iter()
-        .any(|b| b.ops.iter().any(|i| matches!(i.op, HirOp::CheckCtor)))
+fn scan_func_op_flags(function: &HirFunction) -> FuncOpFlags {
+    let mut f = FuncOpFlags::default();
+    for b in &function.blocks {
+        for i in &b.ops {
+            match i.op {
+                HirOp::NewTarget => {
+                    f.has_new_target = true;
+                    f.has_pseudo_ops = true;
+                }
+                HirOp::CheckCtor => {
+                    f.has_new_target = true;
+                    f.has_check_ctor = true;
+                }
+                HirOp::InitDerived => {
+                    f.has_new_target = true;
+                    f.has_arguments_or_rest = true;
+                }
+                HirOp::Arguments { mapped } => {
+                    f.has_arguments_or_rest = true;
+                    if mapped {
+                        f.has_mapped_arguments = true;
+                    }
+                }
+                HirOp::Rest(_) => {
+                    f.has_arguments_or_rest = true;
+                }
+                HirOp::This | HirOp::ActiveFunction | HirOp::HomeObject => {
+                    f.has_pseudo_ops = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    f
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,6 +501,7 @@ fn lower_single_function(
     source_index: Option<&QuickJsSourceIndex<'_>>,
     cache: &mut TreeCache,
     prefix: FrameLayout,
+    flags_scan: FuncOpFlags,
     parent_summary: Option<&ParentCaptureSummary>,
     captured_arguments: Vec<bool>,
     captured_locals: Vec<bool>,
@@ -544,7 +549,7 @@ fn lower_single_function(
     );
     lowerer.prologue()?;
     lowerer.emit_blocks()?;
-    lowerer.finish(parent_summary, children)
+    lowerer.finish(parent_summary, children, flags_scan)
 }
 
 const NO_SLOT: u32 = u32::MAX;
@@ -572,6 +577,8 @@ struct HirLowerer<'a, 'c> {
     block_pc: Vec<Option<u32>>,
     /// Forward/backward jumps to patch: `(insn_pc, target_block)`.
     fixups: Vec<(u32, BlockId)>,
+    /// Target block of a block's initial compare-jump (for O(1) back-edge inversion).
+    block_head_exit: Vec<BlockId>,
     /// Emitted PC -> `(source_byte_offset, active_region)`.
     origin_sites: Vec<u32>,
     origin_regions: Vec<RegionId>,
@@ -652,6 +659,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             builder: CodeBuilder::with_capacity(est_insns.max(8)),
             block_pc: vec![None; function.blocks.len()],
             fixups: Vec::new(),
+            block_head_exit: vec![BlockId::NONE; function.blocks.len()],
             origin_sites: Vec::with_capacity(est_insns.max(8)),
             origin_regions: Vec::with_capacity(est_insns.max(8)),
             current_site: function.source.definition.get(),
@@ -1038,6 +1046,28 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             self.load_pure_into(dst, pure)?;
         }
         Ok(())
+    }
+
+    /// Whether edge moves for `args` into `target`'s block parameters are a no-op
+    /// (every live param already holds its incoming arg in the same register).
+    fn edge_moves_are_noop(&self, target: BlockId, args: VRegRange) -> bool {
+        if args.is_empty() {
+            return true;
+        }
+        let params = &self.function.blocks[target.index()].params;
+        let arg_slice =
+            &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+        for (&param, &arg) in params.iter().zip(arg_slice.iter()) {
+            let slot = self.alloc.vreg_slot[param.index()];
+            if slot == NO_LOC {
+                continue;
+            }
+            let dst = self.alloc.layout.temp(slot);
+            if self.vreg_direct_loc(arg) != Some(dst) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Emit edge moves for `args` into `target`'s block parameters.
@@ -1475,14 +1505,14 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 if insn.site != HirInsn::NO_SITE {
                     self.current_site = insn.site;
                 }
-                if self.plan.skipped_ops.contains(&(bb, ii)) {
+                if self.plan.is_skipped(bb, ii) {
                     continue;
                 }
                 self.emit_op(bb, ii, insn)?;
             }
 
             self.next_scratch = 0;
-            self.current_scratch_base = self.alloc.num_temps.saturating_sub(1);
+            self.current_scratch_base = self.alloc.num_temps;
             let term_site = self.function.blocks[bb.index()].term_site;
             if term_site != HirInsn::NO_SITE {
                 self.current_site = term_site;
@@ -1498,7 +1528,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         // or were direct-retargeted into a local/arg (e.g. multi-use `a[++k]`).
         if insn.dst.is_some()
             && self.plan.pure_def[insn.dst.index()].is_some()
-            && !self.plan.direct_store_target.contains_key(&(bb, ii))
+            && (self.plan.direct_store_target.is_empty()
+                || !self.plan.direct_store_target.contains_key(&(bb, ii)))
             && !matches!(insn.op, HirOp::GetLocal { check: true, .. })
         {
             return Ok(());
@@ -1507,13 +1538,16 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         if insn.dst.is_some()
             && self.plan.use_count[insn.dst.index()] == 0
             && insn.op.effects().is_pure()
-            && !self.plan.direct_store_target.contains_key(&(bb, ii))
+            && (self.plan.direct_store_target.is_empty()
+                || !self.plan.direct_store_target.contains_key(&(bb, ii)))
         {
             return Ok(());
         }
 
         // ConcatN chain root?
-        if let Some(operands) = self.plan.concat_chains.get(&(bb, ii)).cloned() {
+        if !self.plan.concat_chains.is_empty()
+            && let Some(operands) = self.plan.concat_chains.get(&(bb, ii)).cloned()
+        {
             return self.emit_concat_n(bb, ii, insn.dst, &operands);
         }
 
@@ -2773,21 +2807,31 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 else_args,
             } => {
                 // Fused compare / nullish branch?
-                if let Some(&fused_i) = self.plan.fused_branches.get(&bb) {
+                if !self.plan.fused_branches.is_empty()
+                    && let Some(&fused_i) = self.plan.fused_branches.get(&bb)
+                {
                     let insn = self.function.blocks[bb.index()].ops[fused_i];
                     if insn.site != HirInsn::NO_SITE {
                         self.current_site = insn.site;
                     }
-                    return self.emit_fused_branch(insn.op, then_block, else_block, next_bb);
+                    return self.emit_fused_branch(bb, insn.op, then_block, else_block, next_bb);
                 }
 
                 let c = self.read_vreg(cond)?;
-                match (then_args.is_empty(), else_args.is_empty()) {
+                let then_noop = self.edge_moves_are_noop(then_block, then_args);
+                let else_noop = self.edge_moves_are_noop(else_block, else_args);
+                match (then_noop, else_noop) {
                     (true, true) => {
                         if next_bb == Some(then_block) {
-                            self.emit_jump(|b| b.a_jump(Opcode::JFalse, c, 0), else_block);
+                            let jpc = self.emit_jump(|b| b.a_jump(Opcode::JFalse, c, 0), else_block);
+                            if self.block_pc[bb.index()] == Some(jpc) {
+                                self.block_head_exit[bb.index()] = else_block;
+                            }
                         } else {
-                            self.emit_jump(|b| b.a_jump(Opcode::JTrue, c, 0), then_block);
+                            let jpc = self.emit_jump(|b| b.a_jump(Opcode::JTrue, c, 0), then_block);
+                            if self.block_pc[bb.index()] == Some(jpc) {
+                                self.block_head_exit[bb.index()] = then_block;
+                            }
                             if next_bb != Some(else_block) {
                                 self.emit_jump(|b| b.jump(Opcode::Jmp, 0), else_block);
                             }
@@ -2828,7 +2872,10 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 non_nullish_args,
             } => {
                 let v = self.read_vreg(val)?;
-                match (nullish_args.is_empty(), non_nullish_args.is_empty()) {
+                let nullish_noop = self.edge_moves_are_noop(nullish_block, nullish_args);
+                let non_nullish_noop =
+                    self.edge_moves_are_noop(non_nullish_block, non_nullish_args);
+                match (nullish_noop, non_nullish_noop) {
                     (true, true) => {
                         self.emit_jump(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0), nullish_block);
                         if next_bb != Some(non_nullish_block) {
@@ -2979,6 +3026,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
     fn emit_fused_branch(
         &mut self,
+        bb: BlockId,
         op: HirOp,
         then_block: BlockId,
         else_block: BlockId,
@@ -3012,15 +3060,18 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                     (Some(n), None) => (cmp_mirrored(op), rhs, Some(n)),
                     (None, None) => (op, lhs, None),
                 };
-                if let Some(n) = imm {
+                let jpc = if let Some(n) = imm {
                     let r = self.read_vreg(reg_v)?;
                     let jop = cmp_jump_op(cmp, taken_when, true);
-                    self.emit_jump(|b| b.a_short_jump(jop, r, n, 0), jump_target);
+                    self.emit_jump(|b| b.a_short_jump(jop, r, n, 0), jump_target)
                 } else {
                     let l = self.read_vreg(lhs)?;
                     let r = self.read_vreg(rhs)?;
                     let jop = cmp_jump_op(cmp, taken_when, false);
-                    self.emit_jump(|b| b.ab_jump(jop, l, r, 0), jump_target);
+                    self.emit_jump(|b| b.ab_jump(jop, l, r, 0), jump_target)
+                };
+                if self.block_pc[bb.index()] == Some(jpc) {
+                    self.block_head_exit[bb.index()] = jump_target;
                 }
                 if next_bb != Some(fall_target) {
                     self.emit_jump(|b| b.jump(Opcode::Jmp, 0), fall_target);
@@ -3035,6 +3086,10 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     /// instruction is a single compare-jump out of the loop (and same region,
     /// no block params), repeat the negated test jumping directly to `head + 1`.
     fn invert_back_edge(&mut self, from_bb: BlockId, target: BlockId, next_bb: Option<BlockId>) -> bool {
+        let exit = self.block_head_exit[target.index()];
+        if exit == BlockId::NONE {
+            return false;
+        }
         let Some(head) = self.block_pc[target.index()] else {
             return false;
         };
@@ -3048,9 +3103,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             return false;
         };
         let Some(negated) = negated_jump(test.op) else {
-            return false;
-        };
-        let Some(&(_, exit)) = self.fixups.iter().find(|&&(at, _)| at == head) else {
             return false;
         };
         // Only invert if the loop header is a single compare-jump whose fallthrough
@@ -3074,6 +3126,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         mut self,
         parent: Option<&ParentCaptureSummary>,
         children: Vec<CodeUnitId>,
+        flags_scan: FuncOpFlags,
     ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
         // 1. Patch all block jumps.
         for &(at, target) in &self.fixups {
@@ -3173,7 +3226,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                             let r = if self.alloc.layout.spill.is_some() {
                                 Self::r8(self.alloc.layout.temp_base + self.alloc.layout.temp_registers + 1)?
                             } else {
-                                let slot = self.alloc.num_temps.saturating_sub(1);
+                                let slot = self.alloc.num_temps;
                                 self.max_temp_used = self.max_temp_used.max(slot + 1);
                                 Self::r8(self.alloc.layout.temp_base + slot)?
                             };
@@ -3203,7 +3256,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         let parameter_count = u16::try_from(self.function.parameters.len())
             .map_err(|_| LowerError::unsupported("too many parameters"))?;
 
-        let class_constructor = func_has_check_ctor(self.function);
+        let class_constructor = flags_scan.has_check_ctor;
         let constructor_kind = if self.function.execution_kind != ExecutionKind::Normal {
             ConstructorKind::None
         } else if self.function.derived_class_constructor {
@@ -3251,7 +3304,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         if self.is_script && matches!(self.function.kind, FunctionKind::Eval(_)) {
             unit_flags |= flags::EVAL;
         }
-        if func_has_arguments_or_rest(self.function) {
+        if flags_scan.has_arguments_or_rest {
             unit_flags |= flags::ARGUMENTS;
         }
         if self.function.class_private_brand {
@@ -3267,7 +3320,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         let length = if self.function.rest_pattern_start == Some(0)
             && self.function.parameters.is_empty()
             && self.function.locals.is_empty()
-            && !func_has_pseudo_ops(self.function)
+            && !flags_scan.has_pseudo_ops
         {
             0
         } else {

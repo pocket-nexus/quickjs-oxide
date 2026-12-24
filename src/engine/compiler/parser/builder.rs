@@ -7,8 +7,8 @@ use super::context::{
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::hir::{
     BlockId, FunctionHirOptions, FunctionKind, FunctionSourceInfo, HirConstant, HirFunction,
-    HirInsn, HirOp, HirTerminator, IdentAccess, ParentLink, PrivateAccess, RegionId,
-    UnresolvedIdentOp, UnresolvedPrivateOp, VReg,
+    HirInsn, HirOp, HirTerminator, IdentAccess, IterVar, ParentLink, PrivateAccess, RegionId,
+    RetVar, UnresolvedIdentOp, UnresolvedPrivateOp, VReg,
 };
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::model::scope::ScopeId;
@@ -116,6 +116,48 @@ impl<'source> Parser<'source> {
         self.current_ir_mut().hir.alloc_block(region)
     }
 
+    /// Allocate or reuse a 3-slot iterator record variable (nesting-depth pooled).
+    pub(in crate::engine::compiler) fn acquire_iter_var(&mut self) -> Result<IterVar, Error> {
+        let f = self.current_ir_mut();
+        if let Some(iter) = f.context.free_iter_vars.pop() {
+            return Ok(iter);
+        }
+        f.hir.alloc_iter_var()
+    }
+
+    /// Return a finished iterator record variable to the function's reuse pool.
+    #[inline]
+    pub(in crate::engine::compiler) fn release_iter_var(&mut self, iter: IterVar) {
+        self.current_ir_mut().context.free_iter_vars.push(iter);
+    }
+
+    /// Allocate or reuse a `finally` return-PC variable (nesting-depth pooled).
+    /// Returns `(ret_var, was_freshly_allocated)`.
+    pub(in crate::engine::compiler) fn acquire_ret_var(&mut self) -> Result<(RetVar, bool), Error> {
+        let f = self.current_ir_mut();
+        if let Some(rv) = f.context.free_ret_vars.pop() {
+            return Ok((rv, false));
+        }
+        Ok((f.hir.alloc_ret_var()?, true))
+    }
+
+    /// Return a finished `finally` return-PC variable to the reuse pool (or pop
+    /// `hir.ret_vars` back when unused by a `try..catch` without `finally`).
+    #[inline]
+    pub(in crate::engine::compiler) fn release_ret_var(
+        &mut self,
+        rv: RetVar,
+        used: bool,
+        fresh: bool,
+    ) {
+        let f = self.current_ir_mut();
+        if !used && fresh && rv.0 + 1 == f.hir.ret_vars {
+            f.hir.ret_vars -= 1;
+        } else {
+            f.context.free_ret_vars.push(rv);
+        }
+    }
+
     /// Switch emission to `block` (and synchronize `current_region`).
     #[inline]
     pub(in crate::engine::compiler) fn switch_to_block(&mut self, block: BlockId) {
@@ -208,6 +250,9 @@ impl<'source> Parser<'source> {
         site: Option<SourceOffset>,
     ) -> (usize, VReg) {
         let f = self.current_ir_mut();
+        if matches!(op, HirOp::EvalCall { .. } | HirOp::EvalCallSpread { .. }) {
+            f.hir.has_direct_eval = true;
+        }
         let bb = f.context.current_block;
         let dst = f.hir.fresh_vreg();
         let idx = f.hir.blocks[bb.index()].ops.len();

@@ -252,6 +252,10 @@ impl BitSet {
 }
 
 /// Run exact CFG liveness + linear-scan register allocation over reachable blocks.
+///
+/// Only cross-block VRegs (`used_outside_def_block`) participate in CFG dataflow
+/// bitsets, keeping memory and compile time strictly linear even on multi-megabyte
+/// scripts with hundreds of thousands of temporaries.
 pub(super) fn allocate(
     function: &HirFunction,
     rpo: &[BlockId],
@@ -264,23 +268,24 @@ pub(super) fn allocate(
     // Assign linear positions to every block entry, op, and block exit in RPO order.
     let mut block_start_pos = vec![0u32; nblocks];
     let mut block_end_pos = vec![0u32; nblocks];
-    let mut block_op_base = vec![0usize; nblocks];
-    let mut total_ops = 0usize;
+    let mut in_rpo = vec![false; nblocks];
     let mut pos = 0u32;
     for &bb in rpo {
         let bi = bb.index();
+        in_rpo[bi] = true;
         block_start_pos[bi] = pos;
-        block_op_base[bi] = total_ops;
         let nops = function.blocks[bi].ops.len();
-        total_ops += nops;
         // +1 for block entry params, +nops for instructions, +1 for terminator.
         pos += 1 + (nops as u32) + 1;
         block_end_pos[bi] = pos - 1;
     }
+    let total_ops = plan.total_ops;
+    let block_op_base = plan.block_op_base.clone();
 
     // Check which VRegs actually need a temp slot:
-    // Pure constants and direct uncaptured local/arg reads never need a temp slot
-    // (consumers materialize/read them directly), NOR do skipped/unused/direct-stored ops.
+    // Pure constants and direct uncaptured local/arg reads never need a temp slot,
+    // NOR do skipped/unused/direct-stored ops.
+    let has_direct_stores = !plan.direct_store_target.is_empty();
     let mut needs_slot = vec![false; nv];
     for &bb in rpo {
         let block = &function.blocks[bb.index()];
@@ -290,12 +295,12 @@ pub(super) fn allocate(
             }
         }
         for (ii, insn) in block.ops.iter().enumerate() {
-            if plan.skipped_ops.contains(&(bb, ii)) {
+            if plan.is_skipped(bb, ii) {
                 continue;
             }
             if insn.dst.is_some()
                 && plan.pure_def[insn.dst.index()].is_none()
-                && !plan.direct_store_target.contains_key(&(bb, ii))
+                && (!has_direct_stores || !plan.direct_store_target.contains_key(&(bb, ii)))
                 && plan.use_count[insn.dst.index()] > 0
             {
                 needs_slot[insn.dst.index()] = true;
@@ -308,46 +313,22 @@ pub(super) fn allocate(
         }
     }
 
-    // Collect Gosub return blocks per RetVar so Ret(rv) preserves values live at ret_block.
-    let mut ret_var_targets: Vec<Vec<BlockId>> = vec![Vec::new(); usize::from(function.ret_vars)];
-    for &bb in rpo {
-        if let HirTerminator::Gosub {
-            ret_var, ret_block, ..
-        } = function.blocks[bb.index()].term
-        {
-            ret_var_targets[usize::from(ret_var.0)].push(ret_block);
-        }
-    }
-
-    // Collect active catch handlers per block (innermost -> outermost).
-    let mut block_catch_handlers: Vec<Vec<BlockId>> = vec![Vec::new(); nblocks];
-    for &bb in rpo {
-        let mut reg = function.blocks[bb.index()].region;
-        while !reg.is_none() {
-            let r = &function.regions[reg.index()];
-            if let HirRegionKind::Catch { handler } = r.kind {
-                block_catch_handlers[bb.index()].push(handler);
-            }
-            reg = r.parent;
-        }
-    }
-
-    // Record each op's uses (accounting for fused ops like ConcatN, IncDec bypass, fused Branch).
-    // Compute block-level `use_before_def` and `def` sets, then iterate backward dataflow.
-    let mut live_in = BitSet::new(nblocks, nv);
-    let mut live_out = BitSet::new(nblocks, nv);
-    let mut block_use = BitSet::new(nblocks, nv);
-    let mut block_def = BitSet::new(nblocks, nv);
-
+    let has_concat = !plan.concat_chains.is_empty();
+    let has_bypass = !plan.inc_dec_bypass.is_empty();
+    let has_fused = !plan.fused_branches.is_empty();
     let visit_op_uses = |bb: BlockId, ii: usize, f: &mut dyn FnMut(VReg)| {
         let insn = &function.blocks[bb.index()].ops[ii];
-        if let Some(operands) = plan.concat_chains.get(&(bb, ii)) {
+        if has_concat
+            && let Some(operands) = plan.concat_chains.get(&(bb, ii))
+        {
             for &v in operands {
                 f(v);
             }
             return;
         }
-        if let Some(&orig) = plan.inc_dec_bypass.get(&(bb, ii)) {
+        if has_bypass
+            && let Some(&orig) = plan.inc_dec_bypass.get(&(bb, ii))
+        {
             f(orig);
             return;
         }
@@ -356,113 +337,7 @@ pub(super) fn allocate(
         });
     };
 
-    for &bb in rpo {
-        let bi = bb.index();
-        let block = &function.blocks[bi];
-        for &p in &block.params {
-            if needs_slot[p.index()] {
-                block_def.set(bi, p.index());
-            }
-        }
-        for (ii, insn) in block.ops.iter().enumerate() {
-            if plan.skipped_ops.contains(&(bb, ii)) {
-                continue;
-            }
-            visit_op_uses(bb, ii, &mut |v| {
-                if needs_slot[v.index()] {
-                    // Check if defined in this block already.
-                    let idx = bi * block_def.stride + (v.index() >> 6);
-                    if (block_def.words[idx] & (1u64 << (v.index() & 63))) == 0 {
-                        block_use.set(bi, v.index());
-                    }
-                }
-            });
-            if insn.dst.is_some() && needs_slot[insn.dst.index()] {
-                block_def.set(bi, insn.dst.index());
-            }
-            if let Some(extra) = insn.op.extra_dst(&function.cold)
-                && needs_slot[extra.index()]
-            {
-                block_def.set(bi, extra.index());
-            }
-        }
-        // Terminator uses (including fused branch op uses!).
-        if let Some(&fused_i) = plan.fused_branches.get(&bb) {
-            visit_op_uses(bb, fused_i, &mut |v| {
-                if needs_slot[v.index()] {
-                    let idx = bi * block_def.stride + (v.index() >> 6);
-                    if (block_def.words[idx] & (1u64 << (v.index() & 63))) == 0 {
-                        block_use.set(bi, v.index());
-                    }
-                }
-            });
-        } else {
-            block.term.for_each_use(&function.arg_pool, |v| {
-                if needs_slot[v.index()] {
-                    let idx = bi * block_def.stride + (v.index() >> 6);
-                    if (block_def.words[idx] & (1u64 << (v.index() & 63))) == 0 {
-                        block_use.set(bi, v.index());
-                    }
-                }
-            });
-        }
-        // Initialize live_in[bi] = block_use[bi].
-        let base = bi * live_in.stride;
-        for w in 0..live_in.stride {
-            live_in.words[base + w] = block_use.words[base + w];
-        }
-    }
-
-    // Iterate backward liveness until fixed point.
-    if rpo.len() > 1 {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &bb in rpo.iter().rev() {
-                let bi = bb.index();
-                let block = &function.blocks[bi];
-
-                // 1. CFG terminator successors.
-                let mut add_succ = |target: BlockId| {
-                    let ti = target.index();
-                    // target.params are defined AT entry of target, so they are NOT in
-                    // block_use[ti] and NOT in live_in[ti]: live_in[ti] is already exact.
-                    if live_out.union_from_other(bi, &live_in, ti) {
-                        changed = true;
-                    }
-                };
-                block.term.for_each_succ(&mut add_succ);
-                if let HirTerminator::Ret { ret_var: rv } = block.term {
-                    for &ret_bb in &ret_var_targets[usize::from(rv.0)] {
-                        add_succ(ret_bb);
-                    }
-                }
-                // 2. Active catch handlers.
-                for &handler in &block_catch_handlers[bi] {
-                    add_succ(handler);
-                }
-
-                // 3. live_in[bi] = block_use[bi] | (live_out[bi] \ block_def[bi]).
-                let base = bi * live_in.stride;
-                for w in 0..live_in.stride {
-                    let old = live_in.words[base + w];
-                    let new = block_use.words[base + w]
-                        | (live_out.words[base + w] & !block_def.words[base + w]);
-                    if new != old {
-                        live_in.words[base + w] = new;
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Build live intervals [start[v], end[v]] in linear RPO coordinates!
-    // Every VReg defined at pos d has start = d.
-    // Every use at pos u extends end = max(end, u).
-    // Every VReg in live_out[bi] extends [start, end] to cover the entire block [block_start, block_end]
-    // (or from def_pos to block_end if defined in bi).
-    // Every VReg in live_in[bi] extends start = min(start, block_start) and end = max(end, block_start).
+    // Build live intervals [start[v], end[v]] in linear RPO coordinates.
     let mut iv_start = vec![u32::MAX; nv];
     let mut iv_end = vec![0u32; nv];
 
@@ -475,6 +350,7 @@ pub(super) fn allocate(
         }
     };
 
+    // Step 1: intra-block defs and uses for every VReg.
     for &bb in rpo {
         let bi = bb.index();
         let block = &function.blocks[bi];
@@ -488,7 +364,7 @@ pub(super) fn allocate(
         }
 
         for (ii, insn) in block.ops.iter().enumerate() {
-            if plan.skipped_ops.contains(&(bb, ii)) {
+            if plan.is_skipped(bb, ii) {
                 continue;
             }
             let p = b_start + 1 + (ii as u32);
@@ -507,7 +383,9 @@ pub(super) fn allocate(
             }
         }
 
-        if let Some(&fused_i) = plan.fused_branches.get(&bb) {
+        if has_fused
+            && let Some(&fused_i) = plan.fused_branches.get(&bb)
+        {
             visit_op_uses(bb, fused_i, &mut |v| {
                 if needs_slot[v.index()] {
                     extend(v.index(), b_end, b_end, &mut iv_start, &mut iv_end);
@@ -520,28 +398,175 @@ pub(super) fn allocate(
                 }
             });
         }
-
-        live_in.for_each_bit(bi, |v| {
-            extend(v, b_start, b_start, &mut iv_start, &mut iv_end);
-        });
-        live_out.for_each_bit(bi, |v| {
-            // If defined inside this block, start is already its def pos; otherwise b_start.
-            let s = if iv_start[v] >= b_start && iv_start[v] <= b_end {
-                iv_start[v]
-            } else {
-                b_start
-            };
-            extend(v, s, b_end, &mut iv_start, &mut iv_end);
-        });
     }
 
-    // Also: if a block param is a catch handler exception param, ensure it is
-    // allocated even if unused (Catch handler always writes the thrown value into a register).
+    // Step 2: cross-block backward CFG liveness ONLY over cross-block VRegs!
+    if rpo.len() > 1 {
+        let mut cross_id = vec![NO_LOC; nv];
+        let mut cross_vregs: Vec<usize> = Vec::new();
+        for v in 0..nv {
+            if needs_slot[v] && plan.used_outside_def_block[v] {
+                cross_id[v] = cross_vregs.len() as u32;
+                cross_vregs.push(v);
+            }
+        }
+        let ncross = cross_vregs.len();
+        if ncross > 0 {
+            let mut ret_var_targets: Vec<Vec<BlockId>> =
+                vec![Vec::new(); usize::from(function.ret_vars)];
+            for &bb in rpo {
+                if let HirTerminator::Gosub {
+                    ret_var, ret_block, ..
+                } = function.blocks[bb.index()].term
+                {
+                    ret_var_targets[usize::from(ret_var.0)].push(ret_block);
+                }
+            }
+
+            let mut block_catch_handlers: Vec<Vec<BlockId>> = vec![Vec::new(); nblocks];
+            for &bb in rpo {
+                let mut reg = function.blocks[bb.index()].region;
+                while !reg.is_none() {
+                    let r = &function.regions[reg.index()];
+                    if let HirRegionKind::Catch { handler } = r.kind {
+                        block_catch_handlers[bb.index()].push(handler);
+                    }
+                    reg = r.parent;
+                }
+            }
+
+            let mut live_in = BitSet::new(nblocks, ncross);
+            let mut live_out = BitSet::new(nblocks, ncross);
+            let mut block_use = BitSet::new(nblocks, ncross);
+            let mut block_def = BitSet::new(nblocks, ncross);
+
+            for &bb in rpo {
+                let bi = bb.index();
+                let block = &function.blocks[bi];
+                for &p in &block.params {
+                    let cid = cross_id[p.index()];
+                    if cid != NO_LOC {
+                        block_def.set(bi, cid as usize);
+                    }
+                }
+                for (ii, insn) in block.ops.iter().enumerate() {
+                    if plan.is_skipped(bb, ii) {
+                        continue;
+                    }
+                    visit_op_uses(bb, ii, &mut |v| {
+                        let cid = cross_id[v.index()];
+                        if cid != NO_LOC {
+                            let c = cid as usize;
+                            let idx = bi * block_def.stride + (c >> 6);
+                            if (block_def.words[idx] & (1u64 << (c & 63))) == 0 {
+                                block_use.set(bi, c);
+                            }
+                        }
+                    });
+                    if insn.dst.is_some() {
+                        let cid = cross_id[insn.dst.index()];
+                        if cid != NO_LOC {
+                            block_def.set(bi, cid as usize);
+                        }
+                    }
+                    if let Some(extra) = insn.op.extra_dst(&function.cold) {
+                        let cid = cross_id[extra.index()];
+                        if cid != NO_LOC {
+                            block_def.set(bi, cid as usize);
+                        }
+                    }
+                }
+                if has_fused
+                    && let Some(&fused_i) = plan.fused_branches.get(&bb)
+                {
+                    visit_op_uses(bb, fused_i, &mut |v| {
+                        let cid = cross_id[v.index()];
+                        if cid != NO_LOC {
+                            let c = cid as usize;
+                            let idx = bi * block_def.stride + (c >> 6);
+                            if (block_def.words[idx] & (1u64 << (c & 63))) == 0 {
+                                block_use.set(bi, c);
+                            }
+                        }
+                    });
+                } else {
+                    block.term.for_each_use(&function.arg_pool, |v| {
+                        let cid = cross_id[v.index()];
+                        if cid != NO_LOC {
+                            let c = cid as usize;
+                            let idx = bi * block_def.stride + (c >> 6);
+                            if (block_def.words[idx] & (1u64 << (c & 63))) == 0 {
+                                block_use.set(bi, c);
+                            }
+                        }
+                    });
+                }
+                let base = bi * live_in.stride;
+                for w in 0..live_in.stride {
+                    live_in.words[base + w] = block_use.words[base + w];
+                }
+            }
+
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &bb in rpo.iter().rev() {
+                    let bi = bb.index();
+                    let block = &function.blocks[bi];
+                    let mut add_succ = |target: BlockId| {
+                        let ti = target.index();
+                        if live_out.union_from_other(bi, &live_in, ti) {
+                            changed = true;
+                        }
+                    };
+                    block.term.for_each_succ(&mut add_succ);
+                    if let HirTerminator::Ret { ret_var: rv } = block.term {
+                        for &ret_bb in &ret_var_targets[usize::from(rv.0)] {
+                            add_succ(ret_bb);
+                        }
+                    }
+                    for &handler in &block_catch_handlers[bi] {
+                        add_succ(handler);
+                    }
+                    let base = bi * live_in.stride;
+                    for w in 0..live_in.stride {
+                        let old = live_in.words[base + w];
+                        let new = block_use.words[base + w]
+                            | (live_out.words[base + w] & !block_def.words[base + w]);
+                        if new != old {
+                            live_in.words[base + w] = new;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            for &bb in rpo {
+                let bi = bb.index();
+                let b_start = block_start_pos[bi];
+                let b_end = block_end_pos[bi];
+                live_in.for_each_bit(bi, |cid| {
+                    extend(cross_vregs[cid], b_start, b_start, &mut iv_start, &mut iv_end);
+                });
+                live_out.for_each_bit(bi, |cid| {
+                    let v = cross_vregs[cid];
+                    let s = if iv_start[v] >= b_start && iv_start[v] <= b_end {
+                        iv_start[v]
+                    } else {
+                        b_start
+                    };
+                    extend(v, s, b_end, &mut iv_start, &mut iv_end);
+                });
+            }
+        }
+    }
+
+    // Catch handler exception param is always written by the VM even if unused.
     for reg in &function.regions {
         if let HirRegionKind::Catch { handler } = reg.kind {
             if let Some(&exc) = function.blocks[handler.index()].params.first() {
-                let p = block_start_pos[handler.index()];
-                if !needs_slot[exc.index()] && rpo.contains(&handler) {
+                if !needs_slot[exc.index()] && in_rpo[handler.index()] {
+                    let p = block_start_pos[handler.index()];
                     needs_slot[exc.index()] = true;
                     extend(exc.index(), p, p, &mut iv_start, &mut iv_end);
                 }
@@ -555,7 +580,7 @@ pub(super) fn allocate(
     let mut is_method_callee = vec![false; nv];
     for &bb in rpo {
         for (ii, insn) in function.blocks[bb.index()].ops.iter().enumerate() {
-            if plan.skipped_ops.contains(&(bb, ii)) {
+            if plan.is_skipped(bb, ii) {
                 continue;
             }
             if let HirOp::CallMethod { recv, args } = insn.op
@@ -583,14 +608,11 @@ pub(super) fn allocate(
 
     // Classic linear scan assigning lowest free temp slot `0, 1, 2, ...`.
     let mut vreg_slot = vec![NO_LOC; nv];
-    // active: (end_pos, slot, vreg)
     let mut active: Vec<(u32, u32, usize)> = Vec::new();
     let mut free_slots: Vec<u32> = Vec::new();
     let mut num_temps = 0u32;
 
-    for (start, end, v) in intervals {
-        // Expire intervals with end <= start (an op can reuse the slot of an operand
-        // whose last use IS this exact op!).
+    for &(start, end, v) in &intervals {
         let mut i = 0;
         while i < active.len() {
             if active[i].0 <= start {
@@ -600,11 +622,6 @@ pub(super) fn allocate(
                 i += 1;
             }
         }
-        // Pick the lowest free slot so live values pack tightly at the bottom
-        // (keeping call_base low and enabling zero-copy nested calls!).
-        // For a `CallMethod` callee whose receiver is a direct local/arg/this,
-        // prefer `min_slot = active_top + 1` so `recv` lands at `active_top`
-        // and `callee` is already in place at `active_top + 1`.
         let min_slot = if is_method_callee[v] {
             let active_top = active.iter().map(|&(_, s, _)| s + 1).max().unwrap_or(0);
             active_top + 1
@@ -631,58 +648,49 @@ pub(super) fn allocate(
         active.push((end, slot, v));
     }
 
-    // Compute `op_live_top` (lowest temp slot strictly above all temps live STRICTLY AFTER
-    // each op), `op_scratch_base` (strictly above all temps live BEFORE OR AFTER each op),
-    // and `max_call_top` / `max_call_argc` in one sweep!
+    // Sweep sorted `intervals` once with a single cursor (zero `starts_at` Vec<Vec>!)
+    // to compute `op_live_top`, `op_scratch_base`, `max_call_top`, and `max_call_argc`.
     let mut op_live_top = vec![0u32; total_ops];
     let mut op_scratch_base = vec![0u32; total_ops];
     let mut max_call_top = 0u32;
     let mut max_call_argc = 0u32;
 
-    let total_positions = pos as usize;
-    let mut starts_at: Vec<Vec<(u32, u32)>> = vec![Vec::new(); total_positions];
-    for v in 0..nv {
-        let slot = vreg_slot[v];
-        if slot != NO_LOC {
-            let s = iv_start[v] as usize;
-            let e = iv_end[v];
-            if s < total_positions {
-                starts_at[s].push((e, slot));
-            }
-        }
-    }
-
-    // active_slots: (end_pos, slot) for all intervals with start <= p < end (live strictly after p).
     let mut live_after: Vec<(u32, u32)> = Vec::new();
+    let mut iv_cursor = 0usize;
+    let n_iv = intervals.len();
+
     for &bb in rpo {
         let bi = bb.index();
-        let b_start = block_start_pos[bi] as usize;
+        let b_start = block_start_pos[bi];
         let op_base = block_op_base[bi];
         let ops = &function.blocks[bi].ops;
 
         // Advance through block entry position `b_start`.
-        live_after.retain(|&(e, _)| e > b_start as u32);
-        for &(e, slot) in &starts_at[b_start] {
-            if e > b_start as u32 {
-                live_after.push((e, slot));
+        live_after.retain(|&(e, _)| e > b_start);
+        while iv_cursor < n_iv && intervals[iv_cursor].0 <= b_start {
+            let (_, e, v) = intervals[iv_cursor];
+            iv_cursor += 1;
+            if e > b_start {
+                live_after.push((e, vreg_slot[v]));
             }
         }
 
         for (ii, insn) in ops.iter().enumerate() {
-            let p = (b_start + 1 + ii) as u32;
-            // Temps live BEFORE this op (includes operands whose last use is `p`).
+            let p = b_start + 1 + (ii as u32);
             let mut before_top = 0u32;
             for &(_, slot) in &live_after {
                 before_top = before_top.max(slot + 1);
             }
 
             live_after.retain(|&(e, _)| e > p);
-            for &(e, slot) in &starts_at[p as usize] {
+            while iv_cursor < n_iv && intervals[iv_cursor].0 <= p {
+                let (_, e, v) = intervals[iv_cursor];
+                iv_cursor += 1;
                 if e > p {
-                    live_after.push((e, slot));
+                    live_after.push((e, vreg_slot[v]));
                 }
             }
-            // Exclude dst / extra_dst of THIS op from `live_top` (they are written BY this op).
+
             let dst_slot = if insn.dst.is_some() {
                 vreg_slot[insn.dst.index()]
             } else {
@@ -702,15 +710,12 @@ pub(super) fn allocate(
             op_live_top[op_base + ii] = top;
             op_scratch_base[op_base + ii] = top.max(before_top);
 
-            if plan.skipped_ops.contains(&(bb, ii)) {
+            if plan.is_skipped(bb, ii) {
                 continue;
             }
             let (win_size, argc) = match insn.op {
                 HirOp::Call { args, .. } | HirOp::EvalCall { args, .. } => (1 + args.len, args.len),
-                HirOp::CallMethod { args, .. } => {
-                    // recv + callee + actuals = 1 + args.len; argc = args.len - 1
-                    (1 + args.len, args.len.saturating_sub(1))
-                }
+                HirOp::CallMethod { args, .. } => (1 + args.len, args.len.saturating_sub(1)),
                 HirOp::Construct { args, .. } => (1 + args.len, args.len.saturating_sub(1)),
                 HirOp::TemplateCall { args, method } => {
                     let fixed = if method { 2 } else { 1 };
@@ -727,7 +732,10 @@ pub(super) fn allocate(
                 | HirOp::IterCallThrow { .. } => (2, 0),
                 HirOp::GetSuperValue { .. } => (3, 0),
                 HirOp::PutSuperValue(_) => (4, 0),
-                HirOp::Binary { op: crate::engine::compiler::hir::BinaryOp::Add, .. } => {
+                HirOp::Binary {
+                    op: crate::engine::compiler::hir::BinaryOp::Add,
+                    ..
+                } if has_concat => {
                     if let Some(chain) = plan.concat_chains.get(&(bb, ii)) {
                         (chain.len() as u32, 0)
                     } else {
@@ -737,7 +745,6 @@ pub(super) fn allocate(
                 _ => (0, 0),
             };
             if win_size > 0 {
-                // Ensure `num_temps` covers any window placed at `top .. top + win_size` when unspilled.
                 let needed = prefix.temp_base + top + win_size;
                 max_call_top = max_call_top.max(needed);
                 max_call_argc = max_call_argc.max(argc);
@@ -745,20 +752,23 @@ pub(super) fn allocate(
         }
 
         // Advance through block end position.
-        let b_end = block_end_pos[bi] as usize;
-        live_after.retain(|&(e, _)| e > b_end as u32);
-        for &(e, slot) in &starts_at[b_end] {
-            if e > b_end as u32 {
-                live_after.push((e, slot));
+        let b_end = block_end_pos[bi];
+        live_after.retain(|&(e, _)| e > b_end);
+        while iv_cursor < n_iv && intervals[iv_cursor].0 <= b_end {
+            let (_, e, v) = intervals[iv_cursor];
+            iv_cursor += 1;
+            if e > b_end {
+                live_after.push((e, vreg_slot[v]));
             }
         }
     }
 
-    // Reserve `num_temps` to also cover unspilled call/range windows + 1 scratch temp for TDZ/const checks.
+    // Ensure `WINDOW` safety for 1 extra scratch register if needed, without
+    // inflating `final_temps` (`max_temp_used` grows dynamically when `rotating()` is used).
     let layout = prefix.finalize_with_temps(num_temps + 1, max_call_top, max_call_argc)?;
     let final_temps = if layout.spill.is_none() {
         let call_temps = max_call_top.saturating_sub(layout.temp_base);
-        (num_temps + 1).max(call_temps)
+        num_temps.max(call_temps)
     } else {
         num_temps
     };

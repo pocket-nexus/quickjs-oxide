@@ -53,6 +53,8 @@ pub(in crate::engine::compiler) struct FunctionParseContext {
     /// YieldExpression is disabled while generator formal initializers parse
     /// and becomes active only after the InitialYield boundary is installed.
     pub(in crate::engine::compiler) in_function_body: bool,
+    pub(in crate::engine::compiler) free_iter_vars: Vec<IterVar>,
+    pub(in crate::engine::compiler) free_ret_vars: Vec<RetVar>,
 }
 
 impl FunctionParseContext {
@@ -68,6 +70,8 @@ impl FunctionParseContext {
             break_controls: Vec::new(),
             current_scope: body_scope,
             in_function_body: false,
+            free_iter_vars: Vec::new(),
+            free_ret_vars: Vec::new(),
         }
     }
 }

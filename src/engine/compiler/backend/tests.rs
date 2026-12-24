@@ -490,10 +490,78 @@ fn print_probe_disassembly() {
 }
 
 #[test]
-#[ignore = "scratch dump"]
-fn scratch_dump_hir() {
-    let source = std::env::var("DUMP_SOURCE").unwrap();
-    for unit in disassemble(&source) {
-        println!("{unit}");
+fn call_plans_and_slot_reuse_stay_compact() {
+    use oxide_core::bytecode::{NO_SPILL, Opcode};
+
+    // 1. Short methods with implicit ReturnUndefined stay compact so CallPlan
+    //    recognizes Store / Transfer / BitTestOrCompare fast paths.
+    let (rt, _root) = lower(
+        "var S1 = 1, S2 = 4;
+         function setV(v) { this.v = v; }
+         function transfer() { this.a = this.b; }
+         function isHeld() { return (this.state & S1) != 0 || this.state == S2; }",
+    )
+    .expect("compile methods");
+    let find_unit = |name: &str| {
+        let prefix = format!("{name}:");
+        rt.code()
+            .units()
+            .find(|(id, _)| rt.disassemble(*id).starts_with(&prefix))
+            .map(|(_, u)| u)
+            .unwrap_or_else(|| panic!("missing child {name}"))
+    };
+    let set_v = find_unit("setV");
+    assert_eq!(set_v.code.len(), 2, "setV should be SetField + ReturnUndefined");
+    assert_eq!(set_v.code[0].op, Opcode::SetField);
+    assert_eq!(set_v.code[1].op, Opcode::ReturnUndefined);
+
+    let transfer = find_unit("transfer");
+    assert_eq!(transfer.code.len(), 3, "transfer should be GetField + SetField + ReturnUndefined");
+    assert_eq!(transfer.code[2].op, Opcode::ReturnUndefined);
+
+    let is_held = find_unit("isHeld");
+    assert_eq!(
+        is_held.code.len(),
+        10,
+        "isHeld should emit compact 10-insn JTrue pattern without redundant JFalse+Jmp: {:?}",
+        is_held.code.iter().map(|i| i.op).collect::<Vec<_>>()
+    );
+    assert_eq!(is_held.code[5].op, Opcode::JTrue);
+
+    // 2. call0 probe keeps exact register count without an unused clearing slot.
+    let call0_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs/performance/probes/fixed/call0.js");
+    let call0_src = std::fs::read_to_string(&call0_path).unwrap();
+    let (call0_rt, _call0_root) = lower(&call0_src).expect("compile call0");
+    let work = call0_rt
+        .code()
+        .units()
+        .find(|(id, _)| call0_rt.disassemble(*id).starts_with("work:"))
+        .map(|(_, u)| u)
+        .expect("missing work");
+    assert!(
+        work.register_count <= 5,
+        "call0 work() should not waste temp registers: got {}",
+        work.register_count
+    );
+
+    // 3. Sequential try/catch and for-of reuse return/iterator slots rather than
+    //    growing the frame linearly.
+    let mut seq = String::from("let sum = 0, x = 0;\n");
+    for i in 0..400 {
+        seq.push_str(&format!("try {{ sum += {i}; }} catch {{ sum -= 1; }}\n"));
+        seq.push_str("for (x of [1, 2]) { sum += x; }\n");
     }
+    let (seq_rt, seq_root) = lower(&seq).expect("compile sequential try/catch + for-of");
+    let (_, seq_unit) = seq_rt
+        .code()
+        .units()
+        .find(|(id, _)| *id == seq_root)
+        .expect("missing seq root");
+    assert!(
+        seq_unit.register_count < 64 && seq_unit.spill_register == NO_SPILL,
+        "sequential try/catch + for-of should pool slots: registers={} spill_register={}",
+        seq_unit.register_count,
+        seq_unit.spill_register
+    );
 }

@@ -230,7 +230,7 @@ impl<'source> Parser<'source> {
 
         let outer_region = self.current_region();
         let (iter_var, loop_region) = if iteration_hint == ForIterationKind::Of {
-            let iter = self.current_ir_mut().hir.alloc_iter_var()?;
+            let iter = self.acquire_iter_var()?;
             let reg = self.current_ir_mut().hir.push_region(
                 outer_region,
                 HirRegionKind::Iterator { iter },
@@ -466,6 +466,9 @@ impl<'source> Parser<'source> {
             return Err(Error::internal("for-in/of control stack is unbalanced"));
         }
         self.finish_control_statement();
+        if let Some(iter) = iter_var {
+            self.release_iter_var(iter);
+        }
         self.pop_scope(scope)?;
         Ok(())
     }

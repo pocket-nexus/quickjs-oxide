@@ -1137,7 +1137,7 @@ impl<'source> Parser<'source> {
     fn parse_array_assignment_pattern(&mut self, iterable: VReg) -> Result<(), Error> {
         self.expect_punctuator(Punctuator::LeftBracket)?;
         let outer_region = self.current_region();
-        let iter = self.current_ir_mut().hir.alloc_iter_var()?;
+        let iter = self.acquire_iter_var()?;
         let iter_region = self.current_ir_mut().hir.push_region(
             outer_region,
             HirRegionKind::Iterator { iter },
@@ -1223,6 +1223,7 @@ impl<'source> Parser<'source> {
         self.switch_to_block(close_bb);
         self.emit_void_at(HirOp::IterClose(iter), None);
         self.pop_destructuring_iterator_control()?;
+        self.release_iter_var(iter);
         self.anonymous_function_definition = None;
         Ok(())
     }
@@ -1580,7 +1581,7 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         self.expect_punctuator(Punctuator::LeftBracket)?;
         let outer_region = self.current_region();
-        let iter = self.current_ir_mut().hir.alloc_iter_var()?;
+        let iter = self.acquire_iter_var()?;
         let iter_region = self.current_ir_mut().hir.push_region(
             outer_region,
             HirRegionKind::Iterator { iter },
@@ -1794,6 +1795,7 @@ impl<'source> Parser<'source> {
         self.switch_to_block(close_bb);
         self.emit_void_at(HirOp::IterClose(iter), None);
         self.pop_destructuring_iterator_control()?;
+        self.release_iter_var(iter);
         Ok(())
     }
 

@@ -135,7 +135,7 @@ impl<'source> Parser<'source> {
             JsString::from_static("value"),
         )))?;
 
-        let iter = self.current_ir_mut().hir.alloc_iter_var()?;
+        let iter = self.acquire_iter_var()?;
         if asynchronous {
             self.emit_void_at(HirOp::IterStartAsync { iter, iterable }, None);
         } else {
@@ -410,6 +410,7 @@ impl<'source> Parser<'source> {
             },
             None,
         );
+        self.release_iter_var(iter);
         Ok(final_val)
     }
 
