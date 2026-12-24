@@ -1018,3 +1018,311 @@ fn dynamic_overlapping_survivors_trim_to_smaller_shared_source_and_defer_while_r
     assert_eq!(rt.memory_report().code.dynamic_units, 0);
     assert_eq!(rt.memory_report().code.source_bytes, 0);
 }
+
+#[test]
+fn weak_ref_defers_single_closure_detach_and_recovers_after_drop() {
+    use oxide_core::bytecode::{SHARED_SOURCE_OVERHEAD, SharedSource, UnitRef};
+    use std::rc::Rc;
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let mut raw = vec![b'a'; 32 * 1024];
+    raw[100..120].copy_from_slice(b"() => 'kept closure'");
+    let shared = SharedSource::new(raw.into_boxed_slice());
+
+    let make_unit = |start: u32, end: u32| {
+        let mut builder = CodeBuilder::new();
+        builder.op(Opcode::ReturnUndefined);
+        builder.finish(UnitLayout {
+            register_count: 1,
+            source: Some(shared.slice(start, end).unwrap()),
+            ..UnitLayout::default()
+        })
+    };
+
+    let (h_big, h_tiny, id_tiny, unit_own_bytes);
+    {
+        let mut compiler = rt.transient_compiler();
+        let u_big = make_unit(0, 32 * 1024);
+        unit_own_bytes = u_big.bytes();
+        let id_big = compiler.publish(u_big).unwrap();
+        id_tiny = compiler.publish(make_unit(100, 120)).unwrap();
+        let f_big = compiler.instantiate(id_big, &[&[]]).unwrap();
+        h_big = compiler.hold(Value::object(f_big));
+        let f_tiny = compiler.instantiate(id_tiny, &[&[]]).unwrap();
+        h_tiny = compiler.hold(Value::object(f_tiny));
+    }
+
+    // Downgrade to a Weak and drop the temporary strong Rc: strong_count == 1,
+    // weak_count == 1, so Rc::get_mut returns None.
+    let weak = match rt.units().get(id_tiny) {
+        UnitRef::Dynamic(rc) => Rc::downgrade(&rc),
+        UnitRef::Static(_) => panic!("expected dynamic unit"),
+    };
+    rt.release(h_big);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let deferred = rt.memory_report();
+    assert_eq!(deferred.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(deferred.code.dynamic_units, 1);
+    assert_eq!(deferred.code.source_bytes, 32 * 1024);
+    assert_eq!(
+        deferred.code.dynamic_bytes,
+        unit_own_bytes + 32 * 1024 + SHARED_SOURCE_OVERHEAD
+    );
+    assert_eq!(
+        rt.units().get(id_tiny).source().unwrap(),
+        b"() => 'kept closure'"
+    );
+
+    // Dropping Weak makes Rc uniquely mutable; next GC detaches cleanly.
+    drop(weak);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let detached = rt.memory_report();
+    assert_eq!(detached.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(detached.code.dynamic_units, 1);
+    assert_eq!(detached.code.source_bytes, 20);
+    assert_eq!(detached.code.dynamic_bytes, unit_own_bytes + 20);
+    assert!(rt.units().get(id_tiny).shared_source().is_none());
+    assert_eq!(
+        rt.units().get(id_tiny).source().unwrap(),
+        b"() => 'kept closure'"
+    );
+
+    rt.release(h_tiny);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+}
+
+#[test]
+fn weak_ref_on_one_survivor_defers_whole_overlapping_group_without_partial_mutation() {
+    use oxide_core::bytecode::{SHARED_SOURCE_OVERHEAD, SharedSource, UnitRef};
+    use std::rc::Rc;
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let mut raw = vec![b'z'; 64 * 1024];
+    let sub_start = 40_000u32;
+    let sub_len = 2_000u32;
+    for (i, byte) in raw[sub_start as usize..(sub_start + sub_len) as usize]
+        .iter_mut()
+        .enumerate()
+    {
+        *byte = b'a' + (i % 26) as u8;
+    }
+    let expected_outer = raw[sub_start as usize..(sub_start + sub_len) as usize].to_vec();
+    let expected_inner =
+        raw[(sub_start + 100) as usize..(sub_start + sub_len - 100) as usize].to_vec();
+    let shared = SharedSource::new(raw.into_boxed_slice());
+    let original_id = shared.id();
+
+    let make_unit = |start: u32, end: u32| {
+        let mut builder = CodeBuilder::new();
+        builder.op(Opcode::ReturnUndefined);
+        builder.finish(UnitLayout {
+            register_count: 1,
+            source: Some(shared.slice(start, end).unwrap()),
+            ..UnitLayout::default()
+        })
+    };
+
+    let (h_big, h_outer, h_inner, id_outer, id_inner, unit_own_bytes);
+    {
+        let mut compiler = rt.transient_compiler();
+        let u_big = make_unit(0, 64 * 1024);
+        unit_own_bytes = u_big.bytes();
+        let id_big = compiler.publish(u_big).unwrap();
+        id_outer = compiler
+            .publish(make_unit(sub_start, sub_start + sub_len))
+            .unwrap();
+        id_inner = compiler
+            .publish(make_unit(sub_start + 100, sub_start + sub_len - 100))
+            .unwrap();
+        let f_big = compiler.instantiate(id_big, &[&[]]).unwrap();
+        h_big = compiler.hold(Value::object(f_big));
+        let f_outer = compiler.instantiate(id_outer, &[&[]]).unwrap();
+        h_outer = compiler.hold(Value::object(f_outer));
+        let f_inner = compiler.instantiate(id_inner, &[&[]]).unwrap();
+        h_inner = compiler.hold(Value::object(f_inner));
+    }
+
+    // Only `inner` has a Weak reference; `outer` is uniquely mutable. The whole
+    // group must defer together with zero partial mutation or accounting change.
+    let weak_inner = match rt.units().get(id_inner) {
+        UnitRef::Dynamic(rc) => Rc::downgrade(&rc),
+        UnitRef::Static(_) => panic!("expected dynamic unit"),
+    };
+    rt.release(h_big);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let deferred = rt.memory_report();
+    assert_eq!(deferred.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(deferred.code.source_bytes, 64 * 1024);
+    assert_eq!(
+        deferred.code.dynamic_bytes,
+        2 * unit_own_bytes + 64 * 1024 + SHARED_SOURCE_OVERHEAD
+    );
+    assert_eq!(
+        rt.units().get(id_outer).shared_source().unwrap().id(),
+        original_id
+    );
+    assert_eq!(
+        rt.units().get(id_inner).shared_source().unwrap().id(),
+        original_id
+    );
+
+    // Dropping Weak lets the next GC shrink the whole group onto one 2,000-byte buffer.
+    drop(weak_inner);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let shrunk = rt.memory_report();
+    assert_eq!(shrunk.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(shrunk.code.dynamic_units, 2);
+    assert_eq!(shrunk.code.source_bytes, sub_len as usize);
+    assert_eq!(
+        shrunk.code.dynamic_bytes,
+        2 * unit_own_bytes + sub_len as usize + SHARED_SOURCE_OVERHEAD
+    );
+    let s_outer = rt.units().get(id_outer).shared_source().unwrap().clone();
+    let s_inner = rt.units().get(id_inner).shared_source().unwrap().clone();
+    assert!(s_outer.ptr_eq(&s_inner));
+    assert_ne!(s_outer.id(), original_id);
+    assert_eq!(
+        rt.units().get(id_outer).source().unwrap(),
+        expected_outer.as_slice()
+    );
+    assert_eq!(
+        rt.units().get(id_inner).source().unwrap(),
+        expected_inner.as_slice()
+    );
+
+    rt.release(h_outer);
+    rt.release(h_inner);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+}
+
+#[test]
+fn full_shared_sources_table_shrinks_overlapping_survivors_without_growing_map() {
+    use oxide_core::bytecode::{SHARED_SOURCE_OVERHEAD, SharedSource};
+
+    // 28 groups fills hashbrown's 32-bucket table to exact usable capacity (28),
+    // where doubling to 64 buckets costs +1,024 B — more than each group's 624 B
+    // shrink savings (1,024 + 32 -> 400 + 32). Replacing keys in place must
+    // shrink every group on the first sweep without growing the table or
+    // exceeding a zero-headroom heap cap.
+    const GROUPS: usize = 28;
+    const BACKING: u32 = 1024;
+    const OUTER_START: u32 = 400;
+    const OUTER_END: u32 = 800;
+    const INNER_START: u32 = 450;
+    const INNER_END: u32 = 750;
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+
+    let mut big_handles = Vec::with_capacity(GROUPS);
+    let mut kept_handles = Vec::with_capacity(GROUPS * 2);
+    let mut expected = Vec::with_capacity(GROUPS);
+    let mut unit_own_bytes = 0usize;
+
+    for group in 0..GROUPS {
+        let mut raw = vec![b'0' + (group % 10) as u8; BACKING as usize];
+        for (i, byte) in raw[OUTER_START as usize..OUTER_END as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = b'a' + ((group + i) % 26) as u8;
+        }
+        let exp_outer = raw[OUTER_START as usize..OUTER_END as usize].to_vec();
+        let exp_inner = raw[INNER_START as usize..INNER_END as usize].to_vec();
+        let shared = SharedSource::new(raw.into_boxed_slice());
+
+        let make_unit = |start: u32, end: u32| {
+            let mut builder = CodeBuilder::new();
+            builder.op(Opcode::ReturnUndefined);
+            builder.finish(UnitLayout {
+                register_count: 1,
+                source: Some(shared.slice(start, end).unwrap()),
+                ..UnitLayout::default()
+            })
+        };
+
+        let mut compiler = rt.transient_compiler();
+        let u_big = make_unit(0, BACKING);
+        unit_own_bytes = u_big.bytes();
+        let id_big = compiler.publish(u_big).unwrap();
+        let id_outer = compiler.publish(make_unit(OUTER_START, OUTER_END)).unwrap();
+        let id_inner = compiler.publish(make_unit(INNER_START, INNER_END)).unwrap();
+        let f_big = compiler.instantiate(id_big, &[&[]]).unwrap();
+        big_handles.push(compiler.hold(Value::object(f_big)));
+        let f_outer = compiler.instantiate(id_outer, &[&[]]).unwrap();
+        kept_handles.push(compiler.hold(Value::object(f_outer)));
+        let f_inner = compiler.instantiate(id_inner, &[&[]]).unwrap();
+        kept_handles.push(compiler.hold(Value::object(f_inner)));
+        expected.push((id_outer, exp_outer, id_inner, exp_inner));
+    }
+
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let before = rt.memory_report();
+    assert_eq!(before.code.dynamic_units, GROUPS * 3);
+    assert_eq!(before.code.source_bytes, GROUPS * BACKING as usize);
+    let before_reserved = rt.heap().bytes();
+    let before_dyn_reserved = before.code.dynamic_reserved_bytes;
+
+    // Enforce a zero-headroom heap cap before sweeping and shrinking all 28 groups.
+    rt.heap_mut().gc_mut().limits.max_bytes = before_reserved;
+    for h in big_handles {
+        rt.release(h);
+    }
+    rt.run_gc();
+    rt.heap_mut().verify();
+
+    let after = rt.memory_report();
+    assert_eq!(after.reserved_bytes(), rt.heap().bytes());
+    assert!(
+        rt.heap().bytes() < before_reserved,
+        "heap bytes should drop after shrinking all {GROUPS} groups: before={before_reserved}, after={}",
+        rt.heap().bytes()
+    );
+    assert_eq!(after.code.dynamic_units, GROUPS * 2);
+    let expected_span = (OUTER_END - OUTER_START) as usize;
+    assert_eq!(after.code.source_bytes, GROUPS * expected_span);
+    assert_eq!(
+        after.code.dynamic_bytes,
+        GROUPS * (2 * unit_own_bytes + expected_span + SHARED_SOURCE_OVERHEAD)
+    );
+    // Table capacity must not have expanded for the same number of entries.
+    let saved_shared = GROUPS * (BACKING as usize - expected_span);
+    let freed_big_units = GROUPS * (unit_own_bytes + 2 * size_of::<usize>());
+    assert!(
+        after.code.dynamic_reserved_bytes <= before_dyn_reserved - saved_shared - freed_big_units,
+        "dynamic_reserved_bytes grew unexpectedly: before={before_dyn_reserved}, after={}",
+        after.code.dynamic_reserved_bytes
+    );
+
+    for (id_outer, exp_outer, id_inner, exp_inner) in expected {
+        let u_outer = rt.units().get(id_outer);
+        let u_inner = rt.units().get(id_inner);
+        assert!(
+            u_outer
+                .shared_source()
+                .unwrap()
+                .ptr_eq(u_inner.shared_source().unwrap())
+        );
+        assert_eq!(u_outer.source().unwrap(), exp_outer.as_slice());
+        assert_eq!(u_inner.source().unwrap(), exp_inner.as_slice());
+    }
+
+    for h in kept_handles {
+        rt.release(h);
+    }
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+    assert_eq!(rt.memory_report().code.source_bytes, 0);
+}

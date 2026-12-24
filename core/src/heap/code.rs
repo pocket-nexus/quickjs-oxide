@@ -41,6 +41,13 @@ const COUNTERS: usize = shared_storage::<CodeUnit>() - size_of::<CodeUnit>();
 /// surviving dynamic function source slices out of a larger [`SharedSource`].
 const DETACH_MIN_SAVED_BYTES: usize = 256;
 
+/// Whether `Rc::get_mut` is guaranteed to succeed without affecting any
+/// external strong or weak handles.
+#[inline]
+fn is_uniquely_mutable(unit: &Rc<CodeUnit>) -> bool {
+    Rc::strong_count(unit) == 1 && Rc::weak_count(unit) == 0
+}
+
 impl Record for Option<Rc<CodeUnit>> {
     fn vacant() -> Self {
         None
@@ -318,14 +325,22 @@ impl DynamicUnits {
             cand.total_slice_bytes = cand
                 .total_slice_bytes
                 .saturating_add((end - start) as usize);
-            cand.all_mutable &= Rc::strong_count(slot_rc) == 1;
+            cand.all_mutable &= is_uniquely_mutable(slot_rc);
             cand.slots.push(index);
         }
 
         for (shared_id, cand) in candidates {
-            if !cand.all_mutable || cand.slots.is_empty() {
-                // Keep `check_detach = true` so a later sweep retries once the
-                // running frame drops its temporary `Rc<CodeUnit>`.
+            if !cand.all_mutable
+                || cand.slots.is_empty()
+                || !cand.slots.iter().all(|&index| {
+                    self.slots
+                        .get(index)
+                        .as_ref()
+                        .is_some_and(is_uniquely_mutable)
+                })
+            {
+                // Keep `check_detach = true` so a later sweep retries once any
+                // external strong or weak `Rc<CodeUnit>` handle is dropped.
                 continue;
             }
             let span = (cand.max_end - cand.min_start) as usize;
@@ -377,7 +392,7 @@ impl DynamicUnits {
                             .as_mut()
                             .expect("a live dynamic unit"),
                     )
-                    .expect("unique dynamic unit");
+                    .expect("verified uniquely mutable dynamic unit");
                     unit.metadata_mut().source = Some(owned);
                     let after = self.slots.get(slot_index).extra_bytes();
                     self.slots.adjust_extra(before, after);
@@ -385,10 +400,16 @@ impl DynamicUnits {
                 self.shared_sources.remove(&shared_id);
                 self.shared_source_bytes -= cand.old_bytes;
             } else {
-                let Ok(map_growth) = MapGrowth::for_insert(&self.shared_sources) else {
-                    continue;
-                };
-                if map_growth.bytes >= saved {
+                // Replacing one key keeps the entry count unchanged. Pre-reserve
+                // a temporary buffer only if the table has no empty slots left,
+                // so a tombstone can be cleared via `clear()` in place without
+                // growing `shared_sources`.
+                let mut scratch = Vec::new();
+                if self.shared_sources.capacity() == self.shared_sources.len()
+                    && scratch
+                        .try_reserve_exact(self.shared_sources.len())
+                        .is_err()
+                {
                     continue;
                 }
                 let trimmed_shared = {
@@ -404,7 +425,6 @@ impl DynamicUnits {
                         Err(_) => continue,
                     }
                 };
-                map_growth.apply(&mut self.shared_sources);
                 let new_id = trimmed_shared.id();
                 let new_bytes = trimmed_shared.allocation_bytes();
                 let users = cand.slots.len() as u32;
@@ -415,7 +435,7 @@ impl DynamicUnits {
                             .as_mut()
                             .expect("a live dynamic unit"),
                     )
-                    .expect("unique dynamic unit");
+                    .expect("verified uniquely mutable dynamic unit");
                     let (start, end) = unit
                         .source_entry()
                         .and_then(FunctionSource::shared_range)
@@ -425,15 +445,25 @@ impl DynamicUnits {
                         .expect("trimmed slice in bounds");
                     unit.metadata_mut().source = Some(next);
                 }
-                self.shared_sources.remove(&shared_id);
-                self.shared_sources.insert(
-                    new_id,
-                    SharedSourceEntry {
-                        bytes: new_bytes,
-                        users,
-                        check_detach: false,
-                    },
-                );
+                let before_alloc = self.shared_sources.allocation_size();
+                let removed = self.shared_sources.remove(&shared_id);
+                debug_assert!(removed.is_some());
+                let new_entry = SharedSourceEntry {
+                    bytes: new_bytes,
+                    users,
+                    check_detach: false,
+                };
+                if self.shared_sources.capacity() > self.shared_sources.len() {
+                    self.shared_sources.insert(new_id, new_entry);
+                } else {
+                    scratch.extend(self.shared_sources.drain());
+                    self.shared_sources.clear();
+                    for (k, v) in scratch {
+                        self.shared_sources.insert(k, v);
+                    }
+                    self.shared_sources.insert(new_id, new_entry);
+                }
+                debug_assert_eq!(self.shared_sources.allocation_size(), before_alloc);
                 self.shared_source_bytes = self.shared_source_bytes - cand.old_bytes + new_bytes;
             }
         }
