@@ -83,11 +83,17 @@ impl StringRepr {
     }
 
     pub fn from_units(units: &[u16]) -> StringRepr {
-        if units.iter().all(|&unit| unit <= 0xFF) {
+        Self::from_units_with_width(units, units.iter().all(|&unit| unit <= 0xFF))
+    }
+
+    pub(super) fn from_units_with_width(units: &[u16], one_byte: bool) -> StringRepr {
+        if one_byte {
+            debug_assert!(units.iter().all(|&unit| unit <= 0xFF));
             StringRepr::OneByte(Latin1::Owned(
                 units.iter().map(|&unit| unit as u8).collect(),
             ))
         } else {
+            debug_assert!(units.iter().any(|&unit| unit > 0xFF));
             StringRepr::TwoByte(units.into())
         }
     }
@@ -140,12 +146,28 @@ impl StringRepr {
 
     /// The canonical array index (`0 ..= 2^32 - 2`) this string spells, if any.
     pub fn array_index(&self) -> Option<u32> {
-        array_index(self.len(), self.units())
+        match self {
+            StringRepr::OneByte(bytes) => {
+                array_index(bytes.len(), bytes.iter().map(|&byte| u16::from(byte)))
+            }
+            StringRepr::TwoByte(_) => None,
+        }
     }
 
     pub fn content_hash(&self) -> u32 {
-        content_hash(self.units())
+        match self {
+            StringRepr::OneByte(bytes) => content_hash(bytes.iter().map(|&byte| u16::from(byte))),
+            StringRepr::TwoByte(units) => content_hash(units.iter().copied()),
+        }
     }
+}
+
+const FNV_OFFSET: u32 = 0x811C_9DC5;
+const FNV_PRIME: u32 = 0x0100_0193;
+
+#[inline]
+fn hash_step(hash: u32, unit: u16) -> u32 {
+    (hash ^ u32::from(unit)).wrapping_mul(FNV_PRIME)
 }
 
 /// The canonical array index (`0 ..= 2^32 - 2`) that `len` units spell, if any.
@@ -168,11 +190,23 @@ pub fn array_index(len: usize, mut units: impl Iterator<Item = u16>) -> Option<u
 }
 
 pub fn content_hash(units: impl Iterator<Item = u16>) -> u32 {
-    let mut hash: u32 = 0x811C_9DC5;
+    let mut hash = FNV_OFFSET;
     for unit in units {
-        hash = (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193);
+        hash = hash_step(hash, unit);
     }
     hash
+}
+
+/// Content hash of `units`, and whether every unit fits in one byte.
+#[inline]
+pub(super) fn hash_units(units: &[u16]) -> (u32, bool) {
+    let mut hash = FNV_OFFSET;
+    let mut wide = 0u16;
+    for &unit in units {
+        wide |= unit;
+        hash = hash_step(hash, unit);
+    }
+    (hash, wide <= 0xFF)
 }
 
 /// What keeps an atom alive besides its holders.

@@ -16,7 +16,7 @@ use super::property;
 use super::{Cx, Throw};
 use crate::heap::Heap;
 use crate::heap::atom::PropertyKey;
-use crate::heap::object::{NONE, flags};
+use crate::heap::object::flags;
 use crate::heap::string::StringRepr;
 use crate::runtime::Names;
 use crate::value::{Kind, ObjectId, StringId, Value};
@@ -491,17 +491,8 @@ pub(crate) fn to_property_key(cx: &mut Cx<'_>, value: Value) -> Result<PropertyK
         }
         Kind::String => {
             let id = value.as_string().unwrap();
-            let record = cx.heap.string(id);
-            if record.is_atom {
-                return Ok(if record.array_index == NONE {
-                    PropertyKey::atom(id)
-                } else {
-                    PropertyKey::index(record.array_index).unwrap_or(PropertyKey::atom(id))
-                });
-            }
-            let units = units(cx.heap, id);
             cx.heap
-                .property_key_units(&units)
+                .property_key_string(id)
                 .map_err(|error| heap_error(cx, error))
         }
         Kind::Symbol => Ok(PropertyKey::symbol(value.as_symbol().unwrap())),

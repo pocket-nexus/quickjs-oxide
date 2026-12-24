@@ -1515,7 +1515,11 @@ impl Heap {
 
     /// The atom with this content.
     pub fn intern(&mut self, text: &str) -> Result<StringId, HeapError> {
-        self.intern_repr(StringRepr::from_text(text))
+        if text.is_ascii() {
+            return self.intern_latin1(text.as_bytes());
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        self.intern_units(&units)
     }
 
     /// Intern a permanent name, borrowing its bytes when it is ASCII.
@@ -1523,8 +1527,15 @@ impl Heap {
         self.intern_repr(StringRepr::from_static(text))
     }
 
+    /// The atom of the UTF-16 string `units`; it allocates only when the
+    /// atom is new.
     pub fn intern_units(&mut self, units: &[u16]) -> Result<StringId, HeapError> {
-        self.intern_repr(StringRepr::from_units(units))
+        let (hash, one_byte) = string::hash_units(units);
+        if let Some(id) = self.atoms.find_units(&self.strings, units, hash) {
+            self.retain_atom(id);
+            return Ok(id);
+        }
+        self.insert_atom(StringRepr::from_units_with_width(units, one_byte), hash)
     }
 
     /// The atom of the Latin-1 string `bytes`; it allocates only when the
@@ -1538,15 +1549,27 @@ impl Heap {
         self.insert_atom(StringRepr::OneByte(bytes.into()), hash)
     }
 
-    /// The atom with the content of `string` (itself, if it is one).
+    /// The atom with the content of `string` (itself, if it is one); it
+    /// allocates only when no matching atom exists yet.
     pub fn intern_string(&mut self, string: StringId) -> Result<StringId, HeapError> {
         let record = self.string(string);
         if record.is_atom {
             self.retain_atom(string);
             return Ok(string);
         }
-        let repr = record.repr().clone();
-        self.intern_repr(repr)
+        self.intern_non_atom(string)
+    }
+
+    /// Interns a flattened non-atom string by borrowing its content first.
+    fn intern_non_atom(&mut self, string: StringId) -> Result<StringId, HeapError> {
+        let repr = self.strings.get(string.0).repr();
+        let hash = repr.content_hash();
+        if let Some(id) = self.atoms.find(&self.strings, repr, hash) {
+            self.retain_atom(id);
+            return Ok(id);
+        }
+        let repr = repr.clone();
+        self.insert_atom(repr, hash)
     }
 
     fn key_for_repr(&mut self, repr: StringRepr) -> Result<PropertyKey, HeapError> {
@@ -1560,7 +1583,11 @@ impl Heap {
     /// array index below 2^31 (which never enters the atom table), otherwise
     /// an atom.
     pub fn property_key(&mut self, text: &str) -> Result<PropertyKey, HeapError> {
-        self.key_for_repr(StringRepr::from_text(text))
+        if text.is_ascii() {
+            return self.property_key_latin1(text.as_bytes());
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        Ok(PropertyKey::atom(self.intern_units(&units)?))
     }
 
     pub(crate) fn static_property_key(
@@ -1570,8 +1597,14 @@ impl Heap {
         self.key_for_repr(StringRepr::from_static(text))
     }
 
+    /// [`Self::property_key`] for the UTF-16 string `units`.
     pub fn property_key_units(&mut self, units: &[u16]) -> Result<PropertyKey, HeapError> {
-        self.key_for_repr(StringRepr::from_units(units))
+        if let Some(key) =
+            string::array_index(units.len(), units.iter().copied()).and_then(PropertyKey::index)
+        {
+            return Ok(key);
+        }
+        Ok(PropertyKey::atom(self.intern_units(units)?))
     }
 
     /// [`Self::property_key`] for the Latin-1 string `bytes`.
@@ -1581,6 +1614,25 @@ impl Heap {
             return Ok(key);
         }
         Ok(PropertyKey::atom(self.intern_latin1(bytes)?))
+    }
+
+    /// [`Self::property_key`] for an existing string `string`; it allocates
+    /// only when no matching atom exists yet.
+    pub fn property_key_string(&mut self, string: StringId) -> Result<PropertyKey, HeapError> {
+        let record = self.string(string);
+        if record.is_atom {
+            if record.array_index != NONE
+                && let Some(key) = PropertyKey::index(record.array_index)
+            {
+                return Ok(key);
+            }
+            self.retain_atom(string);
+            return Ok(PropertyKey::atom(string));
+        }
+        if let Some(key) = record.repr().array_index().and_then(PropertyKey::index) {
+            return Ok(key);
+        }
+        Ok(PropertyKey::atom(self.intern_non_atom(string)?))
     }
 
     pub fn alloc_symbol(

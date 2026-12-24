@@ -250,3 +250,188 @@ fn symbols_and_bigints_are_traced() {
         "no negative zero"
     );
 }
+
+#[test]
+fn latin1_utf16_and_string_entries_share_atoms_in_either_order() {
+    let mut heap = Heap::default();
+
+    // Units first, then Latin-1, then &str, then non-atom StringId.
+    let cafe_units = [0x63u16, 0x61, 0x66, 0xE9];
+    let cafe_bytes = [0x63u8, 0x61, 0x66, 0xE9];
+    let cafe = heap.intern_units(&cafe_units).unwrap();
+    assert_eq!(heap.intern_latin1(&cafe_bytes).unwrap(), cafe);
+    assert_eq!(heap.intern("caf\u{e9}").unwrap(), cafe);
+    let plain_cafe = heap.alloc_string("caf\u{e9}").unwrap();
+    assert_ne!(plain_cafe, cafe);
+    assert_eq!(heap.intern_string(plain_cafe).unwrap(), cafe);
+    assert_eq!(
+        heap.property_key_string(plain_cafe).unwrap(),
+        PropertyKey::atom(cafe)
+    );
+
+    // Boundary between OneByte (0xFF) and TwoByte (0x0100).
+    let max_one_byte = heap.intern_units(&[0x00FF]).unwrap();
+    assert_eq!(heap.intern_latin1(&[0xFF]).unwrap(), max_one_byte);
+    let min_two_byte = heap.intern_units(&[0x0100]).unwrap();
+    assert_ne!(min_two_byte, max_one_byte);
+    let plain_two_byte = heap.alloc_string_units(&[0x0100]).unwrap();
+    assert_eq!(heap.intern_string(plain_two_byte).unwrap(), min_two_byte);
+
+    // Rope flattened and matched against an existing atom, plus a new rope miss.
+    let left = heap.intern("pre").unwrap();
+    let right = heap.intern("fix").unwrap();
+    let existing = heap.intern("prefix").unwrap();
+    let rope_hit = heap.alloc_rope(left, right).unwrap();
+    assert_eq!(heap.intern_string(rope_hit).unwrap(), existing);
+    assert_eq!(
+        heap.property_key_string(rope_hit).unwrap(),
+        PropertyKey::atom(existing)
+    );
+
+    let rope_miss = heap.alloc_rope(right, left).unwrap();
+    let fixpre = heap.intern_string(rope_miss).unwrap();
+    assert_ne!(fixpre, rope_miss);
+    assert_eq!(heap.intern_latin1(b"fixpre").unwrap(), fixpre);
+    assert_eq!(
+        heap.intern_units(&[
+            b'f' as u16,
+            b'i' as u16,
+            b'x' as u16,
+            b'p' as u16,
+            b'r' as u16,
+            b'e' as u16
+        ])
+        .unwrap(),
+        fixpre
+    );
+
+    // Property keys from strings: immediate index vs large index vs name.
+    let zero_plain = heap.alloc_string("0").unwrap();
+    assert_eq!(
+        heap.property_key_string(zero_plain).unwrap(),
+        PropertyKey::index(0).unwrap()
+    );
+    let large_plain = heap.alloc_string("2147483648").unwrap();
+    let KeyKind::String(large_atom) = heap.property_key_string(large_plain).unwrap().kind() else {
+        unreachable!();
+    };
+    assert_eq!(heap.string(large_atom).array_index, 1 << 31);
+    assert_eq!(
+        heap.property_key_string(large_atom).unwrap(),
+        PropertyKey::atom(large_atom)
+    );
+
+    // An immediate-index atom is not pinned when converted to a PropertyKey::Index.
+    heap.set_atom_mode(AtomMode::Weak);
+    let weak_zero_atom = heap.intern("0").unwrap();
+    heap.set_atom_mode(AtomMode::Pin);
+    assert_eq!(
+        heap.property_key_string(weak_zero_atom).unwrap(),
+        PropertyKey::index(0).unwrap()
+    );
+    heap.set_atom_mode(AtomMode::Weak);
+    heap.collect();
+    assert!(!heap.is_live(Value::string(weak_zero_atom)));
+}
+
+#[test]
+fn hash_collisions_compare_content_across_entries_and_gc() {
+    // Five distinct strings with the same 32-bit FNV-1a content hash (0x5d8b6dab):
+    // two 5-unit ASCII strings, one 6-unit Latin-1 string, and two 6-unit TwoByte strings.
+    let ascii_a: &[u8] = b"alpha";
+    let ascii_a_units: Vec<u16> = ascii_a.iter().map(|&b| u16::from(b)).collect();
+    let ascii_b: &[u8] = b"lAQc3";
+    let ascii_b_units: Vec<u16> = ascii_b.iter().map(|&b| u16::from(b)).collect();
+    let latin1_bytes: &[u8] = &[0xF6, b'o', b'j', b'K', b'H', b'J'];
+    let latin1_units: Vec<u16> = latin1_bytes.iter().map(|&b| u16::from(b)).collect();
+    let wide_a: &[u16] = &[
+        0x03B5,
+        b'p' as u16,
+        b'E' as u16,
+        b'U' as u16,
+        b'y' as u16,
+        b'l' as u16,
+    ];
+    let wide_b: &[u16] = &[
+        0x040B,
+        b'_' as u16,
+        b'D' as u16,
+        b'k' as u16,
+        b'G' as u16,
+        b'b' as u16,
+    ];
+
+    let mut heap = Heap::default();
+    heap.set_atom_mode(AtomMode::Weak);
+    let root_mark = heap.roots().mark();
+
+    let id_a = heap.intern_latin1(ascii_a).unwrap();
+    heap.roots().push(Value::string(id_a));
+    let id_b = heap.intern_units(&ascii_b_units).unwrap();
+    heap.roots().push(Value::string(id_b));
+    let id_l = heap.intern_units(&latin1_units).unwrap();
+    heap.roots().push(Value::string(id_l));
+    let id_wa = heap.intern_units(wide_a).unwrap();
+    heap.roots().push(Value::string(id_wa));
+    let id_wb = heap.intern_units(wide_b).unwrap();
+    heap.roots().push(Value::string(id_wb));
+
+    // All five collide in the same bucket yet produce five distinct atoms.
+    let all = [id_a, id_b, id_l, id_wa, id_wb];
+    for (i, &x) in all.iter().enumerate() {
+        for (j, &y) in all.iter().enumerate() {
+            if i == j {
+                assert_eq!(x, y);
+            } else {
+                assert_ne!(x, y);
+            }
+        }
+    }
+    assert_eq!(heap.atom_table().len(), 5);
+
+    // Every entry point resolves each colliding string to its own atom.
+    assert_eq!(heap.intern_units(&ascii_a_units).unwrap(), id_a);
+    assert_eq!(heap.intern_latin1(ascii_b).unwrap(), id_b);
+    assert_eq!(heap.intern_latin1(latin1_bytes).unwrap(), id_l);
+    assert_eq!(heap.intern_units(wide_a).unwrap(), id_wa);
+    assert_eq!(heap.intern_units(wide_b).unwrap(), id_wb);
+
+    // Non-atom strings colliding on hash resolve to their matching atoms without duplicating.
+    let plain_a = heap.alloc_string_units(&ascii_a_units).unwrap();
+    heap.roots().push(Value::string(plain_a));
+    let plain_l = heap.alloc_string_units(&latin1_units).unwrap();
+    heap.roots().push(Value::string(plain_l));
+    let plain_wa = heap.alloc_string_units(wide_a).unwrap();
+    heap.roots().push(Value::string(plain_wa));
+    let plain_wb = heap.alloc_string_units(wide_b).unwrap();
+    heap.roots().push(Value::string(plain_wb));
+    assert_eq!(heap.intern_string(plain_a).unwrap(), id_a);
+    assert_eq!(heap.intern_string(plain_l).unwrap(), id_l);
+    assert_eq!(heap.intern_string(plain_wa).unwrap(), id_wa);
+    assert_eq!(heap.intern_string(plain_wb).unwrap(), id_wb);
+    assert_eq!(heap.atom_table().len(), 5);
+
+    // Pin two colliding atoms (one OneByte, one TwoByte), sweep the rest, and verify.
+    heap.set_atom_mode(AtomMode::Pin);
+    assert_eq!(heap.intern_units(&latin1_units).unwrap(), id_l);
+    assert_eq!(heap.intern_string(plain_wa).unwrap(), id_wa);
+    heap.roots().truncate(root_mark);
+    heap.set_atom_mode(AtomMode::Weak);
+    heap.collect();
+
+    assert!(!heap.is_live(Value::string(id_a)));
+    assert!(!heap.is_live(Value::string(id_b)));
+    assert!(heap.is_live(Value::string(id_l)));
+    assert!(heap.is_live(Value::string(id_wa)));
+    assert!(!heap.is_live(Value::string(id_wb)));
+    assert_eq!(heap.atom_table().len(), 2);
+
+    assert_eq!(heap.intern_latin1(latin1_bytes).unwrap(), id_l);
+    assert_eq!(heap.intern_units(wide_a).unwrap(), id_wa);
+    let new_wb = heap.intern_units(wide_b).unwrap();
+    heap.roots().push(Value::string(new_wb));
+    assert_ne!(new_wb, id_l);
+    assert_ne!(new_wb, id_wa);
+    assert_eq!(heap.atom_table().len(), 3);
+    heap.verify();
+}

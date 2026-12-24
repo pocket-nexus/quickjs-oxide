@@ -154,6 +154,27 @@ impl AtomTable {
         })
     }
 
+    /// [`Self::find`] for a slice of UTF-16 code units, matching either
+    /// canonical representation.
+    pub fn find_units(
+        &self,
+        strings: &Arena<StringRecord>,
+        units: &[u16],
+        hash: u32,
+    ) -> Option<StringId> {
+        self.find_by(hash, |id| match strings.get(id.0).flat() {
+            Some(StringRepr::OneByte(atom)) => {
+                atom.len() == units.len()
+                    && atom
+                        .iter()
+                        .zip(units)
+                        .all(|(&byte, &unit)| u16::from(byte) == unit)
+            }
+            Some(StringRepr::TwoByte(atom)) => **atom == *units,
+            None => false,
+        })
+    }
+
     fn find_by(&self, hash: u32, matches: impl Fn(&StringId) -> bool) -> Option<StringId> {
         let bucket = *self.buckets.get(&hash)?;
         if bucket & OVERFLOW == 0 {
@@ -402,5 +423,183 @@ mod tests {
         );
         assert_eq!(PropertyKey::index(7).unwrap().to_value(), Value::int32(7));
         assert_eq!(PropertyKey::index(7).unwrap().heap_value(), None);
+    }
+
+    #[test]
+    fn borrowed_hits_succeed_at_the_cap_and_misses_fail_cleanly() {
+        let mut heap = Heap::default();
+        let latin1_bytes = [b'c', b'a', b'f', 0xE9];
+        let latin1_units = [0x63u16, 0x61, 0x66, 0xE9];
+        let wide_units = [0x03B1u16, 0x03B2];
+
+        let latin1_atom = heap.intern_latin1(&latin1_bytes).unwrap();
+        let wide_atom = heap.intern_units(&wide_units).unwrap();
+        let plain_latin1 = heap.alloc_string_units(&latin1_units).unwrap();
+        heap.roots().push(Value::string(plain_latin1));
+        let plain_wide = heap.alloc_string_units(&wide_units).unwrap();
+        heap.roots().push(Value::string(plain_wide));
+        let plain_new = heap.alloc_string("unseen_atom_name").unwrap();
+        heap.roots().push(Value::string(plain_new));
+        let rope_left = heap.intern_pinned("un").unwrap();
+        let rope_right = heap.intern_pinned("it").unwrap();
+        let rope_hit_atom = heap.intern_pinned("unit").unwrap();
+        let rope_hit = heap.alloc_rope(rope_left, rope_right).unwrap();
+        heap.roots().push(Value::string(rope_hit));
+        heap.collect();
+
+        let before = heap.bytes();
+        let atoms_before = heap.atoms.len();
+        let live_before = heap.live_strings();
+        heap.gc_mut().limits.max_bytes = before;
+
+        // Borrowed hits allocate nothing and succeed at the exact cap.
+        assert_eq!(heap.intern_units(&latin1_units), Ok(latin1_atom));
+        assert_eq!(heap.intern_units(&wide_units), Ok(wide_atom));
+        assert_eq!(heap.intern_string(plain_latin1), Ok(latin1_atom));
+        assert_eq!(heap.intern_string(plain_wide), Ok(wide_atom));
+        assert_eq!(
+            heap.property_key_units(&latin1_units),
+            Ok(PropertyKey::atom(latin1_atom))
+        );
+        assert_eq!(
+            heap.property_key_string(plain_wide),
+            Ok(PropertyKey::atom(wide_atom))
+        );
+        assert_eq!(
+            heap.property_key_units(&[b'4' as u16, b'2' as u16]),
+            Ok(PropertyKey::index(42).unwrap())
+        );
+        assert_eq!(heap.bytes(), before);
+        assert_eq!(heap.atoms.len(), atoms_before);
+        assert_eq!(heap.live_strings(), live_before);
+
+        // Flattening a rope to hit an existing atom consumes only its own
+        // flattening reserve, with no copy or new atom record.
+        let rope_cap = heap.bytes() + heap.flattening_reserve();
+        heap.gc_mut().limits.max_bytes = rope_cap;
+        assert_eq!(heap.intern_string(rope_hit), Ok(rope_hit_atom));
+        assert_eq!(heap.bytes(), rope_cap);
+        assert_eq!(heap.atoms.len(), atoms_before);
+        assert_eq!(heap.live_strings(), live_before);
+
+        // Misses at the cap fail cleanly without adding records or table entries.
+        let new_units = [b'n' as u16, b'e' as u16, b'w' as u16, 0x03B1];
+        assert_eq!(heap.intern_units(&new_units), Err(HeapError::OutOfMemory));
+        assert_eq!(heap.intern_string(plain_new), Err(HeapError::OutOfMemory));
+        assert_eq!(heap.atoms.len(), atoms_before);
+        assert_eq!(heap.live_strings(), live_before);
+        assert!(heap.bytes() <= rope_cap);
+    }
+
+    #[test]
+    fn borrowed_hits_respect_hold_and_pin_modes() {
+        use super::super::AtomMode;
+
+        let mut heap = Heap::default();
+        heap.set_atom_mode(AtomMode::Weak);
+        let units = [b'h' as u16, b'e' as u16, b'l' as u16, b'd' as u16];
+        let wide = [0x03B1u16, 0x03B2];
+        let root_mark = heap.roots().mark();
+        let weak_latin1 = heap.intern_latin1(b"held").unwrap();
+        heap.roots().push(Value::string(weak_latin1));
+        let weak_wide = heap.intern_units(&wide).unwrap();
+        heap.roots().push(Value::string(weak_wide));
+        let plain_wide = heap.alloc_string_units(&wide).unwrap();
+        heap.roots().push(Value::string(plain_wide));
+
+        let mark = heap.held_atoms_mark();
+        heap.set_atom_mode(AtomMode::Hold);
+        // Hits in Hold mode promote existing weak atoms to Held.
+        assert_eq!(heap.intern_units(&units), Ok(weak_latin1));
+        assert_eq!(heap.intern_string(plain_wide), Ok(weak_wide));
+        // Repeated hits do not push duplicate held entries.
+        let held_after_first = heap.held_atoms_mark();
+        assert_eq!(heap.intern_units(&units), Ok(weak_latin1));
+        assert_eq!(heap.intern_string(plain_wide), Ok(weak_wide));
+        assert_eq!(heap.held_atoms_mark(), held_after_first);
+
+        heap.roots().truncate(root_mark);
+        heap.set_atom_mode(AtomMode::Weak);
+        heap.collect();
+        assert!(heap.is_live(Value::string(weak_latin1)));
+        assert!(heap.is_live(Value::string(weak_wide)));
+
+        heap.release_held_atoms(mark);
+        heap.collect();
+        assert!(!heap.is_live(Value::string(weak_latin1)));
+        assert!(!heap.is_live(Value::string(weak_wide)));
+    }
+
+    #[test]
+    fn find_units_and_find_resolve_mixed_width_collisions() {
+        let ascii_a = b"alpha";
+        let ascii_a_units: Vec<u16> = ascii_a.iter().map(|&b| u16::from(b)).collect();
+        let ascii_b = b"lAQc3";
+        let ascii_b_units: Vec<u16> = ascii_b.iter().map(|&b| u16::from(b)).collect();
+        let latin1_bytes = [0xF6u8, b'o', b'j', b'K', b'H', b'J'];
+        let latin1_units: Vec<u16> = latin1_bytes.iter().map(|&b| u16::from(b)).collect();
+        let wide_a = [
+            0x03B5u16,
+            b'p' as u16,
+            b'E' as u16,
+            b'U' as u16,
+            b'y' as u16,
+            b'l' as u16,
+        ];
+        let wide_b = [
+            0x040Bu16,
+            b'_' as u16,
+            b'D' as u16,
+            b'k' as u16,
+            b'G' as u16,
+            b'b' as u16,
+        ];
+
+        let (hash, one_byte) = super::super::string::hash_units(&ascii_a_units);
+        assert!(one_byte);
+        assert_eq!(
+            super::super::string::hash_units(&ascii_b_units),
+            (hash, true)
+        );
+        assert_eq!(
+            super::super::string::hash_units(&latin1_units),
+            (hash, true)
+        );
+        assert_eq!(super::super::string::hash_units(&wide_a), (hash, false));
+        assert_eq!(super::super::string::hash_units(&wide_b), (hash, false));
+
+        let mut heap = Heap::default();
+        let id_a = heap.intern_latin1(ascii_a).unwrap();
+        let id_b = heap.intern_units(&ascii_b_units).unwrap();
+        let id_l = heap.intern_units(&latin1_units).unwrap();
+        let id_wa = heap.intern_units(&wide_a).unwrap();
+        let id_wb = heap.intern_units(&wide_b).unwrap();
+
+        assert_eq!(heap.atoms.collisions.len(), 1);
+        assert_eq!(heap.atoms.collisions[0].len(), 5);
+        assert_eq!(
+            heap.atoms.find_units(&heap.strings, &ascii_a_units, hash),
+            Some(id_a)
+        );
+        assert_eq!(
+            heap.atoms.find_units(&heap.strings, &ascii_b_units, hash),
+            Some(id_b)
+        );
+        assert_eq!(
+            heap.atoms.find_units(&heap.strings, &latin1_units, hash),
+            Some(id_l)
+        );
+        assert_eq!(
+            heap.atoms.find_units(&heap.strings, &wide_a, hash),
+            Some(id_wa)
+        );
+        assert_eq!(
+            heap.atoms.find_units(&heap.strings, &wide_b, hash),
+            Some(id_wb)
+        );
+        assert_eq!(
+            heap.atoms.find_one_byte(&heap.strings, &latin1_bytes, hash),
+            Some(id_l)
+        );
     }
 }
