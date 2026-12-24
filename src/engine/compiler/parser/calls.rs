@@ -196,7 +196,13 @@ impl<'source> Parser<'source> {
                 packed.push(callee); // new.target == callee
                 packed.extend_from_slice(&args);
                 let range = self.current_ir_mut().hir.push_args(&packed);
-                self.emit_push_at(HirOp::Construct { callee, args: range }, site);
+                self.emit_push_at(
+                    HirOp::Construct {
+                        callee,
+                        args: range,
+                    },
+                    site,
+                );
             }
             ParsedCallArgs::Spread(args_arr) => {
                 self.record_compat_extra(3);

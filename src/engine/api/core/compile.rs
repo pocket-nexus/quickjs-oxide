@@ -115,9 +115,7 @@ pub(crate) fn compile_for_core(
         ),
     };
     let lowered = lowered.map_err(|error| match error {
-        CompileTreeError::Front(e) => {
-            front_compile_error(&e, source.raw_bytes(), request.filename)
-        }
+        CompileTreeError::Front(e) => front_compile_error(&e, source.raw_bytes(), request.filename),
         CompileTreeError::Lower(e) => lower_compile_error(compiler, e),
     })?;
     Ok(lowered.function)
@@ -179,11 +177,14 @@ pub(crate) fn compile_module(
     };
     let module_name = crate::engine::value::JsString::try_from_utf8(name)
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
-    compile_module_bytes_into(compiler, source, module_name, debug_info).map_err(|error| match error
-    {
-        CompileTreeError::Front(e) => ModuleCompileError::Front(e),
-        CompileTreeError::Lower(e) => ModuleCompileError::Core(lower_compile_error(compiler, e)),
-    })
+    compile_module_bytes_into(compiler, source, module_name, debug_info).map_err(
+        |error| match error {
+            CompileTreeError::Front(e) => ModuleCompileError::Front(e),
+            CompileTreeError::Lower(e) => {
+                ModuleCompileError::Core(lower_compile_error(compiler, e))
+            }
+        },
+    )
 }
 
 /// `$262.agent.start`'s runner: an agent's script and then its jobs.

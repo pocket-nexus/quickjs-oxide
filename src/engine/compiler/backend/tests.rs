@@ -511,12 +511,20 @@ fn call_plans_and_slot_reuse_stay_compact() {
             .unwrap_or_else(|| panic!("missing child {name}"))
     };
     let set_v = find_unit("setV");
-    assert_eq!(set_v.code.len(), 2, "setV should be SetField + ReturnUndefined");
+    assert_eq!(
+        set_v.code.len(),
+        2,
+        "setV should be SetField + ReturnUndefined"
+    );
     assert_eq!(set_v.code[0].op, Opcode::SetField);
     assert_eq!(set_v.code[1].op, Opcode::ReturnUndefined);
 
     let transfer = find_unit("transfer");
-    assert_eq!(transfer.code.len(), 3, "transfer should be GetField + SetField + ReturnUndefined");
+    assert_eq!(
+        transfer.code.len(),
+        3,
+        "transfer should be GetField + SetField + ReturnUndefined"
+    );
     assert_eq!(transfer.code[2].op, Opcode::ReturnUndefined);
 
     let is_held = find_unit("isHeld");
@@ -529,8 +537,8 @@ fn call_plans_and_slot_reuse_stay_compact() {
     assert_eq!(is_held.code[5].op, Opcode::JTrue);
 
     // 2. call0 probe keeps exact register count without an unused clearing slot.
-    let call0_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("docs/performance/probes/fixed/call0.js");
+    let call0_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/performance/probes/fixed/call0.js");
     let call0_src = std::fs::read_to_string(&call0_path).unwrap();
     let (call0_rt, _call0_root) = lower(&call0_src).expect("compile call0");
     let work = call0_rt

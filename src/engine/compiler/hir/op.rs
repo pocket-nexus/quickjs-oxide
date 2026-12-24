@@ -253,7 +253,9 @@ pub(in crate::engine::compiler) enum HirOp {
     NewTarget,
     ActiveFunction,
     HomeObject,
-    Arguments { mapped: bool },
+    Arguments {
+        mapped: bool,
+    },
     Rest(u16),
     NewRegExp(u32),
     MakeClosure(u32),
@@ -261,30 +263,88 @@ pub(in crate::engine::compiler) enum HirOp {
     NewArray(VRegRange),
 
     // ---- operators ----
-    Unary { op: UnaryOp, src: VReg },
-    Binary { op: BinaryOp, lhs: VReg, rhs: VReg },
-    Compare { op: CmpOp, lhs: VReg, rhs: VReg },
-    ToPropertyKeyOf { obj: VReg, raw: VReg },
+    Unary {
+        op: UnaryOp,
+        src: VReg,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    Compare {
+        op: CmpOp,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    ToPropertyKeyOf {
+        obj: VReg,
+        raw: VReg,
+    },
 
     // ---- writable bindings (resolved) ----
-    GetLocal { local: u16, check: bool },
-    PutLocal { local: u16, val: VReg, check: bool },
-    InitLocal { local: u16, val: VReg },
-    InitDerivedLocal { local: u16, val: VReg },
+    GetLocal {
+        local: u16,
+        check: bool,
+    },
+    PutLocal {
+        local: u16,
+        val: VReg,
+        check: bool,
+    },
+    InitLocal {
+        local: u16,
+        val: VReg,
+    },
+    InitDerivedLocal {
+        local: u16,
+        val: VReg,
+    },
     ClearLocal(u16),
     CloseLocal(u16),
     GetArg(u16),
-    PutArg { arg: u16, val: VReg },
-    GetCapture { slot: u16, check: bool },
-    PutCapture { slot: u16, val: VReg, check: bool },
-    InitCapture { slot: u16, val: VReg },
-    InitDerivedCapture { slot: u16, val: VReg },
-    GetGlobal { slot: u16, or_undef: bool },
-    PutGlobal { slot: u16, val: VReg, define: bool },
+    PutArg {
+        arg: u16,
+        val: VReg,
+    },
+    GetCapture {
+        slot: u16,
+        check: bool,
+    },
+    PutCapture {
+        slot: u16,
+        val: VReg,
+        check: bool,
+    },
+    InitCapture {
+        slot: u16,
+        val: VReg,
+    },
+    InitDerivedCapture {
+        slot: u16,
+        val: VReg,
+    },
+    GetGlobal {
+        slot: u16,
+        or_undef: bool,
+    },
+    PutGlobal {
+        slot: u16,
+        val: VReg,
+        define: bool,
+    },
     DeleteGlobal(u16),
     GlobalRef(u16),
-    GetRef { env: VReg, name: u32, or_undef: bool },
-    PutRef { env: VReg, name: u32, val: VReg },
+    GetRef {
+        env: VReg,
+        name: u32,
+        or_undef: bool,
+    },
+    PutRef {
+        env: VReg,
+        name: u32,
+        val: VReg,
+    },
     /// Constant assignment error as an instruction (may be replaced by a
     /// terminator or kept in-block when resolved from an identifier write).
     ThrowConstAssign(u32),
@@ -294,71 +354,185 @@ pub(in crate::engine::compiler) enum HirOp {
     Copy(VReg),
 
     // ---- properties & literals ----
-    GetField { obj: VReg, name: u32 },
-    PutField { obj: VReg, name: u32, val: VReg },
-    DefineField { obj: VReg, name: u32, val: VReg },
-    DeleteField { obj: VReg, name: u32 },
-    GetElem { obj: VReg, key: VReg },
-    PutElem { obj: VReg, key: VReg, val: VReg },
-    DefineElem { obj: VReg, key: VReg, val: VReg },
-    DeleteElem { obj: VReg, key: VReg },
-    SetProto { obj: VReg, proto: VReg },
-    CopyData { dst: VReg, src: VReg },
-    CopyDataExcluded { dst: VReg, src: VReg, excluded: VReg },
+    GetField {
+        obj: VReg,
+        name: u32,
+    },
+    PutField {
+        obj: VReg,
+        name: u32,
+        val: VReg,
+    },
+    DefineField {
+        obj: VReg,
+        name: u32,
+        val: VReg,
+    },
+    DeleteField {
+        obj: VReg,
+        name: u32,
+    },
+    GetElem {
+        obj: VReg,
+        key: VReg,
+    },
+    PutElem {
+        obj: VReg,
+        key: VReg,
+        val: VReg,
+    },
+    DefineElem {
+        obj: VReg,
+        key: VReg,
+        val: VReg,
+    },
+    DeleteElem {
+        obj: VReg,
+        key: VReg,
+    },
+    SetProto {
+        obj: VReg,
+        proto: VReg,
+    },
+    CopyData {
+        dst: VReg,
+        src: VReg,
+    },
+    CopyDataExcluded {
+        dst: VReg,
+        src: VReg,
+        excluded: VReg,
+    },
     /// Index into `HirColdOps::method_defs`.
     DefineMethod(u32),
     /// Index into `HirColdOps::method_defs_computed`.
     DefineMethodComputed(u32),
-    SetName { func: VReg, name: u32 },
-    SetNameComputed { func: VReg, key: VReg },
+    SetName {
+        func: VReg,
+        name: u32,
+    },
+    SetNameComputed {
+        func: VReg,
+        key: VReg,
+    },
 
     // ---- calls & spread ----
-    Call { callee: VReg, args: VRegRange },
+    Call {
+        callee: VReg,
+        args: VRegRange,
+    },
     /// `args[0]` is callee, `args[1..]` are arguments.
-    CallMethod { recv: VReg, args: VRegRange },
+    CallMethod {
+        recv: VReg,
+        args: VRegRange,
+    },
     /// `args[0]` is `new.target`, `args[1..]` are arguments.
-    Construct { callee: VReg, args: VRegRange },
-    CallSpread { callee: VReg, recv: VReg, args_arr: VReg },
-    ConstructSpread { callee: VReg, new_target: VReg, args_arr: VReg },
+    Construct {
+        callee: VReg,
+        args: VRegRange,
+    },
+    CallSpread {
+        callee: VReg,
+        recv: VReg,
+        args_arr: VReg,
+    },
+    ConstructSpread {
+        callee: VReg,
+        new_target: VReg,
+        args_arr: VReg,
+    },
     /// Direct-eval syntactic call site (runs as indirect eval per TARGET-DIRECT-EVAL-001,
     /// marked for backtrace fidelity).
-    EvalCall { callee: VReg, args: VRegRange },
-    EvalCallSpread { callee: VReg, args_arr: VReg },
+    EvalCall {
+        callee: VReg,
+        args: VRegRange,
+    },
+    EvalCallSpread {
+        callee: VReg,
+        args_arr: VReg,
+    },
     /// Untagged or tagged template call preserving the full u32 count for
     /// QuickJS stack-limit compatibility before lowering.
     /// When `method == true`, `args` is `[recv, callee, ...actuals]`.
     /// When `method == false`, `args` is `[callee, ...actuals]`.
-    TemplateCall { args: VRegRange, method: bool },
+    TemplateCall {
+        args: VRegRange,
+        method: bool,
+    },
     /// Appends `src` elements to `arr` starting at `idx`, producing the new
     /// index in `dst`.
-    AppendSpread { arr: VReg, idx: VReg, src: VReg },
-    ImportCall { spec: VReg, opts: VReg },
+    AppendSpread {
+        arr: VReg,
+        idx: VReg,
+        src: VReg,
+    },
+    ImportCall {
+        spec: VReg,
+        opts: VReg,
+    },
 
     // ---- iteration ----
     ForInStart(VReg),
-    IterStart { iter: IterVar, iterable: VReg, generic: bool },
-    IterStartAsync { iter: IterVar, iterable: VReg },
+    IterStart {
+        iter: IterVar,
+        iterable: VReg,
+        generic: bool,
+    },
+    IterStartAsync {
+        iter: IterVar,
+        iterable: VReg,
+    },
     /// Writes value into `dst` and done flag into `done_dst`.
-    IterNext { iter: IterVar, done_dst: VReg },
+    IterNext {
+        iter: IterVar,
+        done_dst: VReg,
+    },
     /// Writes raw promise into `dst`.
-    IterNextRaw { iter: IterVar },
+    IterNextRaw {
+        iter: IterVar,
+    },
     /// Reads settled result, writing value into `dst` and done flag into `done_dst`.
-    IterResult { iter: IterVar, settled: VReg, done_dst: VReg },
+    IterResult {
+        iter: IterVar,
+        settled: VReg,
+        done_dst: VReg,
+    },
     IterClose(IterVar),
     /// Reads slot 0 (the iterator object) of `iter` into `dst`.
     IterObject(IterVar),
-    IterCallNext { iter: IterVar, arg: VReg },
-    IterCallReturn { iter: IterVar, arg: VReg, missing_dst: VReg },
-    IterCallReturnNoArg { iter: IterVar, arg: VReg, missing_dst: VReg },
-    IterCallThrow { iter: IterVar, arg: VReg, missing_dst: VReg },
+    IterCallNext {
+        iter: IterVar,
+        arg: VReg,
+    },
+    IterCallReturn {
+        iter: IterVar,
+        arg: VReg,
+        missing_dst: VReg,
+    },
+    IterCallReturnNoArg {
+        iter: IterVar,
+        arg: VReg,
+        missing_dst: VReg,
+    },
+    IterCallThrow {
+        iter: IterVar,
+        arg: VReg,
+        missing_dst: VReg,
+    },
     IterCheckObject(VReg),
 
     // ---- suspension ----
     InitialYield,
     /// Yields `val`; resumption writes sent value into `dst` and kind into `kind_dst`.
-    Yield { val: VReg, kind_dst: VReg },
+    Yield {
+        val: VReg,
+        kind_dst: VReg,
+    },
     /// `yield*` suspension; resumption writes value into `dst` and kind into `kind_dst`.
-    YieldStar { val: VReg, kind_dst: VReg },
+    YieldStar {
+        val: VReg,
+        kind_dst: VReg,
+    },
     /// Awaits `val`; resumption writes fulfilled value into `dst`.
     Await(VReg),
 
@@ -367,20 +541,52 @@ pub(in crate::engine::compiler) enum HirOp {
     InitDerived,
     /// Index into `HirColdOps::class_defs`. Writes ctor into `dst`, proto into `proto_dst`.
     MakeClass(u32),
-    InstallFields { ctor: VReg, proto: VReg, init: VReg },
-    InitFields { recv: VReg, ctor: VReg },
-    RunStaticInit { ctor: VReg, init: VReg },
+    InstallFields {
+        ctor: VReg,
+        proto: VReg,
+        init: VReg,
+    },
+    InitFields {
+        recv: VReg,
+        ctor: VReg,
+    },
+    RunStaticInit {
+        ctor: VReg,
+        init: VReg,
+    },
     CallStaticBlock(VReg),
     GetSuper(VReg),
-    GetSuperValue { recv: VReg, base: VReg, key: VReg },
+    GetSuperValue {
+        recv: VReg,
+        base: VReg,
+        key: VReg,
+    },
     /// Index into `HirColdOps::super_puts`.
     PutSuperValue(u32),
     InitPrivateName(u16),
-    InitPrivateMethod { local: u16, home: VReg, method: VReg },
-    GetPrivate { obj: VReg, source: PrivateSource },
-    PutPrivate { obj: VReg, val: VReg, source: PrivateSource },
-    DefinePrivate { obj: VReg, val: VReg, source: PrivateSource },
-    PrivateIn { obj: VReg, source: PrivateSource },
+    InitPrivateMethod {
+        local: u16,
+        home: VReg,
+        method: VReg,
+    },
+    GetPrivate {
+        obj: VReg,
+        source: PrivateSource,
+    },
+    PutPrivate {
+        obj: VReg,
+        val: VReg,
+        source: PrivateSource,
+    },
+    DefinePrivate {
+        obj: VReg,
+        val: VReg,
+        source: PrivateSource,
+    },
+    PrivateIn {
+        obj: VReg,
+        source: PrivateSource,
+    },
     ThrowDeleteSuper,
 
     // ---- parser/resolution markers (expanded before backend lowering) ----
@@ -388,7 +594,10 @@ pub(in crate::engine::compiler) enum HirOp {
     PrepareCatchScope(ScopeId),
     LeaveScope(ScopeId),
     ParameterInitializationEnd,
-    ImportMeta { scope: ScopeId, span: SpanId },
+    ImportMeta {
+        scope: ScopeId,
+        span: SpanId,
+    },
     /// Index into `HirColdOps::unresolved_idents`.
     UnresolvedIdent(u32),
     /// Index into `HirColdOps::unresolved_privates`.
@@ -474,9 +683,9 @@ impl HirOp {
                 E::ANY_SUSPEND
             }
 
-            Self::ThrowConstAssign(_)
-            | Self::ThrowRedeclaration(_)
-            | Self::ThrowDeleteSuper => E::THROW,
+            Self::ThrowConstAssign(_) | Self::ThrowRedeclaration(_) | Self::ThrowDeleteSuper => {
+                E::THROW
+            }
 
             Self::SetName { .. }
             | Self::SetNameComputed { .. }
@@ -495,8 +704,7 @@ impl HirOp {
     #[inline]
     pub(in crate::engine::compiler) fn extra_dst(&self, cold: &HirColdOps) -> Option<VReg> {
         match *self {
-            Self::IterNext { done_dst, .. }
-            | Self::IterResult { done_dst, .. } => Some(done_dst),
+            Self::IterNext { done_dst, .. } | Self::IterResult { done_dst, .. } => Some(done_dst),
             Self::IterCallReturn { missing_dst, .. }
             | Self::IterCallReturnNoArg { missing_dst, .. }
             | Self::IterCallThrow { missing_dst, .. } => Some(missing_dst),
@@ -734,7 +942,11 @@ impl HirInsn {
     pub(in crate::engine::compiler) const NO_SITE: u32 = u32::MAX;
 
     #[inline]
-    pub(in crate::engine::compiler) const fn new(dst: VReg, site: Option<SourceOffset>, op: HirOp) -> Self {
+    pub(in crate::engine::compiler) const fn new(
+        dst: VReg,
+        site: Option<SourceOffset>,
+        op: HirOp,
+    ) -> Self {
         Self {
             dst,
             site: match site {
@@ -810,7 +1022,11 @@ pub(in crate::engine::compiler) enum HirTerminator {
 
 impl HirTerminator {
     /// Visit every `VReg` read by this terminator (condition/return/throw and edge args).
-    pub(in crate::engine::compiler) fn for_each_use(&self, arg_pool: &[VReg], mut f: impl FnMut(VReg)) {
+    pub(in crate::engine::compiler) fn for_each_use(
+        &self,
+        arg_pool: &[VReg],
+        mut f: impl FnMut(VReg),
+    ) {
         match *self {
             Self::Goto { args, .. } => {
                 for &v in &arg_pool[args.start as usize..(args.start + args.len) as usize] {
@@ -824,10 +1040,14 @@ impl HirTerminator {
                 ..
             } => {
                 f(cond);
-                for &v in &arg_pool[then_args.start as usize..(then_args.start + then_args.len) as usize] {
+                for &v in
+                    &arg_pool[then_args.start as usize..(then_args.start + then_args.len) as usize]
+                {
                     f(v);
                 }
-                for &v in &arg_pool[else_args.start as usize..(else_args.start + else_args.len) as usize] {
+                for &v in
+                    &arg_pool[else_args.start as usize..(else_args.start + else_args.len) as usize]
+                {
                     f(v);
                 }
             }
@@ -838,10 +1058,14 @@ impl HirTerminator {
                 ..
             } => {
                 f(val);
-                for &v in &arg_pool[nullish_args.start as usize..(nullish_args.start + nullish_args.len) as usize] {
+                for &v in &arg_pool
+                    [nullish_args.start as usize..(nullish_args.start + nullish_args.len) as usize]
+                {
                     f(v);
                 }
-                for &v in &arg_pool[non_nullish_args.start as usize..(non_nullish_args.start + non_nullish_args.len) as usize] {
+                for &v in &arg_pool[non_nullish_args.start as usize
+                    ..(non_nullish_args.start + non_nullish_args.len) as usize]
+                {
                     f(v);
                 }
             }
@@ -858,7 +1082,10 @@ impl HirTerminator {
     }
 
     /// Visit every successor block mutably (normal control-flow edges).
-    pub(in crate::engine::compiler) fn for_each_succ_mut(&mut self, mut f: impl FnMut(&mut BlockId)) {
+    pub(in crate::engine::compiler) fn for_each_succ_mut(
+        &mut self,
+        mut f: impl FnMut(&mut BlockId),
+    ) {
         match self {
             Self::Goto { target, .. } => f(target),
             Self::Branch {
@@ -1053,7 +1280,10 @@ impl HirColdOps {
     }
 
     #[inline]
-    pub(in crate::engine::compiler) fn span(&self, id: SpanId) -> crate::engine::compiler::lexer::Span {
+    pub(in crate::engine::compiler) fn span(
+        &self,
+        id: SpanId,
+    ) -> crate::engine::compiler::lexer::Span {
         self.spans[id.0 as usize]
     }
 
@@ -1071,7 +1301,11 @@ mod tests {
 
     #[test]
     fn hir_instruction_stays_compact_and_copy() {
-        assert!(size_of::<HirOp>() <= 16, "HirOp size was {}", size_of::<HirOp>());
+        assert!(
+            size_of::<HirOp>() <= 16,
+            "HirOp size was {}",
+            size_of::<HirOp>()
+        );
         assert!(
             size_of::<HirInsn>() <= 24,
             "HirInsn size was {}",

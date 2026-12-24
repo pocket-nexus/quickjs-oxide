@@ -226,3 +226,64 @@ fn spilled_locals_and_temporaries_share_the_scope() {
     );
     assert_eq!(run_deep(source), "300:299:299:299\n400\n400\n");
 }
+
+#[test]
+fn many_parameters_fit_window_and_spill_with_closures() {
+    let params_list = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let args_list =
+        |n: usize| -> String { (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",") };
+
+    // 246 parameters + spilled locals + closures work under both default and register-stress.
+    let p246 = params_list(246);
+    let a246 = args_list(246);
+    let locals20: String = (0..20).map(|i| format!("let l{i} = {i};")).collect();
+    let src246 = format!(
+        "function f246({p246}) {{ return p0 + p245; }}\n\
+         function g246({p246}) {{ {locals20} const k = () => p0 + p245 + l0 + l19; return k(); }}\n\
+         print(f246({a246}), g246({a246}));"
+    );
+    assert_eq!(run_deep(src246), "245 264\n");
+
+    // 247, 250, and 254 distinct parameters fit directly in the 256-register window
+    // without reserving spill/scratch registers (default configuration, matching main).
+    #[cfg(not(feature = "register-stress"))]
+    {
+        for n in [247usize, 250, 254] {
+            let p = params_list(n);
+            let a = args_list(n);
+            let last = n - 1;
+            let src = format!(
+                "function f({p}) {{ return p0; }}\n\
+                 function g({p}) {{ return p{last}; }}\n\
+                 print(f(42), g({a}));"
+            );
+            assert_eq!(
+                run_deep(src),
+                format!("42 {last}\n"),
+                "failed for {n} params"
+            );
+        }
+
+        // 247 and 250 parameters with spilled locals and closures capturing both
+        // parameters and spilled locals (Tier 2: locals spill while temps stay in window).
+        for n in [247usize, 250] {
+            let p = params_list(n);
+            let a = args_list(n);
+            let last = n - 1;
+            let src = format!(
+                "function h({p}) {{ {locals20} const fn = () => p0 + p{last} + l0 + l19; return fn(); }}\n\
+                 print(h({a}));"
+            );
+            assert_eq!(
+                run_deep(src),
+                format!("{}\n", last + 19),
+                "spilled closure failed for {n} params"
+            );
+        }
+    }
+}

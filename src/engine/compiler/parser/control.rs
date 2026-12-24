@@ -91,7 +91,9 @@ impl<'source> Parser<'source> {
             (target_control.scope, dest_block, crossed)
         };
         if dest_block == BlockId::NONE {
-            return Err(Error::internal("break/continue target block was not allocated"));
+            return Err(Error::internal(
+                "break/continue target block was not allocated",
+            ));
         }
 
         let mut cleanup_scope = current_scope;
@@ -106,9 +108,7 @@ impl<'source> Parser<'source> {
                     let cont_bb = self.alloc_block_in(outer_region);
                     self.seal_with_goto(cont_bb, &[]);
                     self.switch_to_block(cont_bb);
-                    if has_finally
-                        && let Some((fin_bb, ret_var)) = finally_target
-                    {
+                    if has_finally && let Some((fin_bb, ret_var)) = finally_target {
                         let after_fin = self.alloc_block_in(outer_region);
                         self.terminate(
                             HirTerminator::Gosub {
@@ -377,26 +377,25 @@ impl<'source> Parser<'source> {
             let (_, awaited) = self.emit_val_op_at(HirOp::Await(value), Some(return_site));
             value = awaited;
         }
-        let async_iterator_return =
-            if self.current_ir().execution_kind == ExecutionKind::AsyncGenerator
-                && self
-                    .current_ir()
-                    .context
-                    .break_controls
-                    .iter()
-                    .any(|control| {
-                        matches!(
-                            control.kind,
-                            BreakControlKind::DestructuringIterator | BreakControlKind::ForOf
-                        )
-                    })
-            {
-                Some(self.add_constant(HirConstant::Primitive(Value::String(
-                    JsString::from_static("return"),
-                )))?)
-            } else {
-                None
-            };
+        let async_iterator_return = if self.current_ir().execution_kind
+            == ExecutionKind::AsyncGenerator
+            && self
+                .current_ir()
+                .context
+                .break_controls
+                .iter()
+                .any(|control| {
+                    matches!(
+                        control.kind,
+                        BreakControlKind::DestructuringIterator | BreakControlKind::ForOf
+                    )
+                }) {
+            Some(self.add_constant(HirConstant::Primitive(Value::String(
+                JsString::from_static("return"),
+            )))?)
+        } else {
+            None
+        };
 
         let unwind_controls = self
             .current_ir()
@@ -481,9 +480,7 @@ impl<'source> Parser<'source> {
                     let cont_bb = self.alloc_block_in(outer_region);
                     self.seal_with_goto(cont_bb, &[]);
                     self.switch_to_block(cont_bb);
-                    if has_finally
-                        && let Some((fin_bb, ret_var)) = finally_target
-                    {
+                    if has_finally && let Some((fin_bb, ret_var)) = finally_target {
                         let after_fin = self.alloc_block_in(outer_region);
                         self.terminate(
                             HirTerminator::Gosub {

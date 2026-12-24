@@ -460,7 +460,13 @@ impl<'source> Parser<'source> {
         self.seal_with_goto(init_bb, &[]);
 
         self.switch_to_block(assign_bb);
-        self.parse_binding_pattern(pattern, declaration, is_const, BindingSite::Declaration, rhs_param)?;
+        self.parse_binding_pattern(
+            pattern,
+            declaration,
+            is_const,
+            BindingSite::Declaration,
+            rhs_param,
+        )?;
         self.seal_with_goto(done_bb, &[]);
 
         self.switch_to_block(init_bb);
@@ -1282,7 +1288,14 @@ impl<'source> Parser<'source> {
                 )?;
             }
             DestructuringAssignmentReference::Member(MemberReference::Field { obj, key, site }) => {
-                self.emit_void_at(HirOp::PutField { obj, name: key, val }, Some(site));
+                self.emit_void_at(
+                    HirOp::PutField {
+                        obj,
+                        name: key,
+                        val,
+                    },
+                    Some(site),
+                );
             }
             DestructuringAssignmentReference::Member(MemberReference::Computed {
                 obj,
@@ -1503,8 +1516,14 @@ impl<'source> Parser<'source> {
 
         let prop_val = if let Some(key) = fixed_key {
             let key = self.add_constant(HirConstant::Primitive(Value::String(key)))?;
-            self.emit_val_op_at(HirOp::GetField { obj: source, name: key }, Some(target_site))
-                .1
+            self.emit_val_op_at(
+                HirOp::GetField {
+                    obj: source,
+                    name: key,
+                },
+                Some(target_site),
+            )
+            .1
         } else {
             let key = computed_key.expect("computed property has key");
             self.emit_val_op_at(HirOp::GetElem { obj: source, key }, Some(target_site))
@@ -2045,7 +2064,10 @@ impl<'source> Parser<'source> {
             ObjectBindingPropertyKey::Fixed { key, token, .. } => {
                 let key = self.add_constant(HirConstant::Primitive(Value::String(key.clone())))?;
                 self.emit_val_op_at(
-                    HirOp::GetField { obj: source, name: key },
+                    HirOp::GetField {
+                        obj: source,
+                        name: key,
+                    },
                     Some(source_offset(token.span)?),
                 )
                 .1
@@ -2155,7 +2177,10 @@ impl<'source> Parser<'source> {
         let prop_val = if let Some(key) = fixed_key {
             let key = self.add_constant(HirConstant::Primitive(Value::String(key)))?;
             self.emit_val_op_at(
-                HirOp::GetField { obj: source, name: key },
+                HirOp::GetField {
+                    obj: source,
+                    name: key,
+                },
                 Some(source_offset(property_span)?),
             )
             .1

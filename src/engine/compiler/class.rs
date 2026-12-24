@@ -85,7 +85,10 @@ impl<'source> Parser<'source> {
         } else if let Some((name, span)) = &name {
             Some((*name, *span))
         } else {
-            Some((self.intern_name(MODULE_DEFAULT_BINDING_NAME), class_token.span))
+            Some((
+                self.intern_name(MODULE_DEFAULT_BINDING_NAME),
+                class_token.span,
+            ))
         };
 
         let mut deferred_redeclaration = None;
@@ -197,8 +200,7 @@ impl<'source> Parser<'source> {
             let scope = self.current_ir().context.current_scope;
             self.emit_ident_write(*name, *span, scope, IdentAccess::Initialize, ctor, None)?;
         }
-        let static_initializer_start =
-            self.finish_class_static_initializer(ctor, &mut elements)?;
+        let static_initializer_start = self.finish_class_static_initializer(ctor, &mut elements)?;
         self.pop_scope(private_scope)?;
         self.pop_scope(class_scope)?;
 
@@ -403,13 +405,7 @@ impl<'source> Parser<'source> {
                     self.emit_define_method_fixed(home_obj, key_const, func, method_kind, false)?;
                 }
                 ClassPropertyKey::Computed(key_val) => {
-                    self.emit_define_method_computed(
-                        home_obj,
-                        key_val,
-                        func,
-                        method_kind,
-                        false,
-                    )?;
+                    self.emit_define_method_computed(home_obj, key_val, func, method_kind, false)?;
                 }
                 ClassPropertyKey::Private { .. } => unreachable!("private methods were lowered"),
             }

@@ -319,14 +319,13 @@ impl<'source> Parser<'source> {
         kind: DefineMethodKind,
         enumerable: bool,
     ) -> Result<(), Error> {
-        let idx = u32::try_from(self.current_ir().hir.cold.method_defs_computed.len()).map_err(
-            |_| {
+        let idx =
+            u32::try_from(self.current_ir().hir.cold.method_defs_computed.len()).map_err(|_| {
                 Error::new(
                     crate::engine::api::error::ErrorKind::JsInternal,
                     "too many compiler operands",
                 )
-            },
-        )?;
+            })?;
         self.current_ir_mut()
             .hir
             .cold
@@ -352,8 +351,7 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         match property_key {
             ObjectMethodPropertyKey::Fixed(key) => {
-                let key_constant =
-                    self.add_constant(HirConstant::Primitive(Value::String(key)))?;
+                let key_constant = self.add_constant(HirConstant::Primitive(Value::String(key)))?;
                 self.emit_define_method_fixed(obj, key_constant, func, kind, enumerable)
             }
             ObjectMethodPropertyKey::Computed(key) => {

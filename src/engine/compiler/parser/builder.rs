@@ -361,7 +361,13 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         match definition {
             AnonymousFunctionDefinition::Function => {
-                self.emit_void_at(HirOp::SetName { func, name: name_const }, None);
+                self.emit_void_at(
+                    HirOp::SetName {
+                        func,
+                        name: name_const,
+                    },
+                    None,
+                );
                 Ok(())
             }
             AnonymousFunctionDefinition::Class {
@@ -390,7 +396,13 @@ impl<'source> Parser<'source> {
                 static_initializer_start: None,
                 ..
             } => {
-                self.emit_void_at(HirOp::SetName { func, name: name_const }, None);
+                self.emit_void_at(
+                    HirOp::SetName {
+                        func,
+                        name: name_const,
+                    },
+                    None,
+                );
                 Ok(())
             }
         }
@@ -418,11 +430,7 @@ impl<'source> Parser<'source> {
                 }
                 self.current_ir_mut().hir.blocks[bb.index()].ops.insert(
                     at,
-                    HirInsn::new(
-                        VReg::NONE,
-                        None,
-                        HirOp::SetNameComputed { func: ctor, key },
-                    ),
+                    HirInsn::new(VReg::NONE, None, HirOp::SetNameComputed { func: ctor, key }),
                 );
                 Ok(())
             }
@@ -437,6 +445,7 @@ impl<'source> Parser<'source> {
     }
 
     /// Emit an unresolved identifier access into the current block.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::compiler) fn emit_unresolved_ident(
         &mut self,
         name: NameId,
@@ -520,6 +529,7 @@ impl<'source> Parser<'source> {
     }
 
     /// Emit an unresolved private-field operation.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::compiler) fn emit_unresolved_private(
         &mut self,
         name: NameId,

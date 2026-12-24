@@ -44,7 +44,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
         let mut steps = 0;
         while !cursor.is_none() {
             if cursor.index() >= f.regions.len() {
-                return Err(err(format!("region {rid} has out-of-bounds parent {:?}", cursor)));
+                return Err(err(format!(
+                    "region {rid} has out-of-bounds parent {:?}",
+                    cursor
+                )));
             }
             steps += 1;
             if steps > f.regions.len() {
@@ -55,7 +58,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
         match reg.kind {
             HirRegionKind::Catch { handler } => {
                 if handler.index() >= nblocks {
-                    return Err(err(format!("catch region {rid} handler {:?} out of bounds", handler)));
+                    return Err(err(format!(
+                        "catch region {rid} handler {:?} out of bounds",
+                        handler
+                    )));
                 }
                 if f.blocks[handler.index()].params.len() != 1 {
                     return Err(err(format!(
@@ -67,7 +73,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
             }
             HirRegionKind::Iterator { iter } => {
                 if iter.0 >= f.iter_vars {
-                    return Err(err(format!("iterator region {rid} iter {:?} out of bounds", iter)));
+                    return Err(err(format!(
+                        "iterator region {rid} iter {:?} out of bounds",
+                        iter
+                    )));
                 }
             }
         }
@@ -88,7 +97,11 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
             return Ok(());
         }
         if v.index() >= def_block.len() {
-            return Err(err(format!("VReg {:?} exceeds next_vreg {}", v, def_block.len())));
+            return Err(err(format!(
+                "VReg {:?} exceeds next_vreg {}",
+                v,
+                def_block.len()
+            )));
         }
         if let Some(prev) = def_block[v.index()] {
             return Err(err(format!(
@@ -116,7 +129,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
     for (bi, block) in f.blocks.iter().enumerate() {
         let bb = BlockId(bi as u32);
         if !block.region.is_none() && block.region.index() >= f.regions.len() {
-            return Err(err(format!("block {:?} region {:?} out of bounds", bb, block.region)));
+            return Err(err(format!(
+                "block {:?} region {:?} out of bounds",
+                bb, block.region
+            )));
         }
         for &p in &block.params {
             define(p, bb, 0, &mut def_block, &mut def_pos)?;
@@ -166,7 +182,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
                 | HirOp::DeleteGlobal(slot)
                 | HirOp::GlobalRef(slot) => {
                     if usize::from(slot) >= f.closure_variables.len() {
-                        return Err(err(format!("closure slot {slot} out of bounds in {:?}", bb)));
+                        return Err(err(format!(
+                            "closure slot {slot} out of bounds in {:?}",
+                            bb
+                        )));
                     }
                 }
                 HirOp::GetPrivate { source, .. }
@@ -218,7 +237,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
                 | HirOp::IterCallReturnNoArg { iter, .. }
                 | HirOp::IterCallThrow { iter, .. } => {
                     if iter.0 >= f.iter_vars {
-                        return Err(err(format!("iter var {:?} out of bounds in {:?}", iter, bb)));
+                        return Err(err(format!(
+                            "iter var {:?} out of bounds in {:?}",
+                            iter, bb
+                        )));
                     }
                 }
                 _ => {}
@@ -229,7 +251,10 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
         let check_edge = |target: BlockId, args: VRegRange| -> Result<(), VerifyError> {
             check_range(args)?;
             if target.index() >= nblocks {
-                return Err(err(format!("edge target {:?} out of bounds in {:?}", target, bb)));
+                return Err(err(format!(
+                    "edge target {:?} out of bounds in {:?}",
+                    target, bb
+                )));
             }
             let expected = f.blocks[target.index()].params.len();
             if args.len as usize != expected {
@@ -302,7 +327,9 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
             }
             HirTerminator::ReturnDerived { this_local, .. } => {
                 if usize::from(this_local) >= f.locals.len() {
-                    return Err(err(format!("ReturnDerived local {this_local} out of bounds")));
+                    return Err(err(format!(
+                        "ReturnDerived local {this_local} out of bounds"
+                    )));
                 }
             }
             HirTerminator::ThrowConstAssign(idx) | HirTerminator::ThrowRedeclaration(idx) => {

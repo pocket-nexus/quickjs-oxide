@@ -160,17 +160,18 @@ impl LoweringPlan {
             let block = &function.blocks[bb.index()];
             for (ii, insn) in block.ops.iter().enumerate() {
                 let pos = ii as u32;
-                insn.op.for_each_use(&function.arg_pool, &function.cold, |v| {
-                    let vi = v.index();
-                    if vi < nv {
-                        plan.use_count[vi] = plan.use_count[vi].saturating_add(1);
-                        if plan.def_block[vi] != bb {
-                            plan.used_outside_def_block[vi] = true;
-                        } else {
-                            last_use_in_block[vi] = pos;
+                insn.op
+                    .for_each_use(&function.arg_pool, &function.cold, |v| {
+                        let vi = v.index();
+                        if vi < nv {
+                            plan.use_count[vi] = plan.use_count[vi].saturating_add(1);
+                            if plan.def_block[vi] != bb {
+                                plan.used_outside_def_block[vi] = true;
+                            } else {
+                                last_use_in_block[vi] = pos;
+                            }
                         }
-                    }
-                });
+                    });
             }
             let term_pos = block.ops.len() as u32;
             block.term.for_each_use(&function.arg_pool, |v| {
@@ -318,9 +319,7 @@ impl LoweringPlan {
                     for (jj, next) in ops[..scan_end].iter().enumerate().skip(ii + 1) {
                         match next.op {
                             HirOp::DefineField {
-                                obj: target,
-                                name,
-                                ..
+                                obj: target, name, ..
                             } if target == obj => {
                                 fields.push((jj, name));
                                 if fields.len() > 16 {
@@ -330,11 +329,12 @@ impl LoweringPlan {
                             _ => {
                                 // Check if `next` uses `obj` at all.
                                 let mut uses_obj = false;
-                                next.op.for_each_use(&function.arg_pool, &function.cold, |v| {
-                                    if v == obj {
-                                        uses_obj = true;
-                                    }
-                                });
+                                next.op
+                                    .for_each_use(&function.arg_pool, &function.cold, |v| {
+                                        if v == obj {
+                                            uses_obj = true;
+                                        }
+                                    });
                                 if uses_obj {
                                     if matches!(
                                         next.op,
@@ -504,9 +504,9 @@ impl LoweringPlan {
                 }
                 let def_i = def_i as usize;
                 // Ensure no side-effecting op sits between `def_i` and block end.
-                let trailing_pure = ops[def_i + 1..].iter().all(|o| {
-                    o.dst.is_some() && plan.pure_def[o.dst.index()].is_some()
-                });
+                let trailing_pure = ops[def_i + 1..]
+                    .iter()
+                    .all(|o| o.dst.is_some() && plan.pure_def[o.dst.index()].is_some());
                 if trailing_pure
                     && matches!(
                         ops[def_i].op,
@@ -566,20 +566,25 @@ impl LoweringPlan {
                         continue;
                     }
                     let last_use = last_use_in_block[val.index()] as usize;
-                    let clobbered = ops[ii + 1..ops.len().min(last_use)].iter().any(|o| match target {
-                        DirectStoreTarget::Local(loc) => matches!(
-                            o.op,
-                            HirOp::PutLocal { local, .. }
-                                | HirOp::InitLocal { local, .. }
-                                | HirOp::InitDerivedLocal { local, .. }
-                                | HirOp::ClearLocal(local)
-                                | HirOp::CloseLocal(local)
-                                | HirOp::InitPrivateName(local)
-                                | HirOp::InitPrivateMethod { local, .. }
-                                if local == loc
-                        ),
-                        DirectStoreTarget::Arg(a) => matches!(o.op, HirOp::PutArg { arg, .. } if arg == a),
-                    });
+                    let clobbered =
+                        ops[ii + 1..ops.len().min(last_use)]
+                            .iter()
+                            .any(|o| match target {
+                                DirectStoreTarget::Local(loc) => matches!(
+                                    o.op,
+                                    HirOp::PutLocal { local, .. }
+                                        | HirOp::InitLocal { local, .. }
+                                        | HirOp::InitDerivedLocal { local, .. }
+                                        | HirOp::ClearLocal(local)
+                                        | HirOp::CloseLocal(local)
+                                        | HirOp::InitPrivateName(local)
+                                        | HirOp::InitPrivateMethod { local, .. }
+                                        if local == loc
+                                ),
+                                DirectStoreTarget::Arg(a) => {
+                                    matches!(o.op, HirOp::PutArg { arg, .. } if arg == a)
+                                }
+                            });
                     if clobbered {
                         continue;
                     }
@@ -625,7 +630,13 @@ impl LoweringPlan {
                 if plan.is_skipped(bb, ii) {
                     continue;
                 }
-                if !matches!(ops[ii].op, HirOp::Unary { op: UnaryOp::Inc, .. }) {
+                if !matches!(
+                    ops[ii].op,
+                    HirOp::Unary {
+                        op: UnaryOp::Inc,
+                        ..
+                    }
+                ) {
                     continue;
                 }
                 // Find the next non-skipped, non-pure-deferred op.

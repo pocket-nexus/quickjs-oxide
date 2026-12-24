@@ -31,9 +31,11 @@ use oxide_core::bytecode::{
     ValidateError, flags,
 };
 use oxide_core::vm::compile::Compiler;
-use oxide_core::{FxHashMap, FxHashSet, HeapError, ObjectId, PropertyKey, StringId, Value as CoreValue};
+use oxide_core::{
+    FxHashMap, FxHashSet, HeapError, ObjectId, PropertyKey, StringId, Value as CoreValue,
+};
 
-use self::alloc::{Allocation, FrameLayout, NO_LOC, SCRATCH, SPILLED};
+use self::alloc::{Allocation, FrameLayout, FrameSpec, NO_LOC, SCRATCH, SPILLED};
 use self::defer_cell::DeferredCells;
 use self::opt::{DirectStoreTarget, LoweringPlan, PureDef, inferred_child_names};
 use crate::engine::compiler::hir::{
@@ -344,7 +346,10 @@ fn lower_tree_node(
 ) -> Result<CodeUnitId, LowerError> {
     // 1. Inspect this function and its direct children while both are still in `tree`.
     let (
-        prefix,
+        spec,
+        fast_prefix,
+        precomputed,
+        my_summary,
         flags_scan,
         captured_arguments,
         captured_locals,
@@ -354,14 +359,14 @@ fn lower_tree_node(
     ) = {
         let func = tree.func(func_id);
         let flags_scan = scan_func_op_flags(func);
-        let prefix = FrameLayout::prefix(
-            func.parameters.len() as u32,
-            func.locals.len() as u32,
-            u32::from(func.iter_vars),
-            u32::from(func.ret_vars),
-            flags_scan.has_new_target,
-        )
-        .map_err(LowerError::unsupported)?;
+        let spec = FrameSpec {
+            param_count: func.parameters.len() as u32,
+            authored_locals: func.locals.len() as u32,
+            iter_vars: u32::from(func.iter_vars),
+            ret_vars: u32::from(func.ret_vars),
+            has_new_target: flags_scan.has_new_target,
+        };
+        let fast_prefix = FrameLayout::fast_prefix(spec);
 
         let mut captured_arguments = vec![false; func.parameters.len()];
         let mut captured_locals = vec![false; func.locals.len()];
@@ -384,20 +389,17 @@ fn lower_tree_node(
                     for variable in &child.closure_variables {
                         match variable.source {
                             ClosureSource::ParentLocal(local) => {
-                                let slot = captured_locals
-                                    .get_mut(usize::from(local))
-                                    .ok_or_else(|| {
-                                        LowerError::Internal("capture local out of range".into())
-                                    })?;
+                                let slot = captured_locals.get_mut(usize::from(local)).ok_or_else(
+                                    || LowerError::Internal("capture local out of range".into()),
+                                )?;
                                 *slot = true;
                                 child_parent_locals[ci].push(local);
                             }
                             ClosureSource::ParentArgument(arg) => {
-                                let slot = captured_arguments
-                                    .get_mut(usize::from(arg))
-                                    .ok_or_else(|| {
-                                        LowerError::Internal("capture arg out of range".into())
-                                    })?;
+                                let slot =
+                                    captured_arguments.get_mut(usize::from(arg)).ok_or_else(
+                                        || LowerError::Internal("capture arg out of range".into()),
+                                    )?;
                                 *slot = true;
                             }
                             _ => {}
@@ -422,8 +424,36 @@ fn lower_tree_node(
             captured_arguments.fill(true);
         }
 
+        // For fast-path functions, `window_locals == total_locals` is already final.
+        // For boundary functions (`>= 247` params+locals or `register-stress`) with
+        // child closures, resolve the exact 3-tier layout now so `ParentCaptureSummary`
+        // matches the parent's final `window_locals`.
+        let (precomputed, my_summary) = if let Some(prefix) = fast_prefix {
+            (None, Some(prefix.to_capture_summary()))
+        } else if !child_jobs.is_empty() {
+            let rpo = func.reachable_rpo();
+            let plan = LoweringPlan::build(
+                func,
+                &rpo,
+                &captured_arguments,
+                &captured_locals,
+                &named_children,
+                spec.has_new_target,
+                false,
+            );
+            let alloc =
+                alloc::allocate(func, &rpo, &plan, spec, None).map_err(LowerError::unsupported)?;
+            let summary = alloc.layout.to_capture_summary();
+            (Some((rpo, plan, alloc)), Some(summary))
+        } else {
+            (None, None)
+        };
+
         (
-            prefix,
+            spec,
+            fast_prefix,
+            precomputed,
+            my_summary,
             flags_scan,
             captured_arguments,
             captured_locals,
@@ -434,14 +464,13 @@ fn lower_tree_node(
     };
 
     // 2. Lower all direct children, passing ONLY the compact `ParentCaptureSummary`.
-    let my_summary = prefix.to_capture_summary();
     let mut children = Vec::with_capacity(child_jobs.len());
     for (child_id, child_inferred) in child_jobs {
         children.push(lower_tree_node(
             runtime,
             tree,
             child_id,
-            Some(&my_summary),
+            my_summary.as_ref(),
             child_inferred,
             source,
             source_index,
@@ -460,7 +489,9 @@ fn lower_tree_node(
         source,
         source_index,
         cache,
-        prefix,
+        spec,
+        fast_prefix,
+        precomputed,
         flags_scan,
         parent_summary,
         captured_arguments,
@@ -538,7 +569,9 @@ fn lower_single_function(
     source: &crate::source::text::SourceText,
     source_index: Option<&QuickJsSourceIndex<'_>>,
     cache: &mut TreeCache,
-    prefix: FrameLayout,
+    spec: FrameSpec,
+    fast_prefix: Option<FrameLayout>,
+    precomputed: Option<(Vec<BlockId>, LoweringPlan, Allocation)>,
     flags_scan: FuncOpFlags,
     parent_summary: Option<&ParentCaptureSummary>,
     captured_arguments: Vec<bool>,
@@ -553,19 +586,26 @@ fn lower_single_function(
         return Err(LowerError::unsupported("direct eval code"));
     }
 
-    let rpo = function.reachable_rpo();
-    let allow_concat = prefix.spill.is_none();
-    let plan = LoweringPlan::build(
-        function,
-        &rpo,
-        &captured_arguments,
-        &captured_locals,
-        &named_children,
-        prefix.new_target.is_some(),
-        allow_concat,
-    );
-    let alloc = alloc::allocate(function, &rpo, &plan, prefix).map_err(LowerError::unsupported)?;
-    let deferred_cells = DeferredCells::plan(function, &rpo, &captured_locals, &child_parent_locals);
+    let (rpo, plan, alloc) = if let Some(pre) = precomputed {
+        pre
+    } else {
+        let rpo = function.reachable_rpo();
+        let allow_concat = fast_prefix.is_some();
+        let plan = LoweringPlan::build(
+            function,
+            &rpo,
+            &captured_arguments,
+            &captured_locals,
+            &named_children,
+            spec.has_new_target,
+            allow_concat,
+        );
+        let alloc = alloc::allocate(function, &rpo, &plan, spec, fast_prefix)
+            .map_err(LowerError::unsupported)?;
+        (rpo, plan, alloc)
+    };
+    let deferred_cells =
+        DeferredCells::plan(function, &rpo, &captured_locals, &child_parent_locals);
     let dead_closes = if flags_scan.has_close_local {
         dead_close::find(function, &rpo, &child_parent_locals)
     } else {
@@ -671,7 +711,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     ) -> Self {
         let mut scratch = std::mem::take(&mut cache.scratch);
         scratch.child_ordinal.clear();
-        scratch.child_ordinal.resize(function.constants.len(), NO_SLOT);
+        scratch
+            .child_ordinal
+            .resize(function.constants.len(), NO_SLOT);
         let mut next_child = 0u32;
         for (ci, c) in function.constants.iter().enumerate() {
             if matches!(c, HirConstant::Child(_)) {
@@ -688,7 +730,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         scratch.block_pc.resize(function.blocks.len(), None);
         scratch.fixups.clear();
         scratch.block_head_exit.clear();
-        scratch.block_head_exit.resize(function.blocks.len(), BlockId::NONE);
+        scratch
+            .block_head_exit
+            .resize(function.blocks.len(), BlockId::NONE);
         scratch.origin_sites.clear();
         scratch.origin_regions.clear();
         scratch.checked.clear();
@@ -770,35 +814,32 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn spill_slot(&self, loc: u32) -> Result<(u8, i32), LowerError> {
-        let (spill, _) = self
-            .alloc
-            .layout
-            .spill
-            .ok_or_else(|| LowerError::Internal("spilled location without spill scope".into()))?;
+        let (spill, _) =
+            self.alloc.layout.spill.ok_or_else(|| {
+                LowerError::Internal("spilled location without spill scope".into())
+            })?;
         Ok((Self::r8(spill)?, (loc - SPILLED) as i32))
     }
 
-    /// Transfer scratch register (slot 0 of scratch pool when spilled, or top temp when unspilled).
+    /// Transfer scratch register (slot 0 of scratch pool when temps spill, or rotating scratch).
     fn transfer_reg(&mut self) -> Result<u8, LowerError> {
         let layout = self.alloc.layout;
-        if layout.spill.is_some() {
+        if layout.temps_spilled() {
             Self::r8(layout.temp_base + layout.temp_registers)
         } else {
-            let slot = self.alloc.num_temps.saturating_sub(1);
-            self.max_temp_used = self.max_temp_used.max(slot + 1);
-            Self::r8(layout.temp_base + slot)
+            self.rotating()
         }
     }
 
     /// Next turn-taking scratch register (valid for operands of one instruction).
     fn rotating(&mut self) -> Result<u8, LowerError> {
         let layout = self.alloc.layout;
-        if layout.spill.is_some() {
+        if layout.temps_spilled() {
             let idx = 1 + (self.next_scratch % (SCRATCH - 1));
             self.next_scratch = idx;
             Self::r8(layout.temp_base + layout.temp_registers + idx)
         } else {
-            // Unspilled layout: start from the current op's non-live scratch base.
+            // Unspilled-temp layout: start from the current op's non-live scratch base.
             let base = self.current_scratch_base;
             let idx = self.next_scratch;
             self.next_scratch += 1;
@@ -808,18 +849,27 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         }
     }
 
-    /// `count` consecutive turn-taking scratch registers (used in spilled layout).
+    /// `count` consecutive turn-taking scratch registers.
     fn scratch_run(&mut self, count: u32) -> Result<u8, LowerError> {
         let layout = self.alloc.layout;
-        if count >= SCRATCH {
-            return Err(LowerError::Internal("scratch run exceeds SCRATCH pool".into()));
+        if layout.temps_spilled() {
+            if count >= SCRATCH {
+                return Err(LowerError::Internal(
+                    "scratch run exceeds SCRATCH pool".into(),
+                ));
+            }
+            let mut start = self.next_scratch % (SCRATCH - 1);
+            if start + count > SCRATCH - 1 {
+                start = 0;
+            }
+            self.next_scratch = start + count;
+            Self::r8(layout.temp_base + layout.temp_registers + 1 + start)
+        } else {
+            let base = self.current_scratch_base + self.next_scratch;
+            self.next_scratch += count;
+            self.max_temp_used = self.max_temp_used.max(base + count);
+            Self::r8(layout.temp_base + base)
         }
-        let mut start = self.next_scratch % (SCRATCH - 1);
-        if start + count > SCRATCH - 1 {
-            start = 0;
-        }
-        self.next_scratch = start + count;
-        Self::r8(layout.temp_base + layout.temp_registers + 1 + start)
     }
 
     /// Move `dst <- src` between registers and spill slots.
@@ -943,11 +993,10 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         match pure {
             PureDef::This => return self.mov(dst, 0),
             PureDef::NewTarget => {
-                let nt = self
-                    .alloc
-                    .layout
-                    .new_target
-                    .ok_or_else(|| LowerError::Internal("new.target without register".into()))?;
+                let nt =
+                    self.alloc.layout.new_target.ok_or_else(|| {
+                        LowerError::Internal("new.target without register".into())
+                    })?;
                 return self.mov(dst, nt);
             }
             PureDef::DirectArg(arg) => return self.mov(dst, 1 + u32::from(arg)),
@@ -1025,7 +1074,12 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
     /// Destination register for emitting an op that produces `dst` (with optional direct-store target).
     /// Returns `(emit_reg, final_wide_loc_if_spilled)`.
-    fn dest_for(&mut self, bb: BlockId, ii: usize, dst: VReg) -> Result<(u8, Option<u32>), LowerError> {
+    fn dest_for(
+        &mut self,
+        bb: BlockId,
+        ii: usize,
+        dst: VReg,
+    ) -> Result<(u8, Option<u32>), LowerError> {
         if let Some(&target) = self.plan.direct_store_target.get(&(bb, ii)) {
             let loc = match target {
                 DirectStoreTarget::Local(local) => self.alloc.layout.local(local),
@@ -1072,7 +1126,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     fn call_window_base(&mut self, bb: BlockId, ii: usize, count: u32) -> Option<u8> {
         let layout = self.alloc.layout;
         let live_top = self.alloc.op_live_top[self.alloc.block_op_base[bb.index()] + ii];
-        if layout.spill.is_none() {
+        if !layout.temps_spilled() {
             let base = layout.temp_base + live_top;
             if base + count <= oxide_core::bytecode::WINDOW {
                 self.max_temp_used = self.max_temp_used.max(live_top + count);
@@ -1137,7 +1191,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             return Ok(());
         }
         let params = &self.function.blocks[target.index()].params;
-        let arg_slice = &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+        let arg_slice =
+            &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
         let mut moves = Vec::new();
         let mut constants = Vec::new();
         for (&param, &arg) in params.iter().zip(arg_slice.iter()) {
@@ -1175,7 +1230,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             Some(bytes) => heap.property_key_latin1(bytes)?,
             None => heap.property_key_units(&string_units(string))?,
         };
-        self.cache.keys.insert(string.address(), (string.clone(), key));
+        self.cache
+            .keys
+            .insert(string.address(), (string.clone(), key));
         Ok(key)
     }
 
@@ -1256,7 +1313,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             Some(bytes) => heap.intern_latin1(bytes)?,
             None => heap.intern_units(&string_units(string))?,
         };
-        self.cache.atoms.insert(string.address(), (string.clone(), atom));
+        self.cache
+            .atoms
+            .insert(string.address(), (string.clone(), atom));
         Ok(CoreValue::string(atom))
     }
 
@@ -1354,7 +1413,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn regexp_constants(&mut self, idx: u32) -> Result<u32, LowerError> {
-        let Some(HirConstant::RegExp { pattern, program }) = self.function.constants.get(idx as usize)
+        let Some(HirConstant::RegExp { pattern, program }) =
+            self.function.constants.get(idx as usize)
         else {
             return Err(LowerError::Internal(format!(
                 "constant {idx} is not a RegExp"
@@ -1439,7 +1499,12 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         Ok((run, true))
     }
 
-    fn store_iter_slots(&mut self, iter: IterVar, run: u8, range: std::ops::Range<u32>) -> Result<(), LowerError> {
+    fn store_iter_slots(
+        &mut self,
+        iter: IterVar,
+        run: u8,
+        range: std::ops::Range<u32>,
+    ) -> Result<(), LowerError> {
         for off in range {
             let dst = self.alloc.layout.iter_slot(iter, off);
             self.mov(dst, u32::from(run) + off)?;
@@ -1516,7 +1581,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 self.emit(|b| b.raw(Insn::new(declare, 0, flags, 0, key.raw())));
             }
         }
+        self.current_scratch_base = 0;
         if let Some(local) = self.function.function_name_local {
+            self.next_scratch = 0;
             let loc = self.alloc.layout.local(local);
             self.on_local(loc, false, true, |b, a| b.a(Opcode::LoadFunction, a))?;
         }
@@ -1527,6 +1594,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             }
         }
         for local in 0..self.captured_locals.len() {
+            self.next_scratch = 0;
             let loc = self.alloc.layout.local(local as u16);
             let lexical = self.function.local_info[local].is_lexical;
             match (self.captured_locals[local], lexical) {
@@ -1669,7 +1737,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             HirOp::NewObject(slots) => {
                 let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
                 if let Some(&lit) = self.plan.plain_literals.get(&(bb, ii)) {
-                    let at = self.emit(|b| b.a_count(Opcode::NewObjectLit, d, u32::from(lit.field_count)));
+                    let at = self
+                        .emit(|b| b.a_count(Opcode::NewObjectLit, d, u32::from(lit.field_count)));
                     self.literal_creator_pc.insert((bb, ii), at);
                 } else {
                     let hint = self
@@ -1735,7 +1804,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                     BinaryOp::InstanceOf => (Opcode::InstanceOf, None),
                     BinaryOp::In => (Opcode::In, None),
                 };
-                if let (Some(imm_op), Some(PureDef::Int(n))) = (imm_op, self.plan.pure_def[rhs.index()]) {
+                if let (Some(imm_op), Some(PureDef::Int(n))) =
+                    (imm_op, self.plan.pure_def[rhs.index()])
+                {
                     let l = self.read_vreg(lhs)?;
                     let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
                     self.emit(|b| b.ab_int(imm_op, d, l, n));
@@ -1933,7 +2004,11 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 self.emit(|b| b.a_key(Opcode::GlobalRef, d, key));
                 self.finish_dest(bb, ii, d, wide)?;
             }
-            HirOp::GetRef { env, name, or_undef } => {
+            HirOp::GetRef {
+                env,
+                name,
+                or_undef,
+            } => {
                 let key = self.name_key(name)?;
                 let e = self.read_vreg(env)?;
                 let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
@@ -2048,7 +2123,15 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 let o = self.read_vreg(m.obj)?;
                 let f = self.read_vreg(m.func)?;
                 let flags = method_flags(m.kind, m.enumerable);
-                self.emit(|b| b.raw(Insn::new(Opcode::DefineMethod, o, f, flags as u8, key.raw())));
+                self.emit(|b| {
+                    b.raw(Insn::new(
+                        Opcode::DefineMethod,
+                        o,
+                        f,
+                        flags as u8,
+                        key.raw(),
+                    ))
+                });
             }
             HirOp::DefineMethodComputed(idx) => {
                 let m = self.function.cold.method_defs_computed[idx as usize];
@@ -2075,29 +2158,39 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             HirOp::Call { callee, args } => {
                 let mut ops = Vec::with_capacity(1 + args.len as usize);
                 ops.push(callee);
-                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                ops.extend_from_slice(
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
+                );
                 self.emit_call(bb, ii, insn.dst, Opcode::Call, &ops, 1, false)?;
             }
             HirOp::EvalCall { callee, args } => {
                 let mut ops = Vec::with_capacity(1 + args.len as usize);
                 ops.push(callee);
-                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                ops.extend_from_slice(
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
+                );
                 self.emit_call(bb, ii, insn.dst, Opcode::Call, &ops, 1, true)?;
             }
             HirOp::CallMethod { recv, args } => {
                 let mut ops = Vec::with_capacity(1 + args.len as usize);
                 ops.push(recv);
-                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                ops.extend_from_slice(
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
+                );
                 self.emit_call(bb, ii, insn.dst, Opcode::CallMethod, &ops, 2, false)?;
             }
             HirOp::Construct { callee, args } => {
                 let mut ops = Vec::with_capacity(1 + args.len as usize);
                 ops.push(callee);
-                ops.extend_from_slice(&self.function.arg_pool[args.start as usize..(args.start + args.len) as usize]);
+                ops.extend_from_slice(
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
+                );
                 self.emit_call(bb, ii, insn.dst, Opcode::New, &ops, 2, false)?;
             }
             HirOp::TemplateCall { args, method } => {
-                let slice = self.function.arg_pool[args.start as usize..(args.start + args.len) as usize].to_vec();
+                let slice = self.function.arg_pool
+                    [args.start as usize..(args.start + args.len) as usize]
+                    .to_vec();
                 let (op, fixed) = if method {
                     (Opcode::CallMethod, 2)
                 } else {
@@ -2110,17 +2203,44 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 recv,
                 args_arr,
             } => {
-                self.emit_spread_call(bb, ii, insn.dst, Opcode::CallSpread, callee, Some(recv), args_arr, false)?;
+                self.emit_spread_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::CallSpread,
+                    callee,
+                    Some(recv),
+                    args_arr,
+                    false,
+                )?;
             }
             HirOp::EvalCallSpread { callee, args_arr } => {
-                self.emit_spread_call(bb, ii, insn.dst, Opcode::CallSpread, callee, None, args_arr, true)?;
+                self.emit_spread_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::CallSpread,
+                    callee,
+                    None,
+                    args_arr,
+                    true,
+                )?;
             }
             HirOp::ConstructSpread {
                 callee,
                 new_target,
                 args_arr,
             } => {
-                self.emit_spread_call(bb, ii, insn.dst, Opcode::NewSpread, callee, Some(new_target), args_arr, false)?;
+                self.emit_spread_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::NewSpread,
+                    callee,
+                    Some(new_target),
+                    args_arr,
+                    false,
+                )?;
             }
             HirOp::AppendSpread { arr, idx, src } => {
                 // `AppendSpread(array, index, source)` modifies `index` in place!
@@ -2310,20 +2430,18 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
             // ---- classes, super & private ----
             HirOp::CheckCtor => {
-                let nt = self
-                    .alloc
-                    .layout
-                    .new_target
-                    .ok_or_else(|| LowerError::Internal("CheckCtor without new.target".into()))?;
+                let nt =
+                    self.alloc.layout.new_target.ok_or_else(|| {
+                        LowerError::Internal("CheckCtor without new.target".into())
+                    })?;
                 let r = Self::r8(nt)?;
                 self.emit(|b| b.a(Opcode::CheckCtor, r));
             }
             HirOp::InitDerived => {
-                let nt = self
-                    .alloc
-                    .layout
-                    .new_target
-                    .ok_or_else(|| LowerError::Internal("InitDerived without new.target".into()))?;
+                let nt =
+                    self.alloc.layout.new_target.ok_or_else(|| {
+                        LowerError::Internal("InitDerived without new.target".into())
+                    })?;
                 let nt_r = Self::r8(nt)?;
                 let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
                 self.emit(|b| b.ab(Opcode::InitDerived, d, nt_r));
@@ -2351,11 +2469,17 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 });
                 let mut out_moves = Vec::new();
                 if insn.dst.is_some() && self.alloc.vreg_slot[insn.dst.index()] != NO_LOC {
-                    let dst_loc = self.alloc.layout.temp(self.alloc.vreg_slot[insn.dst.index()]);
+                    let dst_loc = self
+                        .alloc
+                        .layout
+                        .temp(self.alloc.vreg_slot[insn.dst.index()]);
                     out_moves.push((dst_loc, u32::from(ra)));
                 }
                 if c.proto_dst.is_some() && self.alloc.vreg_slot[c.proto_dst.index()] != NO_LOC {
-                    let proto_loc = self.alloc.layout.temp(self.alloc.vreg_slot[c.proto_dst.index()]);
+                    let proto_loc = self
+                        .alloc
+                        .layout
+                        .temp(self.alloc.vreg_slot[c.proto_dst.index()]);
                     out_moves.push((proto_loc, u32::from(rb)));
                 }
                 self.parallel_move(out_moves)?;
@@ -2416,7 +2540,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                     let cell = self.cell_operand(loc)?;
                     self.emit(|b| b.ab(Opcode::StoreCell, cell, s));
                 } else {
-                    self.on_local(loc, false, true, |b, a| b.a_key(Opcode::NewPrivateName, a, key))?;
+                    self.on_local(loc, false, true, |b, a| {
+                        b.a_key(Opcode::NewPrivateName, a, key)
+                    })?;
                     self.checked.insert(loc);
                 }
             }
@@ -2435,7 +2561,15 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                     ClosureVariableKind::PrivateSetter => 2,
                     _ => 0,
                 };
-                self.emit(|b| b.raw(Insn::new(Opcode::NamePrivateMethod, m, 0, prefix, key.raw())));
+                self.emit(|b| {
+                    b.raw(Insn::new(
+                        Opcode::NamePrivateMethod,
+                        m,
+                        0,
+                        prefix,
+                        key.raw(),
+                    ))
+                });
                 let loc = self.alloc.layout.local(local);
                 if self.captured_locals[usize::from(local)] {
                     let cell = self.cell_operand(loc)?;
@@ -2551,7 +2685,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         dst: VReg,
         range: VRegRange,
     ) -> Result<(), LowerError> {
-        let elems = self.function.arg_pool[range.start as usize..(range.start + range.len) as usize].to_vec();
+        let elems = self.function.arg_pool
+            [range.start as usize..(range.start + range.len) as usize]
+            .to_vec();
         let count = elems.len();
 
         // Constant array literal fast path (`NewArrayK`).
@@ -2610,7 +2746,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         let idx_reg = self.rotating()?;
         let val_reg = self.rotating()?;
         if idx_reg == array_reg || val_reg == array_reg || idx_reg == val_reg {
-            return Err(LowerError::Internal("array scratch registers overlapped".into()));
+            return Err(LowerError::Internal(
+                "array scratch registers overlapped".into(),
+            ));
         }
         for (i, &v) in elems.iter().enumerate() {
             let pos = i32::try_from(i)
@@ -2760,11 +2898,16 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         }
         let mut moves = Vec::new();
         if dst.is_some() && self.alloc.vreg_slot[dst.index()] != NO_LOC {
-            moves.push((self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]), u32::from(run)));
+            moves.push((
+                self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]),
+                u32::from(run),
+            ));
         }
         if missing_dst.is_some() && self.alloc.vreg_slot[missing_dst.index()] != NO_LOC {
             moves.push((
-                self.alloc.layout.temp(self.alloc.vreg_slot[missing_dst.index()]),
+                self.alloc
+                    .layout
+                    .temp(self.alloc.vreg_slot[missing_dst.index()]),
                 u32::from(run + 1),
             ));
         }
@@ -2789,11 +2932,16 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         self.emit(|b| b.a(op, run));
         let mut moves = Vec::new();
         if dst.is_some() && self.alloc.vreg_slot[dst.index()] != NO_LOC {
-            moves.push((self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]), u32::from(run)));
+            moves.push((
+                self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]),
+                u32::from(run),
+            ));
         }
         if kind_dst.is_some() && self.alloc.vreg_slot[kind_dst.index()] != NO_LOC {
             moves.push((
-                self.alloc.layout.temp(self.alloc.vreg_slot[kind_dst.index()]),
+                self.alloc
+                    .layout
+                    .temp(self.alloc.vreg_slot[kind_dst.index()]),
                 u32::from(run + 1),
             ));
         }
@@ -2884,7 +3032,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 match (then_noop, else_noop) {
                     (true, true) => {
                         if next_bb == Some(then_block) {
-                            let jpc = self.emit_jump(|b| b.a_jump(Opcode::JFalse, c, 0), else_block);
+                            let jpc =
+                                self.emit_jump(|b| b.a_jump(Opcode::JFalse, c, 0), else_block);
                             if self.block_pc[bb.index()] == Some(jpc) {
                                 self.block_head_exit[bb.index()] = else_block;
                             }
@@ -2951,8 +3100,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                         }
                     }
                     (false, true) => {
-                        let jump_nullish =
-                            self.emit(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0));
+                        let jump_nullish = self.emit(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0));
                         self.emit_jump(|b| b.jump(Opcode::Jmp, 0), non_nullish_block);
                         let nullish_edge = self.builder.pc();
                         self.builder.patch_target(jump_nullish, nullish_edge);
@@ -2962,8 +3110,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                         }
                     }
                     (false, false) => {
-                        let jump_nullish =
-                            self.emit(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0));
+                        let jump_nullish = self.emit(|b| b.a_jump(Opcode::JUndefinedOrNull, v, 0));
                         self.emit_edge_moves(non_nullish_block, non_nullish_args)?;
                         self.emit_jump(|b| b.jump(Opcode::Jmp, 0), non_nullish_block);
                         let nullish_edge = self.builder.pc();
@@ -2981,12 +3128,14 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 done_block,
             } => {
                 let iter_r = self.read_vreg(iter)?;
-                let key_param = self.function.blocks[key_block.index()].params.first().copied();
-                let key_loc = key_param
-                    .and_then(|p| {
-                        let s = self.alloc.vreg_slot[p.index()];
-                        (s != NO_LOC).then(|| self.alloc.layout.temp(s))
-                    });
+                let key_param = self.function.blocks[key_block.index()]
+                    .params
+                    .first()
+                    .copied();
+                let key_loc = key_param.and_then(|p| {
+                    let s = self.alloc.vreg_slot[p.index()];
+                    (s != NO_LOC).then(|| self.alloc.layout.temp(s))
+                });
                 match key_loc {
                     Some(loc) if Self::is_wide(loc) => {
                         let s = self.rotating()?;
@@ -3039,7 +3188,10 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             HirTerminator::ReturnDerived { val, this_local } => {
                 let v = self.read_vreg(val)?;
                 // `CheckDerivedReturn(value, this)` overwrites `value` when `value` is `undefined`!
-                let out = if self.vreg_direct_loc(val).is_some_and(|l| l < self.alloc.layout.temp_base) {
+                let out = if self
+                    .vreg_direct_loc(val)
+                    .is_some_and(|l| l < self.alloc.layout.temp_base)
+                {
                     let s = self.rotating()?;
                     self.emit(|b| b.ab(Opcode::Mov, s, v));
                     s
@@ -3146,7 +3298,12 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     /// Back-edge loop inversion: if jumping back to a loop header whose first
     /// instruction is a single compare-jump out of the loop (and same region,
     /// no block params), repeat the negated test jumping directly to `head + 1`.
-    fn invert_back_edge(&mut self, from_bb: BlockId, target: BlockId, next_bb: Option<BlockId>) -> bool {
+    fn invert_back_edge(
+        &mut self,
+        from_bb: BlockId,
+        target: BlockId,
+        next_bb: Option<BlockId>,
+    ) -> bool {
         let exit = self.block_head_exit[target.index()];
         if exit == BlockId::NONE {
             return false;
@@ -3157,7 +3314,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         if !self.function.blocks[target.index()].params.is_empty() {
             return false;
         }
-        if self.function.blocks[from_bb.index()].region != self.function.blocks[target.index()].region {
+        if self.function.blocks[from_bb.index()].region
+            != self.function.blocks[target.index()].region
+        {
             return false;
         }
         let Some(&test) = self.builder.code().get(head as usize) else {
@@ -3168,7 +3327,12 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         };
         // Only invert if the loop header is a single compare-jump whose fallthrough
         // (`head + 1`) is the loop body (not a `Jmp` to another block).
-        if self.builder.code().get(head as usize + 1).is_some_and(|i| i.op == Opcode::Jmp) {
+        if self
+            .builder
+            .code()
+            .get(head as usize + 1)
+            .is_some_and(|i| i.op == Opcode::Jmp)
+        {
             return false;
         }
         let mut repeat = test;
@@ -3272,6 +3436,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                             self.current_region = self.function.blocks[handler.index()].region;
                             self.current_site = self.function.source.definition.get();
                             self.next_scratch = 0;
+                            self.current_scratch_base = self.alloc.num_temps;
                             let reg = self.rotating()?;
                             let (spill, slot) = self.spill_slot(loc)?;
                             let start = self.builder.pc();
@@ -3284,8 +3449,12 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                         }
                         None => {
                             // Catch block does not use the exception value: receive in top/scratch reg.
-                            let r = if self.alloc.layout.spill.is_some() {
-                                Self::r8(self.alloc.layout.temp_base + self.alloc.layout.temp_registers + 1)?
+                            let r = if self.alloc.layout.temps_spilled() {
+                                Self::r8(
+                                    self.alloc.layout.temp_base
+                                        + self.alloc.layout.temp_registers
+                                        + 1,
+                                )?
                             } else {
                                 let slot = self.alloc.num_temps;
                                 self.max_temp_used = self.max_temp_used.max(slot + 1);
@@ -3305,15 +3474,16 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
         // 5. Compute register_count & unit flags.
         let layout = self.alloc.layout;
-        let register_count = if layout.spill.is_none() {
+        let register_count = if !layout.temps_spilled() {
             layout.temp_base + self.max_temp_used
         } else {
             layout.temp_base + layout.temp_registers + SCRATCH
         };
         let register_count = u16::try_from(register_count)
             .map_err(|_| LowerError::unsupported("functions with more than 65535 registers"))?;
-        let local_count = u16::try_from(layout.total_locals + u32::from(layout.new_target.is_some()))
-            .map_err(|_| LowerError::unsupported("functions with more than 65535 locals"))?;
+        let local_count =
+            u16::try_from(layout.total_locals + u32::from(layout.new_target.is_some()))
+                .map_err(|_| LowerError::unsupported("functions with more than 65535 locals"))?;
         let parameter_count = u16::try_from(self.function.parameters.len())
             .map_err(|_| LowerError::unsupported("too many parameters"))?;
 
@@ -3322,7 +3492,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             ConstructorKind::None
         } else if self.function.derived_class_constructor {
             ConstructorKind::Derived
-        } else if matches!(self.function.kind, FunctionKind::Ordinary) || self.function.class_constructor {
+        } else if matches!(self.function.kind, FunctionKind::Ordinary)
+            || self.function.class_constructor
+        {
             ConstructorKind::Base
         } else {
             ConstructorKind::None
@@ -3402,14 +3574,13 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             Some(s) if !s.is_empty() => Some(s.clone()),
             _ => self.inferred_name.clone(),
         };
-        let name_atom = match name_for_atom {
-            Some(s) => Some(
-                self.atom_value(&s)?
-                    .as_string()
-                    .ok_or_else(|| LowerError::Internal("function name atom is not string".into()))?,
-            ),
-            None => None,
-        };
+        let name_atom =
+            match name_for_atom {
+                Some(s) => Some(self.atom_value(&s)?.as_string().ok_or_else(|| {
+                    LowerError::Internal("function name atom is not string".into())
+                })?),
+                None => None,
+            };
         let debug_name = authored_name
             .as_ref()
             .map(|s| match s.flat_latin1() {
@@ -3551,7 +3722,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                             Capture::Register(r16(loc)?)
                         }
                     }
-                    ClosureSource::ParentArgument(arg) => Capture::Register(r16(1 + u32::from(arg))?),
+                    ClosureSource::ParentArgument(arg) => {
+                        Capture::Register(r16(1 + u32::from(arg))?)
+                    }
                     ClosureSource::ParentClosure(idx) => Capture::Outer(idx),
                     ClosureSource::Global
                     | ClosureSource::GlobalDeclaration
@@ -3617,9 +3790,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         entries.into_iter().map(|(_, h)| h).collect()
     }
 
-    fn build_positions(
-        &self,
-    ) -> Result<(Box<[SourcePosition]>, Option<(u32, u32)>), LowerError> {
+    #[allow(clippy::type_complexity)]
+    fn build_positions(&self) -> Result<(Box<[SourcePosition]>, Option<(u32, u32)>), LowerError> {
         let Some(index) = self.source_index else {
             return Ok((Box::new([]), None));
         };

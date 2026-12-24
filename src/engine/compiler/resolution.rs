@@ -666,7 +666,9 @@ fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
         let function = tree.func(function_id);
         let parent = function
             .parent
-            .ok_or_else(|| Error::internal("non-root function has no parent while expanding scopes"))?
+            .ok_or_else(|| {
+                Error::internal("non-root function has no parent while expanding scopes")
+            })?
             .function;
         let parent_captured = captured_locals
             .get_mut(parent)
@@ -682,8 +684,7 @@ fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
         }
     }
 
-    for function_id in 0..tree.functions.len() {
-        let captured = &captured_locals[function_id];
+    for (function_id, captured) in captured_locals.iter().enumerate() {
         let function = tree.func_mut(function_id);
 
         // Build compact `LocalInfo` table for the backend.
@@ -708,7 +709,8 @@ fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
                 .get(binding.storage_scope.index())
                 .ok_or_else(|| Error::internal("local binding scope is out of bounds"))?;
             let is_parameter_initializer = storage_scope.is_parameter_initializer
-                && storage_scope.kind != crate::engine::compiler::model::scope::ScopeKind::Parameter;
+                && storage_scope.kind
+                    != crate::engine::compiler::model::scope::ScopeKind::Parameter;
             let (is_lexical, kind) = match binding.kind {
                 BindingKind::Lexical { .. } => (true, ClosureVariableKind::Normal),
                 BindingKind::Normal | BindingKind::FunctionName { .. } => {
@@ -968,7 +970,9 @@ fn resolve_identifier(
         let HirTree {
             functions, names, ..
         } = tree;
-        let func = functions[function_id].as_deref_mut().expect("function present");
+        let func = functions[function_id]
+            .as_deref_mut()
+            .expect("function present");
         return binding_op(func, names, binding, IdentAccess::Put, name, val);
     }
 
@@ -1302,7 +1306,8 @@ fn global_declaration_op(
     };
     let descriptor_is_lexical =
         binding_is_lexical && !tree.func(0).first_global_declaration_is_normal(name);
-    let slot = capture_global_declaration_path(tree, consuming_function, name, descriptor_is_lexical)?;
+    let slot =
+        capture_global_declaration_path(tree, consuming_function, name, descriptor_is_lexical)?;
     Ok(match access {
         IdentAccess::Get => HirOp::GetGlobal {
             slot,
@@ -1481,9 +1486,11 @@ fn find_or_create_private_function_name_binding(
         let kind = BindingKind::FunctionName {
             is_const: function.strict,
         };
-        if function.bindings.iter().any(|b| {
-            b.name == name && b.storage == BindingStorage::Local(index) && b.kind == kind
-        }) {
+        if function
+            .bindings
+            .iter()
+            .any(|b| b.name == name && b.storage == BindingStorage::Local(index) && b.kind == kind)
+        {
             return Ok(Some(ResolvedBinding {
                 storage: BindingStorage::Local(index),
                 kind,
@@ -1740,20 +1747,25 @@ fn closure_binding_op(
                 check: false,
             })
         }
-        (BindingKind::Lexical { is_const: false }, IdentAccess::Put | IdentAccess::PutPreparedRef) => {
-            Ok(HirOp::PutCapture {
-                slot,
-                val,
-                check: true,
-            })
-        }
-        (BindingKind::Lexical { is_const: true }, IdentAccess::Put | IdentAccess::PutPreparedRef) => {
+        (
+            BindingKind::Lexical { is_const: false },
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => Ok(HirOp::PutCapture {
+            slot,
+            val,
+            check: true,
+        }),
+        (
+            BindingKind::Lexical { is_const: true },
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => {
             let name_const = ensure_string_constant(function, names.js_string(name)?)?;
             Ok(HirOp::ThrowConstAssign(name_const))
         }
-        (BindingKind::FunctionName { is_const }, IdentAccess::Put | IdentAccess::PutPreparedRef) => {
-            function_name_write_op(function, names, name, is_const)
-        }
+        (
+            BindingKind::FunctionName { is_const },
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => function_name_write_op(function, names, name, is_const),
         (_, IdentAccess::PrepareRef) => Ok(HirOp::Undefined),
         (_, IdentAccess::AnnexBPut) => {
             Err(Error::internal("Annex B write crossed a function boundary"))
@@ -1889,8 +1901,11 @@ pub(super) fn capture_binding_path(
                 closure_kind(requested_kind)
             },
         };
-        let (index, actual_kind) =
-            ensure_captured_closure_variable(tree.func_mut(function_id), descriptor, requested_kind)?;
+        let (index, actual_kind) = ensure_captured_closure_variable(
+            tree.func_mut(function_id),
+            descriptor,
+            requested_kind,
+        )?;
         source = ClosureSource::ParentClosure(index);
         final_index = Some(index);
         final_kind = Some(actual_kind);

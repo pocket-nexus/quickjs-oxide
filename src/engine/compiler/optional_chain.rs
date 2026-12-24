@@ -80,8 +80,7 @@ impl<'source> Parser<'source> {
             let key = self.pop_val()?;
             self.expect_punctuator(Punctuator::RightBracket)?;
             let bb = self.current_block();
-            let (insn_index, result) =
-                self.emit_push_at(HirOp::GetElem { obj, key }, Some(site));
+            let (insn_index, result) = self.emit_push_at(HirOp::GetElem { obj, key }, Some(site));
             self.set_last_member_ref(PendingMemberRef {
                 block: bb,
                 insn_index,
@@ -161,8 +160,8 @@ impl<'source> Parser<'source> {
                 None
             }
         });
-        let terminal_is_private = terminal_member
-            .is_some_and(|m| matches!(m.kind, MemberReference::Private { .. }));
+        let terminal_is_private =
+            terminal_member.is_some_and(|m| matches!(m.kind, MemberReference::Private { .. }));
 
         let join_block = self.alloc_block();
         let join_val = self.current_ir_mut().hir.add_block_param(join_block);
@@ -191,7 +190,9 @@ impl<'source> Parser<'source> {
 
     /// Promote a grouped `(o?.m)` into `(receiver, callee)` for a method call
     /// or tagged template.
-    pub(super) fn promote_optional_chain_for_call(&mut self) -> Result<Option<(VReg, VReg)>, Error> {
+    pub(super) fn promote_optional_chain_for_call(
+        &mut self,
+    ) -> Result<Option<(VReg, VReg)>, Error> {
         let Some(chain) = self.current_ir().context.last_optional_chain.clone() else {
             return Ok(None);
         };
@@ -209,10 +210,7 @@ impl<'source> Parser<'source> {
         self.current_ir_mut().context.last_optional_chain = None;
         let _ = self.pop_val()?;
         let join_recv = self.current_ir_mut().hir.add_block_param(chain.join_block);
-        let non_nullish_args = self
-            .current_ir_mut()
-            .hir
-            .push_args(&[member.result, obj]);
+        let non_nullish_args = self.current_ir_mut().hir.push_args(&[member.result, obj]);
         self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].term =
             HirTerminator::Goto {
                 target: chain.join_block,
@@ -261,7 +259,8 @@ impl<'source> Parser<'source> {
         }
         // Rewrite each nullish short-circuit fallback `Undefined` -> `True`.
         for sc in &chain.short_circuits {
-            let insn = &mut self.current_ir_mut().hir.blocks[sc.block.index()].ops[sc.fallback_insn];
+            let insn =
+                &mut self.current_ir_mut().hir.blocks[sc.block.index()].ops[sc.fallback_insn];
             if insn.op != HirOp::Undefined {
                 return Err(Error::internal(
                     "optional chain delete fallback was already rewritten",

@@ -339,6 +339,24 @@ impl<'source> Parser<'source> {
         self.token = *token;
         true
     }
+
+    #[cfg(test)]
+    pub(in crate::engine::compiler) fn lookahead_entry_count(&self) -> usize {
+        self.lookahead.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::compiler) fn lookahead_insert(
+        &self,
+        start: usize,
+        goal: LexicalGoal,
+        context: LexContext,
+        token: Token<'source>,
+    ) {
+        self.lookahead
+            .borrow_mut()
+            .insert(start, goal, context, token);
+    }
 }
 
 #[cfg(test)]

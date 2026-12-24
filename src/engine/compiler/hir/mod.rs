@@ -11,10 +11,10 @@ pub(in crate::engine::compiler) mod ssa;
 pub(in crate::engine::compiler) mod verify;
 
 pub(in crate::engine::compiler) use op::{
-    BinaryOp, BlockId, ClassDefOp, CmpOp, DefineMethodKind, HirColdOps, HirInsn, HirOp,
-    HirRegion, HirRegionKind, HirTerminator, IdentAccess, IterVar, MethodDefComputedOp,
-    MethodDefOp, PrivateAccess, PrivateSource, RegionId, RetVar, SuperPutOp, UnaryOp,
-    UnresolvedIdentOp, UnresolvedPrivateOp, VReg, VRegRange,
+    BinaryOp, BlockId, ClassDefOp, CmpOp, DefineMethodKind, HirColdOps, HirInsn, HirOp, HirRegion,
+    HirRegionKind, HirTerminator, IdentAccess, IterVar, MethodDefComputedOp, MethodDefOp,
+    PrivateAccess, PrivateSource, RegionId, RetVar, SuperPutOp, UnaryOp, UnresolvedIdentOp,
+    UnresolvedPrivateOp, VReg, VRegRange,
 };
 
 use crate::engine::api::error::{Error, ErrorKind};
@@ -689,7 +689,10 @@ impl HirFunction {
         Ok(())
     }
 
-    pub(in crate::engine::compiler) fn append_constant(&mut self, constant: HirConstant) -> Result<u32, Error> {
+    pub(in crate::engine::compiler) fn append_constant(
+        &mut self,
+        constant: HirConstant,
+    ) -> Result<u32, Error> {
         let index = u32::try_from(self.constants.len())
             .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?;
         if let HirConstant::Primitive(Value::String(value)) = &constant {
@@ -746,12 +749,20 @@ impl HirFunction {
         Ok(index)
     }
 
-    pub(in crate::engine::compiler) fn binding_in_scope(&self, scope: ScopeId, name: NameId) -> Option<&IrBinding> {
+    pub(in crate::engine::compiler) fn binding_in_scope(
+        &self,
+        scope: ScopeId,
+        name: NameId,
+    ) -> Option<&IrBinding> {
         self.binding_id_in_scope(scope, name)
             .map(|binding| &self.bindings[binding.0])
     }
 
-    pub(in crate::engine::compiler) fn binding_id_in_scope(&self, scope: ScopeId, name: NameId) -> Option<BindingId> {
+    pub(in crate::engine::compiler) fn binding_id_in_scope(
+        &self,
+        scope: ScopeId,
+        name: NameId,
+    ) -> Option<BindingId> {
         self.scopes[scope.index()].binding_named(name, &self.bindings)
     }
 
@@ -772,12 +783,18 @@ impl HirFunction {
         }
     }
 
-    pub(in crate::engine::compiler) fn first_global_declaration_is_normal(&self, name: NameId) -> bool {
+    pub(in crate::engine::compiler) fn first_global_declaration_is_normal(
+        &self,
+        name: NameId,
+    ) -> bool {
         self.first_global_declaration(name)
             .is_some_and(|declaration| !declaration.is_lexical)
     }
 
-    pub(in crate::engine::compiler) fn push_global_declaration(&mut self, declaration: IrGlobalDeclaration) {
+    pub(in crate::engine::compiler) fn push_global_declaration(
+        &mut self,
+        declaration: IrGlobalDeclaration,
+    ) {
         let index = self.global_declarations.len() as u32;
         let first = self
             .global_declaration_index
@@ -799,7 +816,10 @@ impl HirFunction {
         self.global_declarations.push(declaration);
     }
 
-    pub(in crate::engine::compiler) fn first_global_declaration(&self, name: NameId) -> Option<&IrGlobalDeclaration> {
+    pub(in crate::engine::compiler) fn first_global_declaration(
+        &self,
+        name: NameId,
+    ) -> Option<&IrGlobalDeclaration> {
         let first = self.global_declaration_index.as_deref()?.get(&name)?;
         self.global_declarations.get(first.any as usize)
     }
@@ -834,7 +854,11 @@ impl HirFunction {
         }
     }
 
-    pub(in crate::engine::compiler) fn scope_is_within(&self, mut scope: ScopeId, ancestor: ScopeId) -> bool {
+    pub(in crate::engine::compiler) fn scope_is_within(
+        &self,
+        mut scope: ScopeId,
+        ancestor: ScopeId,
+    ) -> bool {
         loop {
             if scope == ancestor {
                 return true;
@@ -922,7 +946,7 @@ impl HirFunction {
                     slice.swap(0, 1);
                 }
             } else if slice.len() > 2 {
-                slice.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                slice.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
             }
             (start, end)
         };

@@ -34,27 +34,13 @@ pub(in crate::engine::compiler) struct SyntheticLocal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum BindingKind {
     Normal,
-    Lexical {
-        is_const: bool,
-    },
-    FunctionName {
-        is_const: bool,
-    },
-    PrivateField {
-        is_static: bool,
-    },
-    PrivateMethod {
-        is_static: bool,
-    },
-    PrivateGetter {
-        is_static: bool,
-    },
-    PrivateSetter {
-        is_static: bool,
-    },
-    PrivateGetterSetter {
-        is_static: bool,
-    },
+    Lexical { is_const: bool },
+    FunctionName { is_const: bool },
+    PrivateField { is_static: bool },
+    PrivateMethod { is_static: bool },
+    PrivateGetter { is_static: bool },
+    PrivateSetter { is_static: bool },
+    PrivateGetterSetter { is_static: bool },
 }
 
 pub(in crate::engine::compiler) fn binding_kinds_compatible(
@@ -158,7 +144,8 @@ pub(in crate::engine::compiler) struct IrScopedFunction {
     pub(in crate::engine::compiler) binding: BindingId,
     pub(in crate::engine::compiler) constant: u32,
     #[allow(dead_code)]
-    pub(in crate::engine::compiler) authored_closure: (crate::engine::compiler::hir::BlockId, usize),
+    pub(in crate::engine::compiler) authored_closure:
+        (crate::engine::compiler::hir::BlockId, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

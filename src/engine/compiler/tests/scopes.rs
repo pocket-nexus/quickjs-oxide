@@ -154,11 +154,12 @@ fn var_bindings_keep_root_storage_and_first_declaration_scope() {
     assert_eq!(x.kind, BindingKind::Normal);
 
     resolve_hir_tree(&mut tree).unwrap();
-    assert!(tree.func(1).blocks.iter().any(|b| {
-        b.ops
+    assert!(
+        tree.func(1)
+            .blocks
             .iter()
-            .any(|insn| matches!(insn.op, HirOp::GetArg(1)))
-    }));
+            .any(|b| { b.ops.iter().any(|insn| matches!(insn.op, HirOp::GetArg(1))) })
+    );
     assert!(tree.func(1).blocks.iter().any(|b| {
         b.ops
             .iter()

@@ -152,7 +152,14 @@ impl<'source> Parser<'source> {
                 let hidden = self.intern_name(&hidden);
                 self.register_lexical_binding(hidden, span, self.current().span, true, false)?;
                 let scope = self.current_ir().context.current_scope;
-                self.emit_ident_write(hidden, span, scope, IdentAccess::Initialize, *key_val, None)?;
+                self.emit_ident_write(
+                    hidden,
+                    span,
+                    scope,
+                    IdentAccess::Initialize,
+                    *key_val,
+                    None,
+                )?;
                 Some(hidden)
             }
             ClassPropertyKey::Private { .. } => {

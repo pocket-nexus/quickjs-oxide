@@ -86,7 +86,8 @@ impl<'source> Parser<'source> {
 
         let yield_site = source_offset(yield_span)?;
         let yielded = if self.current_ir().execution_kind == ExecutionKind::AsyncGenerator {
-            self.emit_val_op_at(HirOp::Await(operand), Some(yield_site)).1
+            self.emit_val_op_at(HirOp::Await(operand), Some(yield_site))
+                .1
         } else {
             operand
         };
@@ -161,10 +162,17 @@ impl<'source> Parser<'source> {
 
         // loop_bb: call delegate.next(loop_arg)
         self.switch_to_block(loop_bb);
-        let (_, mut next_res) =
-            self.emit_val_op_at(HirOp::IterCallNext { iter, arg: loop_arg }, None);
+        let (_, mut next_res) = self.emit_val_op_at(
+            HirOp::IterCallNext {
+                iter,
+                arg: loop_arg,
+            },
+            None,
+        );
         if asynchronous {
-            next_res = self.emit_val_op_at(HirOp::Await(next_res), Some(yield_offset)).1;
+            next_res = self
+                .emit_val_op_at(HirOp::Await(next_res), Some(yield_offset))
+                .1;
         }
         self.emit_void_at(HirOp::IterCheckObject(next_res), None);
         let (_, next_done) = self.emit_val_op_at(
@@ -249,7 +257,8 @@ impl<'source> Parser<'source> {
         // ret_bb: `.return(resume_val)`
         self.switch_to_block(ret_bb);
         let ret_arg = if asynchronous {
-            self.emit_val_op_at(HirOp::Await(resume_val), Some(yield_offset)).1
+            self.emit_val_op_at(HirOp::Await(resume_val), Some(yield_offset))
+                .1
         } else {
             resume_val
         };
@@ -279,7 +288,8 @@ impl<'source> Parser<'source> {
 
         self.switch_to_block(ret_present_bb);
         let ret_obj = if asynchronous {
-            self.emit_val_op_at(HirOp::Await(ret_call_res), Some(yield_offset)).1
+            self.emit_val_op_at(HirOp::Await(ret_call_res), Some(yield_offset))
+                .1
         } else {
             ret_call_res
         };
@@ -343,7 +353,8 @@ impl<'source> Parser<'source> {
 
         self.switch_to_block(throw_present_bb);
         let throw_obj = if asynchronous {
-            self.emit_val_op_at(HirOp::Await(throw_call_res), Some(yield_offset)).1
+            self.emit_val_op_at(HirOp::Await(throw_call_res), Some(yield_offset))
+                .1
         } else {
             throw_call_res
         };

@@ -107,11 +107,11 @@ pub(crate) fn compile_module_hir<'a>(
         .module
         .take()
         .ok_or_else(|| Error::internal("module compiler produced no module record"))?;
-    let has_top_level_await = tree.func(0).blocks.iter().any(|b| {
-        b.ops
-            .iter()
-            .any(|insn| matches!(insn.op, HirOp::Await(_)))
-    });
+    let has_top_level_await = tree
+        .func(0)
+        .blocks
+        .iter()
+        .any(|b| b.ops.iter().any(|insn| matches!(insn.op, HirOp::Await(_))));
     let tables = module::finish_module_tables(has_top_level_await, ir_module)?;
     Ok((tree, tables))
 }

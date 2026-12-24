@@ -667,7 +667,14 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         match target {
             MemberReference::Field { obj, key, site } => {
-                self.emit_void_at(HirOp::PutField { obj, name: key, val }, Some(site));
+                self.emit_void_at(
+                    HirOp::PutField {
+                        obj,
+                        name: key,
+                        val,
+                    },
+                    Some(site),
+                );
             }
             MemberReference::Computed { obj, key, site } => {
                 self.emit_void_at(HirOp::PutElem { obj, key, val }, Some(site));
@@ -678,9 +685,8 @@ impl<'source> Parser<'source> {
                 key,
                 site,
             } => {
-                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len()).map_err(
-                    |_| Error::new(ErrorKind::JsInternal, "too many compiler operands"),
-                )?;
+                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len())
+                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
                 self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
                     recv,
                     base,

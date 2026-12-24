@@ -3,9 +3,7 @@
 use super::{ClassElementState, ClassMethodFlavor};
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::MAX_LOCAL_VARIABLES;
-use crate::engine::compiler::hir::{
-    DefineMethodKind, HirConstant, HirOp, PrivateAccess, VReg,
-};
+use crate::engine::compiler::hir::{DefineMethodKind, HirConstant, HirOp, PrivateAccess, VReg};
 use crate::engine::compiler::lexer::{Punctuator, Span};
 use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage};
 use crate::engine::compiler::model::scope::ScopeKind;
@@ -162,7 +160,8 @@ impl<'source> Parser<'source> {
 
         if let Some(definition) = self.take_anonymous_function_definition() {
             let js_name = JsString::try_from_utf8(self.names.name(name))?;
-            let name_constant = self.add_constant(HirConstant::Primitive(Value::String(js_name)))?;
+            let name_constant =
+                self.add_constant(HirConstant::Primitive(Value::String(js_name)))?;
             self.emit_anonymous_set_name_fixed(definition, val, name_constant)?;
         }
         let scope = self.current_ir().context.current_scope;

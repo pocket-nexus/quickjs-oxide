@@ -22,8 +22,47 @@ pub(super) const SCRATCH: u32 = 8;
 /// Unassigned `VReg` location sentinel.
 pub(super) const NO_LOC: u32 = u32::MAX;
 
-/// Deterministic local/spill layout of a function, computable in O(1) before
-/// lowering children so `ParentCaptureSummary` always agrees with the parent.
+/// Scratch registers reserved above temps when locals spill but temps stay in registers.
+const LOCAL_SPILL_SCRATCH: u32 = 3;
+
+/// Parameters describing a function's fixed local/parameter prefix before layout selection.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameSpec {
+    pub(super) param_count: u32,
+    pub(super) authored_locals: u32,
+    pub(super) iter_vars: u32,
+    pub(super) ret_vars: u32,
+    pub(super) has_new_target: bool,
+}
+
+impl FrameSpec {
+    #[inline]
+    pub(super) fn new_target(self) -> Option<u32> {
+        self.has_new_target.then_some(1 + self.param_count)
+    }
+
+    #[inline]
+    pub(super) fn first_local(self) -> u32 {
+        1 + self.param_count + u32::from(self.has_new_target)
+    }
+
+    #[inline]
+    pub(super) fn iter_base_local(self) -> u32 {
+        self.authored_locals
+    }
+
+    #[inline]
+    pub(super) fn ret_base_local(self) -> u32 {
+        self.authored_locals + self.iter_vars * 3
+    }
+
+    #[inline]
+    pub(super) fn total_locals(self) -> u32 {
+        self.ret_base_local() + self.ret_vars
+    }
+}
+
+/// Deterministic local/spill layout of a function.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrameLayout {
     pub(super) new_target: Option<u32>,
@@ -35,37 +74,34 @@ pub(super) struct FrameLayout {
     /// `Some((spill_reg, spill_slots))` if this function allocates a spill scope.
     pub(super) spill: Option<(u32, u32)>,
     pub(super) temp_base: u32,
-    /// Number of temporary slots kept in registers (`u32::MAX` when unspilled).
+    /// Number of temporary slots kept in registers (`u32::MAX` when temps are unspilled).
     pub(super) temp_registers: u32,
     /// First spill slot used for spilled temporaries.
     pub(super) first_temp_slot: u32,
 }
 
 impl FrameLayout {
-    /// Compute the deterministic local layout prefix BEFORE lowering children.
-    /// `window_locals` never changes once decided here.
-    pub(super) fn prefix(
-        param_count: u32,
-        authored_locals: u32,
-        iter_vars: u32,
-        ret_vars: u32,
-        has_new_target: bool,
-    ) -> Result<Self, &'static str> {
-        let new_target = has_new_target.then_some(1 + param_count);
-        let first_local = 1 + param_count + u32::from(has_new_target);
-        let iter_base_local = authored_locals;
-        let ret_base_local = iter_base_local + iter_vars * 3;
-        let total_locals = ret_base_local + ret_vars;
+    #[inline]
+    pub(super) fn temps_spilled(&self) -> bool {
+        self.temp_registers != u32::MAX
+    }
+
+    /// Fast-path prefix computable in O(1) before lowering children whenever
+    /// parameters + locals + `1 + SCRATCH` comfortably fit inside `WINDOW`
+    /// (so `window_locals == total_locals` stays invariant even if temps later spill).
+    /// Returns `None` on boundary functions (`>= 247` params+locals) or under
+    /// `register-stress`, which resolve the exact 3-tier layout using actual temp demand.
+    pub(super) fn fast_prefix(spec: FrameSpec) -> Option<Self> {
+        let first_local = spec.first_local();
+        let total_locals = spec.total_locals();
         let window = oxide_core::bytecode::WINDOW;
         let stress = cfg!(feature = "register-stress");
-
-        let need_local_spill = stress || first_local + total_locals + 1 + SCRATCH > window;
-        if !need_local_spill {
-            Ok(Self {
-                new_target,
+        if !stress && first_local + total_locals + 1 + SCRATCH <= window {
+            Some(Self {
+                new_target: spec.new_target(),
                 first_local,
-                iter_base_local,
-                ret_base_local,
+                iter_base_local: spec.iter_base_local(),
+                ret_base_local: spec.ret_base_local(),
                 total_locals,
                 window_locals: total_locals,
                 spill: None,
@@ -74,28 +110,7 @@ impl FrameLayout {
                 first_temp_slot: 0,
             })
         } else {
-            let available = window
-                .checked_sub(first_local + 1 + SCRATCH)
-                .ok_or("functions with more than 256 registers")?;
-            let window_locals = total_locals.min(window / 4).min(available);
-            let mut temp_registers = available - window_locals;
-            if stress {
-                temp_registers = temp_registers.min(2);
-            }
-            let spilled_locals = total_locals - window_locals;
-            let spill_reg = first_local + window_locals;
-            Ok(Self {
-                new_target,
-                first_local,
-                iter_base_local,
-                ret_base_local,
-                total_locals,
-                window_locals,
-                spill: Some((spill_reg, spilled_locals)),
-                temp_base: spill_reg + 1,
-                temp_registers,
-                first_temp_slot: spilled_locals,
-            })
+            None
         }
     }
 
@@ -106,32 +121,115 @@ impl FrameLayout {
         }
     }
 
-    /// Upgrade an unspilled prefix to spill ONLY temporaries (leaving
+    /// Resolve the exact 3-tier layout from `spec` and actual temporary/call demand:
+    /// 1. All locals + temps + call windows fit directly in `WINDOW` (no spill).
+    /// 2. Excess locals spill while all temps + call windows + scratch still fit in `WINDOW`.
+    /// 3. Full spill reserving `1 + SCRATCH` registers at the top of `WINDOW`.
+    pub(super) fn resolve(
+        spec: FrameSpec,
+        num_temps: u32,
+        need_unspilled: u32,
+        max_call_argc: u32,
+    ) -> Result<Self, &'static str> {
+        let first_local = spec.first_local();
+        let iter_base_local = spec.iter_base_local();
+        let ret_base_local = spec.ret_base_local();
+        let total_locals = spec.total_locals();
+        let window = oxide_core::bytecode::WINDOW;
+        let stress = cfg!(feature = "register-stress");
+
+        // Tier 1: everything fits directly inside the 256-register window.
+        if !stress && max_call_argc <= 255 && first_local + total_locals + need_unspilled <= window
+        {
+            return Ok(Self {
+                new_target: spec.new_target(),
+                first_local,
+                iter_base_local,
+                ret_base_local,
+                total_locals,
+                window_locals: total_locals,
+                spill: None,
+                temp_base: first_local + total_locals,
+                temp_registers: u32::MAX,
+                first_temp_slot: 0,
+            });
+        }
+
+        // Tier 2: spill excess locals only while keeping all temps/calls in registers.
+        // Functions with spilled iterator records need a 3-reg `iter_window` run plus
+        // operand/result scratch (5 total); ordinary local spills need at most 3.
+        let tier2_scratch = if spec.iter_vars > 0 {
+            5
+        } else {
+            LOCAL_SPILL_SCRATCH
+        };
+        if !stress
+            && max_call_argc <= 255
+            && let Some(avail_locals) =
+                window.checked_sub(first_local + 1 + need_unspilled + tier2_scratch)
+        {
+            let window_locals = total_locals.min(avail_locals);
+            let spilled_locals = total_locals - window_locals;
+            let spill_reg = first_local + window_locals;
+            return Ok(Self {
+                new_target: spec.new_target(),
+                first_local,
+                iter_base_local,
+                ret_base_local,
+                total_locals,
+                window_locals,
+                spill: Some((spill_reg, spilled_locals)),
+                temp_base: spill_reg + 1,
+                temp_registers: u32::MAX,
+                first_temp_slot: 0,
+            });
+        }
+
+        // Tier 3: spill both excess locals and excess temps, reserving `1 + SCRATCH`.
+        let available = window
+            .checked_sub(first_local + 1 + SCRATCH)
+            .ok_or("functions with more than 256 registers")?;
+        let window_locals = total_locals.min(window / 4).min(available);
+        let mut temp_registers = available - window_locals;
+        if stress {
+            temp_registers = temp_registers.min(2);
+        }
+        let spilled_locals = total_locals - window_locals;
+        let spilled_temps = num_temps.saturating_sub(temp_registers);
+        let spill_reg = first_local + window_locals;
+        Ok(Self {
+            new_target: spec.new_target(),
+            first_local,
+            iter_base_local,
+            ret_base_local,
+            total_locals,
+            window_locals,
+            spill: Some((spill_reg, spilled_locals + spilled_temps)),
+            temp_base: spill_reg + 1,
+            temp_registers,
+            first_temp_slot: spilled_locals,
+        })
+    }
+
+    /// Upgrade a fast-path unspilled prefix to spill ONLY temporaries (leaving
     /// `window_locals == total_locals` untouched so child captures stay valid)
     /// when temps or a call window exceed `WINDOW`.
-    pub(super) fn finalize_with_temps(
+    pub(super) fn finalize_fast_prefix(
         mut self,
-        max_temps: u32,
-        max_call_top: u32,
+        num_temps: u32,
+        need_unspilled: u32,
         max_call_argc: u32,
     ) -> Result<Self, &'static str> {
         let window = oxide_core::bytecode::WINDOW;
-        if let Some((spill_reg, spilled_locals)) = self.spill {
-            let spilled_temps = max_temps.saturating_sub(self.temp_registers);
-            self.spill = Some((spill_reg, spilled_locals + spilled_temps));
+        if self.temp_base + need_unspilled <= window && max_call_argc <= 255 {
             return Ok(self);
         }
-        // Unspilled prefix: check if temps and all call windows fit within WINDOW.
-        let need_top = (self.temp_base + max_temps).max(max_call_top);
-        if need_top <= window && max_call_argc <= 255 {
-            return Ok(self);
-        }
-        // Keep `window_locals = total_locals` untouched; place spill_reg right after locals!
+        // Keep `window_locals == total_locals` untouched; place spill_reg right after locals.
         let spill_reg = self.first_local + self.window_locals;
         let available = window
             .checked_sub(spill_reg + 1 + SCRATCH)
             .ok_or("functions with more than 256 registers")?;
-        let spilled_temps = max_temps.saturating_sub(available);
+        let spilled_temps = num_temps.saturating_sub(available);
         self.spill = Some((spill_reg, spilled_temps));
         self.temp_base = spill_reg + 1;
         self.temp_registers = available;
@@ -209,17 +307,13 @@ fn visit_op_uses<F: FnMut(VReg)>(
     mut f: F,
 ) {
     let insn = &function.blocks[bb.index()].ops[ii];
-    if has_concat
-        && let Some(operands) = plan.concat_chains.get(&(bb, ii))
-    {
+    if has_concat && let Some(operands) = plan.concat_chains.get(&(bb, ii)) {
         for &v in operands {
             f(v);
         }
         return;
     }
-    if has_bypass
-        && let Some(&orig) = plan.inc_dec_bypass.get(&(bb, ii))
-    {
+    if has_bypass && let Some(&orig) = plan.inc_dec_bypass.get(&(bb, ii)) {
         f(orig);
         return;
     }
@@ -235,7 +329,8 @@ pub(super) fn allocate(
     function: &HirFunction,
     rpo: &[BlockId],
     plan: &LoweringPlan,
-    prefix: FrameLayout,
+    spec: FrameSpec,
+    fast_prefix: Option<FrameLayout>,
 ) -> Result<Allocation, &'static str> {
     let nv = function.next_vreg as usize;
     let nblocks = function.blocks.len();
@@ -345,9 +440,7 @@ pub(super) fn allocate(
             }
         }
 
-        if has_fused
-            && let Some(&fused_i) = plan.fused_branches.get(&bb)
-        {
+        if has_fused && let Some(&fused_i) = plan.fused_branches.get(&bb) {
             visit_op_uses(function, plan, has_concat, has_bypass, bb, fused_i, |v| {
                 if needs_slot[v.index()] {
                     extend(v.index(), b_end, b_end, &mut iv_start, &mut iv_end);
@@ -482,14 +575,14 @@ pub(super) fn allocate(
                         record_use(v, bb);
                     });
                 }
-                if has_fused
-                    && let Some(&fused_i) = plan.fused_branches.get(&bb)
-                {
+                if has_fused && let Some(&fused_i) = plan.fused_branches.get(&bb) {
                     visit_op_uses(function, plan, has_concat, has_bypass, bb, fused_i, |v| {
                         record_use(v, bb);
                     });
                 } else {
-                    block.term.for_each_use(&function.arg_pool, |v| record_use(v, bb));
+                    block
+                        .term
+                        .for_each_use(&function.arg_pool, |v| record_use(v, bb));
                 }
             }
             let mut use_offsets = vec![0u32; ncross + 1];
@@ -532,7 +625,13 @@ pub(super) fn allocate(
                     for &p in &pred_data[ps..pe] {
                         let pi = p.index();
                         if p == def_bb {
-                            extend(v, iv_start[v], block_end_pos[pi], &mut iv_start, &mut iv_end);
+                            extend(
+                                v,
+                                iv_start[v],
+                                block_end_pos[pi],
+                                &mut iv_start,
+                                &mut iv_end,
+                            );
                         } else {
                             extend(
                                 v,
@@ -555,16 +654,14 @@ pub(super) fn allocate(
     // Catch handler exception param is always written by the VM even if unused.
     if !function.regions.is_empty() {
         for reg in &function.regions {
-            if let HirRegionKind::Catch { handler } = reg.kind {
-                if let Some(&exc) = function.blocks[handler.index()].params.first() {
-                    if !needs_slot[exc.index()]
-                        && (!multi_block || in_rpo[handler.index()])
-                    {
-                        let p = block_start_pos[handler.index()];
-                        needs_slot[exc.index()] = true;
-                        extend(exc.index(), p, p, &mut iv_start, &mut iv_end);
-                    }
-                }
+            if let HirRegionKind::Catch { handler } = reg.kind
+                && let Some(&exc) = function.blocks[handler.index()].params.first()
+                && !needs_slot[exc.index()]
+                && (!multi_block || in_rpo[handler.index()])
+            {
+                let p = block_start_pos[handler.index()];
+                needs_slot[exc.index()] = true;
+                extend(exc.index(), p, p, &mut iv_start, &mut iv_end);
             }
         }
     }
@@ -598,9 +695,7 @@ pub(super) fn allocate(
     let mut sorted = true;
     let mut prev_start = 0u32;
     let mut prev_end = 0u32;
-    let mut push_iv = |v: usize,
-                       needs_slot: &mut [bool],
-                       intervals: &mut Vec<(u32, u32, u32)>| {
+    let mut push_iv = |v: usize, needs_slot: &mut [bool], intervals: &mut Vec<(u32, u32, u32)>| {
         if needs_slot[v] && iv_start[v] != u32::MAX {
             needs_slot[v] = false;
             let s = iv_start[v];
@@ -696,11 +791,12 @@ pub(super) fn allocate(
     drop(free_overflow);
 
     // Sweep sorted `intervals` once with a single cursor (zero `starts_at` Vec<Vec>!)
-    // to compute `op_live_top`, `op_scratch_base`, `max_call_top`, and `max_call_argc`.
+    // to compute `op_live_top`, `op_scratch_base`, `max_call_rel_top`, and `max_call_argc`.
     let mut op_live_top = vec![0u32; total_ops];
     let mut op_scratch_base = vec![0u32; total_ops];
-    let mut max_call_top = 0u32;
+    let mut max_call_rel_top = 0u32;
     let mut max_call_argc = 0u32;
+    let mut max_scratch_top = 0u32;
 
     let mut live_after: Vec<(u32, u32)> = Vec::new();
     let mut iv_cursor = 0usize;
@@ -792,9 +888,27 @@ pub(super) fn allocate(
                 _ => (0, 0),
             };
             if win_size > 0 {
-                let needed = prefix.temp_base + top + win_size;
-                max_call_top = max_call_top.max(needed);
+                max_call_rel_top = max_call_rel_top.max(top + win_size);
                 max_call_argc = max_call_argc.max(argc);
+            }
+            // Count pure-constant operands that may materialize into rotating scratch regs.
+            let mut pure_uses = 0u32;
+            visit_op_uses(function, plan, has_concat, has_bypass, bb, ii, |v| {
+                if matches!(
+                    plan.pure_def[v.index()],
+                    Some(
+                        crate::engine::compiler::backend::opt::PureDef::Int(_)
+                            | crate::engine::compiler::backend::opt::PureDef::Undefined
+                            | crate::engine::compiler::backend::opt::PureDef::Null
+                            | crate::engine::compiler::backend::opt::PureDef::Bool(_)
+                            | crate::engine::compiler::backend::opt::PureDef::Const(_)
+                    )
+                ) {
+                    pure_uses += 1;
+                }
+            });
+            if pure_uses > 0 {
+                max_scratch_top = max_scratch_top.max(top.max(before_top) + pure_uses.min(2));
             }
         }
 
@@ -810,12 +924,23 @@ pub(super) fn allocate(
         }
     }
 
-    // Ensure `WINDOW` safety for 1 extra scratch register if needed, without
-    // inflating `final_temps` (`max_temp_used` grows dynamically when `rotating()` is used).
-    let layout = prefix.finalize_with_temps(num_temps + 1, max_call_top, max_call_argc)?;
-    let final_temps = if layout.spill.is_none() {
-        let call_temps = max_call_top.saturating_sub(layout.temp_base);
-        num_temps.max(call_temps)
+    // Account for catch handler unused-exception slot if any catch region exists.
+    let catch_extra = u32::from(
+        function
+            .regions
+            .iter()
+            .any(|r| matches!(r.kind, HirRegionKind::Catch { .. })),
+    );
+    let need_unspilled = (num_temps + catch_extra)
+        .max(max_call_rel_top)
+        .max(max_scratch_top);
+    let layout = if let Some(prefix) = fast_prefix {
+        prefix.finalize_fast_prefix(num_temps + 1, need_unspilled, max_call_argc)?
+    } else {
+        FrameLayout::resolve(spec, num_temps + 1, need_unspilled, max_call_argc)?
+    };
+    let final_temps = if !layout.temps_spilled() {
+        num_temps.max(max_call_rel_top)
     } else {
         num_temps
     };

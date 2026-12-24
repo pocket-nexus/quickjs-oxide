@@ -289,7 +289,10 @@ impl<'source> Parser<'source> {
         if self.current_ir().strict {
             Err(Error::syntax("invalid keyword: with", with_span))
         } else {
-            Err(Error::syntax("with statements are not supported", with_span))
+            Err(Error::syntax(
+                "with statements are not supported",
+                with_span,
+            ))
         }
     }
 
@@ -753,7 +756,12 @@ impl<'source> Parser<'source> {
             if finally_control.kind != BreakControlKind::FinallyBody {
                 return Err(Error::internal("finally body control is malformed"));
             }
-            self.terminate(HirTerminator::Ret { ret_var: fin_ret_var }, None);
+            self.terminate(
+                HirTerminator::Ret {
+                    ret_var: fin_ret_var,
+                },
+                None,
+            );
             self.release_ret_var(fin_ret_var, true, fin_ret_fresh);
         } else {
             // No `finally` clause: rewrite every `Gosub(fin_bb)` inside THIS try

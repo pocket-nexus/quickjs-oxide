@@ -118,8 +118,10 @@ jobs:
           cargo test --locked -p quickjs-oxide-core --features gc-stress
           cargo test --locked -p quickjs-oxide-core --features gc-stress,static-code --test static_code
           cargo test --locked -p quickjs-oxide --features gc-stress,static-code --test script_image
-          # The lowering and the corpus under stress.
-          cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::register
+          # The lowering and the corpus under stress (fail if the filter matches 0 tests).
+          backend_tests=$(cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::backend -- --list | grep -c ': test$')
+          test "${backend_tests}" -gt 0
+          cargo test --locked -p quickjs-oxide --features gc-stress --lib compiler::backend
           # The driver under stress: the fixed probes at smoke size and the corpus.
           cargo build --locked -p quickjs-oxide-cli --features gc-stress --bin qjs
           python3 scripts/checks/check-gc-stress.py --qjs target/debug/qjs

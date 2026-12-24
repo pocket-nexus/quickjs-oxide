@@ -26,7 +26,10 @@ fn script_roots_enable_annex_b_html_comments_without_stealing_decrement() {
 
     for source in ["; --> ignored", "/*\n*/ arbitrary -->"] {
         assert_eq!(
-            compile_script_for_test(source).map(|_| ()).unwrap_err().kind(),
+            compile_script_for_test(source)
+                .map(|_| ())
+                .unwrap_err()
+                .kind(),
             ErrorKind::Syntax,
             "{source:?}"
         );

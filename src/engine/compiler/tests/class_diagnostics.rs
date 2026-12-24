@@ -251,11 +251,10 @@ fn class_field_initializers_reset_async_lexing_to_the_normal_hidden_child() {
         function.kind == FunctionKind::Method
             && function.execution_kind == ExecutionKind::Normal
             && function.strict
-            && function.blocks.iter().all(|b| {
-                b.ops
-                    .iter()
-                    .all(|insn| !matches!(insn.op, HirOp::Await(_)))
-            })
+            && function
+                .blocks
+                .iter()
+                .all(|b| b.ops.iter().all(|insn| !matches!(insn.op, HirOp::Await(_))))
     }));
 
     let build = tree
@@ -287,11 +286,12 @@ fn class_field_initializers_reset_async_lexing_to_the_normal_hidden_child() {
         .find(|function| function.kind == FunctionKind::Arrow)
         .expect("field initializer arrow");
     assert_eq!(field_arrow.execution_kind, ExecutionKind::Normal);
-    assert!(field_arrow.blocks.iter().all(|b| {
-        b.ops
+    assert!(
+        field_arrow
+            .blocks
             .iter()
-            .all(|insn| !matches!(insn.op, HirOp::Await(_)))
-    }));
+            .all(|b| { b.ops.iter().all(|insn| !matches!(insn.op, HirOp::Await(_))) })
+    );
 }
 
 #[test]

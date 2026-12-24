@@ -209,9 +209,7 @@ impl CallPlan {
                         write: write.c,
                     };
                 }
-                [first]
-                    if first.op == SetField && input(first.a) && input(first.b) =>
-                {
+                [first] if first.op == SetField && input(first.a) && input(first.b) => {
                     return Self::Store {
                         base: first.a,
                         value: first.b,

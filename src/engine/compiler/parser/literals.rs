@@ -293,7 +293,14 @@ impl<'source> Parser<'source> {
                 let key = self.add_constant(HirConstant::Primitive(Value::String(
                     JsString::try_from_utf8(&index.to_string())?,
                 )))?;
-                self.emit_void_at(HirOp::DefineField { obj: arr, name: key, val }, None);
+                self.emit_void_at(
+                    HirOp::DefineField {
+                        obj: arr,
+                        name: key,
+                        val,
+                    },
+                    None,
+                );
                 need_length = false;
             }
             index += 1;

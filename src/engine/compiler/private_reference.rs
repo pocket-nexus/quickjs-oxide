@@ -35,7 +35,15 @@ impl<'source> Parser<'source> {
         site: SourceOffset,
     ) -> Result<(usize, VReg), Error> {
         let scope = self.current_ir().context.current_scope;
-        self.emit_unresolved_private(name, span, scope, PrivateAccess::Get, obj, VReg::NONE, Some(site))
+        self.emit_unresolved_private(
+            name,
+            span,
+            scope,
+            PrivateAccess::Get,
+            obj,
+            VReg::NONE,
+            Some(site),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

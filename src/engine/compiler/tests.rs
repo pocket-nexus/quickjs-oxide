@@ -119,6 +119,29 @@ fn evaluate_in_context(source: &str) -> Value {
         .unwrap()
 }
 
+fn assert_script_true(context: &mut Context, source: &str) {
+    assert_eq!(
+        context.eval(source).unwrap(),
+        Value::Bool(true),
+        "script did not evaluate to true: {source}"
+    );
+}
+
+fn evaluate_error(runtime: &Runtime, context: &mut Context, source: &str) -> (JsString, JsString) {
+    let Err(RuntimeError::Exception(Value::Object(error))) = context.eval(source) else {
+        panic!("source did not throw an Error object: {source}");
+    };
+    let name = runtime.intern_property_key("name").unwrap();
+    let message = runtime.intern_property_key("message").unwrap();
+    let Value::String(name) = context.get_property(&error, &name).unwrap() else {
+        panic!("Error.name was not a string: {source}");
+    };
+    let Value::String(message) = context.get_property(&error, &message).unwrap() else {
+        panic!("Error.message was not a string: {source}");
+    };
+    (name, message)
+}
+
 fn evaluate_function_name(source: &str) -> (JsString, bool, bool, bool) {
     let (runtime, context) = test_context();
     let Value::Object(function) = context.eval(source).unwrap() else {
@@ -137,14 +160,19 @@ fn evaluate_function_name(source: &str) -> (JsString, bool, bool, bool) {
     (value, writable, enumerable, configurable)
 }
 
+mod async_and_generators;
 mod class_diagnostics;
 mod closures;
 mod debug;
+mod eval;
 mod hir_tests;
 mod limits;
 mod literals;
+mod modules;
+mod parameters;
 mod quickjs_diagnostics;
 mod raw_source;
 mod scopes;
+mod semantics_and_diagnostics;
 mod statements;
 mod syntax;

@@ -259,7 +259,11 @@ impl<'source> Parser<'source> {
         function.context.current_scope = parameter_scope;
         function.hir.blocks[BlockId::ENTRY.index()]
             .ops
-            .push(HirInsn::new(VReg::NONE, None, HirOp::EnterScope(parameter_scope)));
+            .push(HirInsn::new(
+                VReg::NONE,
+                None,
+                HirOp::EnterScope(parameter_scope),
+            ));
         Ok(())
     }
 
@@ -398,7 +402,13 @@ impl<'source> Parser<'source> {
         self.seal_with_goto(join_bb, &[def_v]);
 
         self.switch_to_block(join_bb);
-        self.emit_void_at(HirOp::InitLocal { local, val: final_v }, None);
+        self.emit_void_at(
+            HirOp::InitLocal {
+                local,
+                val: final_v,
+            },
+            None,
+        );
         Ok(())
     }
 

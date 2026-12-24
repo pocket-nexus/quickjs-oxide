@@ -461,10 +461,7 @@ impl<'source> Parser<'source> {
         self.consume_statement_terminator()
     }
 
-    fn add_module_request(
-        &mut self,
-        request: ModuleRequest,
-    ) -> Result<ModuleRequestIndex, Error> {
+    fn add_module_request(&mut self, request: ModuleRequest) -> Result<ModuleRequestIndex, Error> {
         let index = {
             let module = self.module_ir_mut()?;
             let index = u32::try_from(module.requested_modules.len())

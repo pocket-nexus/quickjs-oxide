@@ -143,9 +143,8 @@ impl<'source> Parser<'source> {
         if let Some(logical) = logical {
             if let Some((target, old_val)) = self.keep_tail_identifier_get()? {
                 let infer_name = direct_identifier_start == Some(target.span.start.byte_offset);
-                return self.parse_logical_identifier_assignment(
-                    target, old_val, logical, infer_name,
-                );
+                return self
+                    .parse_logical_identifier_assignment(target, old_val, logical, infer_name);
             }
             return self.parse_logical_member_assignment(logical);
         }
@@ -652,9 +651,7 @@ impl<'source> Parser<'source> {
                 Remainder => (8, BinOrCmp::Binary(BinaryOp::Mod)),
                 _ => return None,
             },
-            TokenKind::Keyword(Keyword::Instanceof) => {
-                (5, BinOrCmp::Binary(BinaryOp::InstanceOf))
-            }
+            TokenKind::Keyword(Keyword::Instanceof) => (5, BinOrCmp::Binary(BinaryOp::InstanceOf)),
             TokenKind::Keyword(Keyword::In) if self.in_mode == InMode::Allow => {
                 (5, BinOrCmp::Binary(BinaryOp::In))
             }
@@ -933,7 +930,13 @@ impl<'source> Parser<'source> {
                         ParsedCallArgs::Fixed(args) => {
                             self.record_compat_extra(1 + args.len());
                             let range = self.current_ir_mut().hir.push_args(&args);
-                            self.emit_push_at(HirOp::EvalCall { callee, args: range }, site);
+                            self.emit_push_at(
+                                HirOp::EvalCall {
+                                    callee,
+                                    args: range,
+                                },
+                                site,
+                            );
                         }
                         ParsedCallArgs::Spread(args_arr) => {
                             self.record_compat_extra(3);
@@ -953,7 +956,13 @@ impl<'source> Parser<'source> {
                         (None, ParsedCallArgs::Fixed(args)) => {
                             self.record_compat_extra(1 + args.len());
                             let range = self.current_ir_mut().hir.push_args(&args);
-                            self.emit_push_at(HirOp::Call { callee, args: range }, site);
+                            self.emit_push_at(
+                                HirOp::Call {
+                                    callee,
+                                    args: range,
+                                },
+                                site,
+                            );
                         }
                         (Some(recv), ParsedCallArgs::Spread(args_arr)) => {
                             self.record_compat_extra(3);
@@ -1131,8 +1140,7 @@ impl<'source> Parser<'source> {
             self.expect_punctuator(Punctuator::RightBracket)?;
             let site = source_offset(member_span)?;
             let bb = self.current_block();
-            let (insn_index, result) =
-                self.emit_push_at(HirOp::GetElem { obj, key }, Some(site));
+            let (insn_index, result) = self.emit_push_at(HirOp::GetElem { obj, key }, Some(site));
             self.set_last_member_ref(PendingMemberRef {
                 block: bb,
                 insn_index,
@@ -1355,7 +1363,14 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         match target {
             MemberReference::Field { obj, key, .. } => {
-                self.emit_void_at(HirOp::PutField { obj, name: key, val }, None);
+                self.emit_void_at(
+                    HirOp::PutField {
+                        obj,
+                        name: key,
+                        val,
+                    },
+                    None,
+                );
             }
             MemberReference::Computed { obj, key, .. } => {
                 self.emit_void_at(HirOp::PutElem { obj, key, val }, None);
@@ -1363,9 +1378,8 @@ impl<'source> Parser<'source> {
             MemberReference::Super {
                 recv, base, key, ..
             } => {
-                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len()).map_err(
-                    |_| Error::new(ErrorKind::JsInternal, "too many compiler operands"),
-                )?;
+                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len())
+                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
                 self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
                     recv,
                     base,

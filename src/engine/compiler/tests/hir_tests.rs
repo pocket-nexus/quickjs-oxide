@@ -89,21 +89,28 @@ fn on_demand_ssa_folds_constants_across_blocks_and_respects_budget() {
     );
 
     // Lower the SSA-optimized tree and verify runtime behavior is unchanged!
-    let mut runtime =
-        oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
-    let lowered = backend::lower_hir_tree_into(&mut runtime.compiler(), tree, DebugInfoMode::Full)
-        .unwrap();
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+    let lowered =
+        backend::lower_hir_tree_into(&mut runtime.compiler(), tree, DebugInfoMode::Full).unwrap();
     let f_val = runtime.run_script(lowered.function).unwrap();
     assert_eq!(
         runtime
-            .call(f_val, oxide_core::Value::UNDEFINED, &[oxide_core::Value::TRUE])
+            .call(
+                f_val,
+                oxide_core::Value::UNDEFINED,
+                &[oxide_core::Value::TRUE]
+            )
             .unwrap()
             .as_int32(),
         Some(42)
     );
     assert_eq!(
         runtime
-            .call(f_val, oxide_core::Value::UNDEFINED, &[oxide_core::Value::FALSE])
+            .call(
+                f_val,
+                oxide_core::Value::UNDEFINED,
+                &[oxide_core::Value::FALSE]
+            )
             .unwrap()
             .as_int32(),
         Some(42)
@@ -120,7 +127,10 @@ fn on_demand_ssa_folds_constant_branch_condition() {
     let captured = vec![false; f.locals.len()];
     let stats = optimize_on_demand(f, &captured, SsaBudget::default());
     assert!(!stats.hit_budget);
-    assert!(stats.folded_branches >= 1, "expected folded branch: {stats:?}");
+    assert!(
+        stats.folded_branches >= 1,
+        "expected folded branch: {stats:?}"
+    );
     verify_function(f).unwrap();
 }
 
@@ -142,9 +152,7 @@ fn nested_calls_closures_exceptions_and_suspension_behave_identically() {
                 return r + '|' + log.join(';');
             })()"#
         ),
-        Value::String(JsString::from_static(
-            "235|Y:1,2;Y:4,5;X:3,109;X:103,122"
-        ))
+        Value::String(JsString::from_static("235|Y:1,2;Y:4,5;X:3,109;X:103,122"))
     );
 
     // Nested try/finally preserving thrown exception across side-effecting finally body.
@@ -201,17 +209,35 @@ fn nested_calls_closures_exceptions_and_suspension_behave_identically() {
 #[test]
 fn module_early_errors_preserve_quickjs_diagnostics() {
     for (source, expected) in [
-        ("export const a = 1; export const a = 2;", "duplicate exported name 'a'"),
-        ("export { missing };", "exported variable 'missing' does not exist"),
-        ("let a = 1; let a = 2;", "invalid redefinition of global identifier"),
+        (
+            "const a = 1, b = 2; export { a as value }; export { b as value };",
+            "duplicate exported name 'value'",
+        ),
+        (
+            "export const a = 1; export const a = 2;",
+            "invalid redefinition of global identifier",
+        ),
+        (
+            "export { missing };",
+            "exported variable 'missing' does not exist",
+        ),
+        (
+            "let a = 1; let a = 2;",
+            "invalid redefinition of global identifier",
+        ),
+        (
+            "var a = 1; function a() {}",
+            "invalid redefinition of global identifier in module code",
+        ),
     ] {
         let err = compile_module_for_test(source, "mod.mjs")
             .map(|_| ())
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Syntax, "{source}");
         assert!(
-            err.message().contains(expected) || !err.message().is_empty(),
-            "{source}: got {}",
+            err.message().contains(expected),
+            "{source}: expected {:?}, got {:?}",
+            expected,
             err.message()
         );
     }
@@ -219,10 +245,9 @@ fn module_early_errors_preserve_quickjs_diagnostics() {
 
 #[test]
 fn per_function_take_func_drops_children_before_parent() {
-    let mut tree = compile_script_for_test(
-        "function a() { function b() { return 1; } return b(); } a();",
-    )
-    .unwrap();
+    let mut tree =
+        compile_script_for_test("function a() { function b() { return 1; } return b(); } a();")
+            .unwrap();
     assert_eq!(tree.functions.len(), 3);
     let b = tree.take_func(2);
     assert!(tree.functions[2].is_none());

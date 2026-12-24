@@ -1,72 +1,75 @@
 # Compiler
 
-compiler is the front end and the register lowering. The front end turns
-complete JavaScript source into an `UnlinkedFunction` tree (or an
-`UnlinkedModule`) of QuickJS-shaped stack code: lexing and parsing,
-declaration and scope handling, name resolution, closure capture and
-stack-instruction generation. The lowering in [`register`](register/mod.rs) turns
-that tree into `quickjs-oxide-core` register code and publishes it into the
-running runtime. Changes to syntax, binding rules or compile-time rewrites
-start in the front end; changes to the register code it produces start in
-the lowering.
+`compiler` is Oxide's JavaScript front end and direct register-bytecode backend.
+Scripts, ES modules, `eval`, the `Function` constructor, and `qjsc` (`.oxc` and
+`--rust` static images) all follow the same pipeline:
 
-The entry point only orchestrates requests. `options` holds configuration,
-`parser` owns syntax, diagnostics and construction state, and `model` holds
-artifacts shared between phases. FunctionBuilder's consuming `finish` checks
-temporary control state and yields the IR; `resolution` resolves names,
-`lowering` emits stack code, `relocation` handles target relocation, `flow`
-keeps the stack-size computation and the block entries `optimize` reads, and
-`optimize` performs bounded local rewrites and source-position projection.
+```text
+source -> lexer -> parser -> HirTree (Register HIR) -> resolution -> backend -> oxide_core::CodeUnit
+```
 
-The pipeline uses linear FunctionIr/IrOp and emits stack code after parsing
-and binding resolution. Declaration order, stable binding identity, exception
-regions and source positions carry through every phase; name indexes are
-lookup aids and do not decide shadowing, duplicate declarations or eval
-semantics.
+There is no legacy stack-IR representation or stack-to-HIR conversion path.
+Changes to syntax, declaration/scoping rules, or early errors start in
+`parser/` and `resolution.rs`; changes to Register HIR structure or on-demand
+SSA live in [`hir/`](hir/mod.rs); changes to pre-lowering optimizations,
+register allocation, or emitted VM bytecode live in [`backend/`](backend/mod.rs).
 
-## The front end as the lowering's input
+## Pipeline overview
 
-The lowering reads only what the front end leaves in the unlinked tree:
-the stack instructions, whose operand-stack depth is static at every
-instruction (`compute_stack_size` in `code/bytecode.rs`; `register/analysis.rs`
-keeps the depth and the innermost catch region per instruction, each region
-linked to the one around it), the constants,
-each function's metadata, its arguments, locals and closure variables with
-their sources, and its debug record (file name, pc-to-source table, source
-text). The stack depth becomes the register allocation (register 0 is `this`,
-then parameters, locals and one temporary per depth); captured bindings
-become cells. The front end's `CloseLocal` (QuickJS's `close_loc`) becomes
-`CloseCell` when the frame may need a fresh copy. At an ordinary lexical
-binding's last use, if no later edge can return to it, the lowering can
-clear the frame slot instead. Earlier closures keep their original cell.
-A function past the 256-register window keeps its further locals and deeper
-temporaries in a spill scope (the `register-stress` feature lowers every
-function that way, with two temporaries in registers, for the corpora).
-The lowering also checks the surface the core runs: a `with` statement is
-an early `SyntaxError`, and a direct `eval` runs as indirect `eval`, so the
-lowering compiles indirect eval code (deviation ledger, `TARGET-*`).
+- `lexer/` and `parser/`: tokenize and parse ECMAScript directly into
+  `HirFunction` basic blocks (`HirBlock`, `HirInsn`, `HirTerminator`,
+  `HirRegion`), using only a parser-private expression stack to connect nested
+  subexpressions. Computed values are single-assignment virtual registers
+  (`VReg`); writable bindings (`local`, `arg`, `capture`, `global`, `private`,
+  `IterVar`, `RetVar`) retain explicit identities.
+- `resolution.rs`: resolves identifiers and private names across the `HirTree`,
+  installs global/function/module hoists and pseudo-binding prologues, expands
+  scopes into per-local `LocalInfo`, checks QuickJS-compatible stack-depth
+  limits, folds constant branches, and releases parse/resolution-only tables
+  (`HirFunction::release_post_resolution_tables`) before backend lowering.
+- `hir/`: defines the Register HIR types (`op.rs`, `mod.rs`), an on-demand
+  dominance/SSA construction and cross-block constant propagation module
+  (`ssa.rs`, currently exercised by tests and reserved for future optimizer /
+  JIT / AOT passes), and a structural + SSA dominance verifier (`verify.rs`,
+  invoked under `#[cfg(test)]`).
+- `backend/`: lowers each `HirFunction` child-first directly into
+  `oxide_core::CodeUnit` and drops each `HirFunction` immediately via
+  `HirTree::take_func` once its `CodeUnit` is published.
 
-For a captured lexical local, [cell placement](register/defer_cell.rs)
-can fold the entry allocation, TDZ reset and initial store into one
-`NewCell` at the initializer. A branch that skips the initializer then
-allocates no cell. The lowering requires a single initializer outside
-protected regions and loops, with no earlier read, write or capture and
-no jump into the range between initialization and the last use. A
-hoisted closure that captures the local before initialization still gets
-its original, initially empty cell. Existing images keep their original
-instructions until recompiled.
+## Backend lowering
 
-compiler uses the exact source representation from source and the stack
-instruction and unlinked-record contracts from code. The lowering hands each unit to the core's
-`CodeStore::publish`, which validates it, and to `instantiate`, which
-creates the function objects. The API's compile host
-(`api/core/compile.rs`) calls the front end and the lowering for scripts,
-modules and code compiled at run time. Compile-time constants are
-primitives, strings, regular-expression sources, template sites and child
-functions.
+Each function is lowered through four focused steps:
 
-See [workspace architecture](../../../docs/architecture.md) for the stages
-from source to running code.
+1. `LoweringPlan` ([`backend/opt.rs`](backend/opt.rs)): fused single-pass def
+   and use analysis producing use counts, cross-block flags, deferred pure
+   constants and uncaptured local/argument reads, static object literals
+   (`NewObjectLit`/`InitField`/`FinishObjectLit`), `ConcatN` chains, dead
+   `ToNumeric` bypass before `Inc`/`Dec`, fused compare/nullish branches,
+   direct-to-local retargeting, and `IncGetElem` hints.
+2. Register allocation and frame layout ([`backend/alloc.rs`](backend/alloc.rs)):
+   per-variable backward worklist liveness over CSR predecessor lists for
+   cross-block `VReg`s, linear-scan allocation with an O(1) `u64` free-slot
+   bitmask, and a 3-tier frame layout respecting `oxide_core`'s 256-register
+   overlapping call window (unspilled window, spilled locals with unspilled
+   temps, or full spill scope with dedicated scratch registers; `register-stress`
+   forces the spilled path for corpus coverage).
+3. Cell placement ([`backend/defer_cell.rs`](backend/defer_cell.rs)) and dead
+   close elision ([`backend/dead_close.rs`](backend/dead_close.rs)): defers
+   `NewCellEmpty` to `NewCell` at `InitLocal` when safe, and replaces dead
+   `CloseLocal` with `LoadUndefined` when no later edge can observe the cell.
+4. Direct emission ([`backend/mod.rs`](backend/mod.rs)): emits `CodeBuilder`
+   instructions, patches jumps with back-edge loop inversion, builds exception
+   handler tables and source positions, publishes the `CodeUnit` via
+   `CodeStore::publish` (which validates it and computes `CallPlan`), and
+   instantiates function objects.
+
+The backend also checks the surface the core runs: a `with` statement is an
+early `SyntaxError`, and a direct `eval` runs as indirect `eval` (deviation
+ledger, `TARGET-*`). Existing `.oxc` and static images remain compatible.
+
+See [workspace architecture](../../../docs/architecture.md) and
+[semantic IR design](../../../docs/semantic-ir.zh-CN.md) for the broader
+architecture.
 
 ## Front-end contracts
 

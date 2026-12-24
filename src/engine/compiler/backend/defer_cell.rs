@@ -68,7 +68,10 @@ impl DeferredCells {
         }
         for &bb in rpo {
             let term = &function.blocks[bb.index()].term;
-            if matches!(term, HirTerminator::Gosub { .. } | HirTerminator::Ret { .. }) {
+            if matches!(
+                term,
+                HirTerminator::Gosub { .. } | HirTerminator::Ret { .. }
+            ) {
                 return Self::default();
             }
             term.for_each_succ(|t| {

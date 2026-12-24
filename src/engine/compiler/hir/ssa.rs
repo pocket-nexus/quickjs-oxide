@@ -8,7 +8,10 @@
 //! to promote eligible locals to SSA and prove cross-block constants/facts
 //! within a strict work budget.
 
-use super::{BinaryOp, BlockId, CmpOp, HirFunction, HirInsn, HirOp, HirRegionKind, HirTerminator, UnaryOp, VReg};
+use super::{
+    BinaryOp, BlockId, CmpOp, HirFunction, HirInsn, HirOp, HirRegionKind, HirTerminator, UnaryOp,
+    VReg,
+};
 use oxide_core::FxHashMap;
 use std::collections::VecDeque;
 
@@ -448,10 +451,18 @@ pub(crate) fn optimize_on_demand(
                 insn.op,
                 HirOp::GetLocal { check: false, .. }
                     | HirOp::Copy(_)
-                    | HirOp::Unary { op: UnaryOp::Not | UnaryOp::IsUndefinedOrNull, .. }
-                    | HirOp::Compare { op: CmpOp::StrictEq | CmpOp::StrictNeq, .. }
-            ) || (matches!(insn.op, HirOp::Binary { .. } | HirOp::Compare { .. } | HirOp::Unary { .. })
-                && operands_are_known_primitives(insn.op, &vreg_val));
+                    | HirOp::Unary {
+                        op: UnaryOp::Not | UnaryOp::IsUndefinedOrNull,
+                        ..
+                    }
+                    | HirOp::Compare {
+                        op: CmpOp::StrictEq | CmpOp::StrictNeq,
+                        ..
+                    }
+            ) || (matches!(
+                insn.op,
+                HirOp::Binary { .. } | HirOp::Compare { .. } | HirOp::Unary { .. }
+            ) && operands_are_known_primitives(insn.op, &vreg_val));
             if pure_replaceable && insn.op != const_op {
                 if matches!(insn.op, HirOp::GetLocal { .. }) {
                     stats.promoted_reads += 1;
@@ -541,44 +552,52 @@ fn eval_op(
         HirOp::GetLocal {
             local,
             check: false,
-        } if promotable.get(usize::from(local)).copied().unwrap_or(false) => cur_local
-            .get(&local)
-            .copied()
-            .unwrap_or(Lattice::Bottom),
+        } if promotable.get(usize::from(local)).copied().unwrap_or(false) => {
+            cur_local.get(&local).copied().unwrap_or(Lattice::Bottom)
+        }
         HirOp::Unary { op, src } => match (op, vreg_val[src.index()]) {
             (UnaryOp::Not, v) => v.truthy().map_or(Lattice::Bottom, |b| Lattice::Bool(!b)),
             (UnaryOp::IsUndefinedOrNull, Lattice::Undefined | Lattice::Null) => Lattice::Bool(true),
-            (UnaryOp::IsUndefinedOrNull, Lattice::Int(_) | Lattice::Bool(_)) => Lattice::Bool(false),
+            (UnaryOp::IsUndefinedOrNull, Lattice::Int(_) | Lattice::Bool(_)) => {
+                Lattice::Bool(false)
+            }
             (UnaryOp::BitNot, Lattice::Int(n)) => Lattice::Int(!n),
             (UnaryOp::Neg, Lattice::Int(n)) if n != 0 && n != i32::MIN => Lattice::Int(-n),
-            (UnaryOp::Inc, Lattice::Int(n)) => n.checked_add(1).map_or(Lattice::Bottom, Lattice::Int),
-            (UnaryOp::Dec, Lattice::Int(n)) => n.checked_sub(1).map_or(Lattice::Bottom, Lattice::Int),
-            _ => Lattice::Bottom,
-        },
-        HirOp::Binary { op, lhs, rhs } => match (op, vreg_val[lhs.index()], vreg_val[rhs.index()]) {
-            (BinaryOp::Add, Lattice::Int(a), Lattice::Int(b)) => {
-                a.checked_add(b).map_or(Lattice::Bottom, Lattice::Int)
+            (UnaryOp::Inc, Lattice::Int(n)) => {
+                n.checked_add(1).map_or(Lattice::Bottom, Lattice::Int)
             }
-            (BinaryOp::Sub, Lattice::Int(a), Lattice::Int(b)) => {
-                a.checked_sub(b).map_or(Lattice::Bottom, Lattice::Int)
-            }
-            (BinaryOp::Mul, Lattice::Int(a), Lattice::Int(b))
-                if !(a == 0 && b < 0) && !(b == 0 && a < 0) =>
-            {
-                a.checked_mul(b).map_or(Lattice::Bottom, Lattice::Int)
-            }
-            (BinaryOp::BitAnd, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a & b),
-            (BinaryOp::BitOr, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a | b),
-            (BinaryOp::BitXor, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a ^ b),
-            (BinaryOp::Shl, Lattice::Int(a), Lattice::Int(b)) => {
-                Lattice::Int(a.wrapping_shl((b as u32) & 31))
-            }
-            (BinaryOp::Sar, Lattice::Int(a), Lattice::Int(b)) => {
-                Lattice::Int(a.wrapping_shr((b as u32) & 31))
+            (UnaryOp::Dec, Lattice::Int(n)) => {
+                n.checked_sub(1).map_or(Lattice::Bottom, Lattice::Int)
             }
             _ => Lattice::Bottom,
         },
-        HirOp::Compare { op, lhs, rhs } => match (op, vreg_val[lhs.index()], vreg_val[rhs.index()]) {
+        HirOp::Binary { op, lhs, rhs } => {
+            match (op, vreg_val[lhs.index()], vreg_val[rhs.index()]) {
+                (BinaryOp::Add, Lattice::Int(a), Lattice::Int(b)) => {
+                    a.checked_add(b).map_or(Lattice::Bottom, Lattice::Int)
+                }
+                (BinaryOp::Sub, Lattice::Int(a), Lattice::Int(b)) => {
+                    a.checked_sub(b).map_or(Lattice::Bottom, Lattice::Int)
+                }
+                (BinaryOp::Mul, Lattice::Int(a), Lattice::Int(b))
+                    if !(a == 0 && b < 0) && !(b == 0 && a < 0) =>
+                {
+                    a.checked_mul(b).map_or(Lattice::Bottom, Lattice::Int)
+                }
+                (BinaryOp::BitAnd, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a & b),
+                (BinaryOp::BitOr, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a | b),
+                (BinaryOp::BitXor, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a ^ b),
+                (BinaryOp::Shl, Lattice::Int(a), Lattice::Int(b)) => {
+                    Lattice::Int(a.wrapping_shl((b as u32) & 31))
+                }
+                (BinaryOp::Sar, Lattice::Int(a), Lattice::Int(b)) => {
+                    Lattice::Int(a.wrapping_shr((b as u32) & 31))
+                }
+                _ => Lattice::Bottom,
+            }
+        }
+        HirOp::Compare { op, lhs, rhs } => match (op, vreg_val[lhs.index()], vreg_val[rhs.index()])
+        {
             (CmpOp::Lt, Lattice::Int(a), Lattice::Int(b)) => Lattice::Bool(a < b),
             (CmpOp::Lte, Lattice::Int(a), Lattice::Int(b)) => Lattice::Bool(a <= b),
             (CmpOp::Gt, Lattice::Int(a), Lattice::Int(b)) => Lattice::Bool(a > b),

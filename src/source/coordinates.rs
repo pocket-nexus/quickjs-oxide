@@ -198,7 +198,10 @@ pub(crate) struct QuickJsSourceCursor<'index, 'source> {
 }
 
 impl QuickJsSourceCursor<'_, '_> {
-    pub(crate) fn locate(&mut self, offset: SourceOffset) -> Result<LineColumn, DebugMetadataError> {
+    pub(crate) fn locate(
+        &mut self,
+        offset: SourceOffset,
+    ) -> Result<LineColumn, DebugMetadataError> {
         self.locate_byte_offset(offset.as_usize())
     }
 
