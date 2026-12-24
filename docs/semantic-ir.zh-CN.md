@@ -10,13 +10,13 @@
 
 ### 现有管线的重复工作
 
-Oxide 已经有寄存器虚拟机。可省的是编译期间先隐去值关系、再推回它们的工作。以保留赋值结果为例，[`IrOp::GlobalSet`](../src/engine/compiler/model/ir.rs) 被[展开](../src/engine/compiler/lowering.rs)为复制栈顶和写全局。新 HIR 可以让写操作消费右值，后续表达式继续使用同一个值。写入仍可抛错，后续使用只在写入正常返回后可达。
+Oxide 已经有寄存器虚拟机。可省的是编译期间先隐去值关系、再推回它们的工作。以保留赋值结果为例，基线 `d0bd0da8` 的 [`IrOp::GlobalSet`](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/compiler/model/ir.rs) 被[展开](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/compiler/lowering.rs)为复制栈顶和写全局。新 HIR 可以让写操作消费右值，后续表达式继续使用同一个值。写入仍可抛错，后续使用只在写入正常返回后可达。
 
 | 主线环节 | 建议保留 | 可以省去的工作 |
 | --- | --- | --- |
 | [解析与绑定](../src/engine/compiler/mod.rs) | 早期错误顺序、词法作用域、引用解析、闭包中继、源码位置 | 让语义操作长期夹带栈式 `Instruction` |
-| [栈码生成](../src/engine/compiler/lowering.rs)与[栈深检查](../src/engine/code/bytecode.rs) | 可达路径、异常区域、语言兼容上限 | 为每个函数构造完整的 `UnlinkedFunction` 栈码树 |
-| [寄存器分析](../src/engine/compiler/register/analysis.rs)与[生成](../src/engine/compiler/register/mod.rs) | 延迟常量落位、捕获布局、调用窗口、处理器表 | 逐条恢复深度、模拟符号栈、再次辨认汇合点 |
+| [栈码生成](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/compiler/lowering.rs)与[栈深检查](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/code/bytecode.rs) | 可达路径、异常区域、语言兼容上限 | 为每个函数构造完整的 `UnlinkedFunction` 栈码树 |
+| [寄存器分析](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/compiler/register/analysis.rs)与[生成](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/compiler/register/mod.rs) | 延迟常量落位、捕获布局、调用窗口、处理器表 | 逐条恢复深度、模拟符号栈、再次辨认汇合点 |
 | [发布](../core/src/vm/compile.rs)和[执行](../core/src/vm/interp.rs) | `CodeBuilder`、`CodeUnit`、发布校验、实例化、寄存器 VM | 首版无需更换执行格式或让运行时依赖编译器 |
 
 ### 三条执行路径
@@ -99,7 +99,7 @@ const result: number = a.x + 1
 2. **自外向内确定身份。** 父级传递捕获来源、可证明的推断名和私有品牌等信息。先固定子级可观察的环境位置，解释器据此约束父级捕获槽或窗口前缀。普通临时值仍可晚分配。这里接受少量固定位置可能多用寄存器的代价，换取子函数无须等待父函数的完整分配结果。
 3. **子先父后交接。** 依赖满足后按函数完成控制流、分析、选指令和校验。子产物由父引用，及时释放已消费的函数体与工作空间。编译失败不得暴露半成品，已分配资源和根按现有寿命处理。模块循环经导入导出绑定链接，不能按编译顺序提前执行初始化。
 
-**兼容上限单独计算。** 当前[可达性检查](../src/engine/compiler/flow.rs)会影响可见的 `stack overflow`。建议在优化前按语义片段累计与原路径等价的逻辑深度变化和局部峰值，沿可达边传播，清理和异常边按区域基准恢复。保留原检查时序和临时复制等占用，不能用物理寄存器数或语法嵌套深度替代。按[边界测试](../src/engine/compiler/tests/limits.rs)，65,532 个模板替换恰好可达上限，再多一个会超限，但后续词法错误仍应先报告。这个检查不要求保存栈式指令流。
+**兼容上限单独计算。** 基线 `d0bd0da8` 的[可达性检查](https://github.com/pocket-nexus/quickjs-oxide/blob/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a/src/engine/compiler/flow.rs)会影响可见的 `stack overflow`。建议在优化前按语义片段累计与原路径等价的逻辑深度变化和局部峰值，沿可达边传播，清理和异常边按区域基准恢复。保留原检查时序和临时复制等占用，不能用物理寄存器数或语法嵌套深度替代。按[边界测试](../src/engine/compiler/tests/limits.rs)，65,532 个模板替换恰好可达上限，再多一个会超限，但后续词法错误仍应先报告。这个检查不要求保存栈式指令流。
 
 **峰值看同一时刻。** 用 `maxₜ(源与待处理函数体 + 共享摘要 + 当前函数与分析临时量 + 已生成产物 + 其他存活分配)` 比较方案，另测进程峰值 RSS。逐函数消费只约束展开分析的范围，未消费的兄弟函数、祖先状态、最大单函数以及已生成代码仍可能主导峰值。巨型单函数优先缩小分析范围，海量冷函数优先缩短函数体驻留。只有未调用比例能抵消重解析、源码保留和首次调用成本时，才考虑[预解析](https://v8.dev/blog/preparser)，早期错误照常检查。
 
@@ -139,12 +139,12 @@ const result: number = a.x + 1
 | --- | --- | --- |
 | 减少搬运和窗口压力 | 对块内临时值做最后使用分析，常量推迟到消费处，可安全覆盖时直接写目标。跨块值用活跃区间线性扫描，优先合并相同来源 | 额外溢出、帧变大或阻断现有融合时放弃。比较动态搬运、帧宽和溢出访问 |
 | 减少派发 | 依照使用次数把单用途比较和分支等匹配到已有指令。限定同一入口和效果顺序，保留故障位置与回边轮询 | 中间可跳入、需恢复但无继续点、改变错误位置时拆开。比较动态派发、热循环尺寸与退役指令 |
-| 少建闭包环境 | 初始化支配所有观察才延后建单元。若创建闭包时值已确定、之后无写且身份不可观察，可考虑按值捕获 | 每轮捕获、初始化前捕获、映射参数、异常或恢复路径不能证明时保留共享单元。与[延迟创建](../src/engine/compiler/register/defer_cell.rs)和[省去无用替换](../src/engine/compiler/register/dead_close.rs)分别对照 |
+| 少建闭包环境 | 初始化支配所有观察才延后建单元。若创建闭包时值已确定、之后无写且身份不可观察，可考虑按值捕获 | 每轮捕获、初始化前捕获、映射参数、异常或恢复路径不能证明时保留共享单元。与[延迟创建](../src/engine/compiler/backend/defer_cell.rs)和[省去无用替换](../src/engine/compiler/backend/dead_close.rs)分别对照 |
 | 减少重复守卫 | 用同一值的已验证事实覆盖短直线段。先保留现有缓存与[调用计划](../core/src/bytecode/call_plan.rs)，持续失配的站点冷却 | 回调、别名写、依赖失效或越过未建模的安全点就终止复用。分开记命中、失败、构建和普通执行成本 |
 
 **窗口分配要服从调用约定。** 先选择指令和固定约束，再按布局分配临时值。普通边的活出集合由后继所需值反向映射到本边实参后取并集。抛错点额外合入处理器入口所需值，不能用正常结果覆盖失败时还要读的旧值。块参数尽量同位，剩余差异在对应边上做并行拷贝，有环用临时位置拆开，必要时拆边。预算不足就为跨块值保留稳定位置，只在块内复用。避免在大函数中反复有序插入区间造成[二次增长](https://spidermonkey.dev/blog/2024/10/16/75x-faster-optimizing-the-ion-compiler-backend.html)。
 
-`o.m(g())` 的主线反汇编在取方法后执行 `Mov → Call → Mov → CallMethod`。内层调用窗口会覆盖高位寄存器。将 r 和 f 保存在受保护的低位或溢出槽，让内层返回值尽量落到外层实参位置。只有活跃性、别名和异常边都允许，才消除搬运。超窗仍可借用[现有溢出与宽调用机制](../src/engine/compiler/register/mod.rs)，不可改变实参顺序或意外触发迭代器。少一条静态 `Mov` 若换来每轮两次槽访问，就不值得。
+`o.m(g())` 的主线反汇编在取方法后执行 `Mov → Call → Mov → CallMethod`。内层调用窗口会覆盖高位寄存器。将 r 和 f 保存在受保护的低位或溢出槽，让内层返回值尽量落到外层实参位置。只有活跃性、别名和异常边都允许，才消除搬运。超窗仍可借用[现有溢出与宽调用机制](../src/engine/compiler/backend/mod.rs)，不可改变实参顺序或意外触发迭代器。少一条静态 `Mov` 若换来每轮两次槽访问，就不值得。
 
 ### 一个可以独立验证的特化
 
