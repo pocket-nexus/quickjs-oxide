@@ -75,7 +75,7 @@ use crate::engine::value::PrimitiveValue as Value;
 use crate::source::text::SourceText;
 #[cfg(test)]
 use lowering::lower_detached_script;
-use lowering::lower_unlinked_tree;
+use lowering::{lower_unlinked_parts, lower_unlinked_tree};
 
 mod arrow;
 mod class;
@@ -157,11 +157,26 @@ pub fn compile_unlinked_script_bytes_with_filename(
 ) -> Result<UnlinkedFunction, Error> {
     validate_source_length(source.len())?;
     let source = SourceText::try_from_raw_bytes(source)?;
-    compile_unlinked_script_source_with_filename(&source, filename, debug_info)
+    let (functions, names, filename) = {
+        let mut tree = Parser::parse_script_source(&source, JsString::try_from_utf8(filename)?)?;
+        resolve_identifiers(&mut tree)?;
+        if let Some(error) = tree.pending_unsupported.take() {
+            return Err(error);
+        }
+        (tree.functions, tree.names, tree.filename)
+    };
+    lower_unlinked_parts(
+        functions,
+        names,
+        std::borrow::Cow::Owned(source),
+        filename,
+        debug_info,
+    )
 }
 
 /// Compile one byte-exact Script carrier for the public byte-oriented
 /// embedding boundary.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile_unlinked_script_source_with_filename(
     source: &SourceText,
     filename: &str,
@@ -173,6 +188,36 @@ pub fn compile_unlinked_script_source_with_filename(
         return Err(error);
     }
     lower_unlinked_tree(tree, debug_info)
+}
+
+/// Compile an owned Script [`SourceText`] so lowering can move the raw bytes
+/// directly into a shared source buffer without copying. On front-end error
+/// the caller receives `Some(source)` back for syntax-error location lookup.
+pub fn compile_unlinked_script_owned_source_with_filename(
+    source: SourceText,
+    filename: &str,
+    debug_info: DebugInfoMode,
+) -> Result<UnlinkedFunction, (Error, Option<SourceText>)> {
+    let parsed = (|| {
+        let mut tree = Parser::parse_script_source(&source, JsString::try_from_utf8(filename)?)?;
+        resolve_identifiers(&mut tree)?;
+        if let Some(error) = tree.pending_unsupported.take() {
+            return Err(error);
+        }
+        Ok((tree.functions, tree.names, tree.filename))
+    })();
+    let (functions, names, filename) = match parsed {
+        Ok(parts) => parts,
+        Err(error) => return Err((error, Some(source))),
+    };
+    lower_unlinked_parts(
+        functions,
+        names,
+        std::borrow::Cow::Owned(source),
+        filename,
+        debug_info,
+    )
+    .map_err(|error| (error, None))
 }
 
 /// Compile one ECMAScript module into its runtime-independent module record.
@@ -205,8 +250,38 @@ pub fn compile_unlinked_module_bytes_with_name(
 ) -> Result<UnlinkedModule, Error> {
     validate_source_length(source.len())?;
     let source = SourceText::try_from_raw_bytes(source)?;
-    let tree = Parser::parse_module_source(&source, name)?;
-    finish_unlinked_module_tree(tree, debug_info)
+    let (functions, names, filename, has_top_level_await, module) = {
+        let mut tree = Parser::parse_module_source(&source, name)?;
+        resolve_identifiers(&mut tree)?;
+        if let Some(error) = tree.pending_unsupported.take() {
+            return Err(error);
+        }
+        let module = tree
+            .module
+            .take()
+            .ok_or_else(|| Error::internal("module compiler produced no module record"))?;
+        let has_top_level_await = tree.functions.first().is_some_and(|function| {
+            function
+                .ops
+                .iter()
+                .any(|operation| matches!(operation.op, IrOp::Bytecode(Instruction::Await)))
+        });
+        (
+            tree.functions,
+            tree.names,
+            tree.filename,
+            has_top_level_await,
+            module,
+        )
+    };
+    let function = lower_unlinked_parts(
+        functions,
+        names,
+        std::borrow::Cow::Owned(source),
+        filename,
+        debug_info,
+    )?;
+    module::finish_module(function, has_top_level_await, module)
 }
 
 fn finish_unlinked_module_tree(
@@ -252,20 +327,35 @@ pub fn compile_unlinked_eval_with_filename(
 }
 
 /// Compile dynamic eval source whose carrier may represent lone UTF-16
-/// surrogates. Public Rust `&str` compilation remains on the ordinary wrapper
-/// above; only JavaScript String eval uses this reversible internal boundary.
-pub fn compile_unlinked_eval_source_with_filename(
-    source: &SourceText,
+/// surrogates, taking ownership so lowering can move the raw bytes directly
+/// into a shared source buffer without copying.
+pub fn compile_unlinked_eval_owned_source_with_filename(
+    source: SourceText,
     filename: &str,
     debug_info: DebugInfoMode,
     context: EvalCompileContext,
-) -> Result<UnlinkedFunction, Error> {
-    let mut tree = Parser::parse_eval_source(source, JsString::try_from_utf8(filename)?, context)?;
-    resolve_identifiers(&mut tree)?;
-    if let Some(error) = tree.pending_unsupported.take() {
-        return Err(error);
-    }
-    lower_unlinked_tree(tree, debug_info)
+) -> Result<UnlinkedFunction, (Error, Option<SourceText>)> {
+    let parsed = (|| {
+        let mut tree =
+            Parser::parse_eval_source(&source, JsString::try_from_utf8(filename)?, context)?;
+        resolve_identifiers(&mut tree)?;
+        if let Some(error) = tree.pending_unsupported.take() {
+            return Err(error);
+        }
+        Ok((tree.functions, tree.names, tree.filename))
+    })();
+    let (functions, names, filename) = match parsed {
+        Ok(parts) => parts,
+        Err(error) => return Err((error, Some(source))),
+    };
+    lower_unlinked_parts(
+        functions,
+        names,
+        std::borrow::Cow::Owned(source),
+        filename,
+        debug_info,
+    )
+    .map_err(|error| (error, None))
 }
 
 // QuickJS 2026-06-04 `JS_MAX_LOCAL_VARS` and `JS_STACK_SIZE_MAX` are both

@@ -279,14 +279,14 @@ impl UnlinkedVariableDefinition {
 
 /// Runtime-independent debug payload produced by the compiler.
 ///
-/// The register lowering copies the filename into every lowered function.
-/// Function source is an independent byte copy so a nested closure does not
-/// retain its complete enclosing script.
+/// The register lowering shares the filename across lowered functions.
+/// Function source is either a slice of a shared immutable script buffer or
+/// an independent owned copy when sharing would retain excessive unused source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnlinkedFunctionDebug {
     pub filename: crate::engine::value::JsString,
     pub pc2line: Option<Pc2LineTable>,
-    pub source: Option<Box<[u8]>>,
+    pub source: Option<oxide_core::bytecode::FunctionSource>,
 }
 
 impl UnlinkedFunction {
@@ -422,7 +422,10 @@ impl UnlinkedFunction {
 
     /// Moves every function's source text out of the tree, children before
     /// their parent: the order the register lowering publishes units in.
-    pub(crate) fn take_sources(&mut self, sources: &mut Vec<Option<Box<[u8]>>>) {
+    pub(crate) fn take_sources(
+        &mut self,
+        sources: &mut Vec<Option<oxide_core::bytecode::FunctionSource>>,
+    ) {
         for constant in &mut self.constants {
             if let UnlinkedConstantKind::Child(child) = &mut constant.0 {
                 child.take_sources(sources);

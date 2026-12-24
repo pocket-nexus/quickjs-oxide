@@ -14,6 +14,7 @@ pub(crate) mod call_plan;
 pub mod disasm;
 pub mod image;
 pub mod opcode;
+pub mod source;
 #[cfg(feature = "static-code")]
 mod static_code;
 pub mod validate;
@@ -24,6 +25,7 @@ use core::fmt;
 pub use self::builder::CodeBuilder;
 pub use self::disasm::disassemble;
 pub use self::opcode::{Format, Opcode};
+pub use self::source::{FunctionSource, SHARED_SOURCE_OVERHEAD, SharedSource};
 #[cfg(feature = "static-code")]
 pub use self::static_code::Instructions;
 pub use self::validate::{ValidateError, ValidateErrorKind};
@@ -224,7 +226,7 @@ pub struct UnitMetadata {
     /// The function's source text, for `Function.prototype.toString`, in
     /// WTF-8 (a lone surrogate of `Function` constructor source is kept as
     /// its three-byte form, as QuickJS's `JS_ToCStringLen2` keeps it).
-    pub source: Option<Box<[u8]>>,
+    pub source: Option<FunctionSource>,
     /// Sorted indices of the calls written as a direct `eval`, which runs as
     /// indirect eval: a backtrace lists no native frame for them, as QuickJS's
     /// direct eval has none.
@@ -259,7 +261,7 @@ impl UnitMetadata {
         size_of::<Self>()
             + core::mem::size_of_val(&*self.handlers)
             + core::mem::size_of_val(&*self.positions)
-            + self.source.as_ref().map_or(0, |source| source.len())
+            + self.source.as_ref().map_or(0, FunctionSource::owned_bytes)
             + core::mem::size_of_val(&*self.direct_eval_sites)
             + core::mem::size_of_val(&*self.atoms)
     }
@@ -347,6 +349,14 @@ impl CodeUnit {
 
     pub fn source(&self) -> Option<&[u8]> {
         self.metadata()?.source.as_deref()
+    }
+
+    pub fn source_entry(&self) -> Option<&FunctionSource> {
+        self.metadata()?.source.as_ref()
+    }
+
+    pub fn shared_source(&self) -> Option<&SharedSource> {
+        self.source_entry()?.shared_source()
     }
 
     pub fn direct_eval_sites(&self) -> &[u32] {
@@ -607,8 +617,9 @@ impl CodeUnit {
             .chain(self.name_atom)
     }
 
-    /// Bytes the unit holds in instructions, tables, positions and source
-    /// text. Cache storage is charged separately by the heap's IcStore.
+    /// Bytes owned exclusively by this unit in instructions, tables, positions
+    /// and unshared source text. Shared source buffers and cache storage are
+    /// charged once by their owning store (`DynamicUnits` / `IcStore`).
     pub fn bytes(&self) -> usize {
         size_of::<CodeUnit>() + core::mem::size_of_val(&*self.code) + self.table_bytes()
     }

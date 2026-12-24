@@ -228,6 +228,12 @@ impl SourceText {
         self.raw.as_deref().unwrap_or(self.carrier.as_bytes())
     }
 
+    /// Consume `self` and return its exact raw source bytes without copying.
+    #[must_use]
+    pub fn into_raw_bytes(self) -> Box<[u8]> {
+        self.raw.unwrap_or_else(|| self.carrier.into_boxed_bytes())
+    }
+
     #[must_use]
     pub fn has_surrogate_markers(&self) -> bool {
         !self.surrogates.is_empty()

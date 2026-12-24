@@ -467,8 +467,9 @@ struct TreeCache {
     analysis_scratch: analysis::Scratch,
     lowering: LowerScratch,
     /// Each function's source text moved out of an owned tree, in the order
-    /// the functions lower (children first); `None` copies it from the tree.
-    sources: Option<std::vec::IntoIter<Option<Box<[u8]>>>>,
+    /// the functions lower (children first); `None` clones it from the tree
+    /// (zero-copy `Rc::clone` for shared buffers).
+    sources: Option<std::vec::IntoIter<Option<oxide_core::bytecode::FunctionSource>>>,
 }
 
 /// A [`Lowerer`]'s buffers between functions, empty.
@@ -3664,11 +3665,7 @@ impl<'a, 'c> Lowerer<'a, 'c> {
         };
         let source = match &mut self.tree.sources {
             Some(sources) => sources.next().flatten(),
-            None => self
-                .function
-                .debug()
-                .and_then(|debug| debug.source.as_deref())
-                .map(Box::from),
+            None => self.function.debug().and_then(|debug| debug.source.clone()),
         }
         .filter(|_| !self.is_script);
         let captures = self.captures(parent)?;

@@ -9,8 +9,9 @@ use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::code::debug::DebugInfoMode;
 use crate::engine::compiler::register::{LowerError, LoweredScript, lower_owned_script_into};
 use crate::engine::compiler::{
-    EvalCompileContext, compile_unlinked_eval_source_with_filename,
-    compile_unlinked_script_bytes_with_filename, compile_unlinked_script_source_with_filename,
+    EvalCompileContext, compile_unlinked_eval_owned_source_with_filename,
+    compile_unlinked_script_bytes_with_filename,
+    compile_unlinked_script_owned_source_with_filename,
 };
 use crate::source::SourceText;
 
@@ -98,17 +99,19 @@ pub(crate) fn compile_for_core(
     let debug_info = eval_debug_info();
     let compiled = match request.kind {
         CompileKind::Script => {
-            compile_unlinked_script_source_with_filename(&source, request.filename, debug_info)
+            compile_unlinked_script_owned_source_with_filename(source, request.filename, debug_info)
         }
-        CompileKind::IndirectEval => compile_unlinked_eval_source_with_filename(
-            &source,
+        CompileKind::IndirectEval => compile_unlinked_eval_owned_source_with_filename(
+            source,
             request.filename,
             debug_info,
             EvalCompileContext::indirect(),
         ),
     };
-    let script = compiled
-        .map_err(|error| front_compile_error(&error, source.raw_bytes(), request.filename))?;
+    let script = compiled.map_err(|(error, source)| match source {
+        Some(source) => front_compile_error(&error, source.raw_bytes(), request.filename),
+        None => CompileError::new(core_error_kind(&error), error.message().to_owned()),
+    })?;
     let lowered = lower_owned_script_into(compiler, script)
         .map_err(|error| lower_compile_error(compiler, error))?;
     Ok(lowered.function)

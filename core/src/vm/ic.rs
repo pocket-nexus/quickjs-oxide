@@ -462,31 +462,41 @@ impl Heap {
         dynamic: bool,
     ) -> Result<(), HeapError> {
         let bytes = if dynamic { unit.bytes() } else { 0 };
-        let prepare = |heap: &mut Heap| -> Result<(), HeapError> {
-            let room = heap
-                .remaining_bytes()
-                .checked_sub(bytes)
-                .ok_or(HeapError::OutOfMemory)?;
-            let room = if dynamic {
-                room.checked_sub(heap.code.growth(&heap.gc.room)?)
-                    .ok_or(HeapError::OutOfMemory)?
-            } else {
-                room
+        let prepare =
+            |heap: &mut Heap| -> Result<Option<crate::heap::code::PublishPlan>, HeapError> {
+                let room = heap
+                    .remaining_bytes()
+                    .checked_sub(bytes)
+                    .ok_or(HeapError::OutOfMemory)?;
+                let (room, plan) = if dynamic {
+                    let plan = heap
+                        .code
+                        .plan_publish(unit.shared_source(), &heap.gc.room)?;
+                    let room = room.checked_sub(plan.bytes).ok_or(HeapError::OutOfMemory)?;
+                    (room, Some(plan))
+                } else {
+                    (room, None)
+                };
+                heap.ics.prepare_sites(unit.ic_count, dynamic, room)?;
+                if dynamic {
+                    heap.code.reserve_pin()?;
+                }
+                Ok(plan)
             };
-            heap.ics.prepare_sites(unit.ic_count, dynamic, room)?;
-            if dynamic {
-                heap.code.reserve_pin()?;
+        let plan = match prepare(self) {
+            Ok(plan) => plan,
+            Err(_) => {
+                let mark = self.roots().mark();
+                for atom in unit.key_atom_uses() {
+                    self.roots().push(Value::string(atom));
+                }
+                self.collect();
+                self.roots().truncate(mark);
+                prepare(self)?
             }
-            Ok(())
         };
-        if prepare(self).is_err() {
-            let mark = self.roots().mark();
-            for atom in unit.key_atom_uses() {
-                self.roots().push(Value::string(atom));
-            }
-            self.collect();
-            self.roots().truncate(mark);
-            prepare(self)?;
+        if let Some(plan) = plan {
+            self.code.apply_plan(plan, &mut self.gc.room);
         }
         self.ics.reserve(unit, dynamic);
         Ok(())

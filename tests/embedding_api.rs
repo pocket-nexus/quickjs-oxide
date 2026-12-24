@@ -4,6 +4,8 @@
 mod heap_limits;
 #[path = "embedding_api/lazy_builtins.rs"]
 mod lazy_builtins;
+#[path = "embedding_api/shared_function_source.rs"]
+mod shared_function_source;
 #[path = "embedding_api/typed_array_fast_access.rs"]
 mod typed_array_fast_access;
 

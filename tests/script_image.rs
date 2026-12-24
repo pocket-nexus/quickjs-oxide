@@ -441,6 +441,32 @@ fn stripped_code_only_keeps_the_tables_it_needs() {
 }
 
 #[test]
+fn shared_source_round_trips_through_oxbc_v6_image_with_exact_tostring() {
+    use oxide_core::bytecode::image::{ScriptImage, VERSION, encode_script};
+    use quickjs_oxide::engine::api::image::{DebugInfoMode, compile_script_image_with_debug};
+
+    let source = b"function outer(a) { function inner(b) { return a + b; } return [outer.toString(), inner.toString()].join('|'); }\nouter(1);";
+    let image = compile_script_image_with_debug(source, "img.js", DebugInfoMode::Full).unwrap();
+    assert_eq!(u16::from_le_bytes([image[4], image[5]]), VERSION);
+    assert_eq!(VERSION, 6);
+
+    let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+    let decoded = ScriptImage::decode(&image).unwrap();
+    let entry = decoded.instantiate(&mut rt).unwrap();
+    let reencoded = encode_script(&rt, entry).unwrap();
+    assert_eq!(image, reencoded);
+
+    let handle = rt.hold(Value::object(entry));
+    let out = rt.run_script(entry).unwrap();
+    rt.release(handle);
+    let text = rt.heap().string_text(out.as_string().unwrap());
+    assert_eq!(
+        text,
+        "function outer(a) { function inner(b) { return a + b; } return [outer.toString(), inner.toString()].join('|'); }|function inner(b) { return a + b; }"
+    );
+}
+
+#[test]
 fn one_image_relocates_in_two_realms_with_distinct_keys_and_children() {
     let source = br#"
         class Boxed { #n = 1; read() { return this.#n } }

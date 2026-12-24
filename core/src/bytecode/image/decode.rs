@@ -5,8 +5,8 @@ use super::{
     Reader, Text, VERSION, text_ref, wire, wire_atom,
 };
 use crate::bytecode::{
-    Capture, CodeStore, CodeUnit, CodeUnitId, Format, Handler, Insn, Instructions, Opcode,
-    SourcePosition, UnitMetadata, flags,
+    Capture, CodeStore, CodeUnit, CodeUnitId, Format, FunctionSource, Handler, Insn, Instructions,
+    Opcode, SourcePosition, UnitMetadata, flags,
 };
 use crate::heap::atom::KEY_INDEX_LIMIT;
 use crate::vm::compile::Compiler;
@@ -467,7 +467,7 @@ fn read_unit(
     let line = reader.u32()?;
     let column = reader.u32()?;
     let source = reader.blob()?;
-    let source = (!source.is_empty()).then(|| Box::from(source));
+    let source = (!source.is_empty()).then(|| FunctionSource::owned(Box::from(source)));
 
     let code = stream.read(reader, keys)?;
     if ic_count as usize > code.len() || flags & !((flags::EVAL << 1) - 1) != 0 {

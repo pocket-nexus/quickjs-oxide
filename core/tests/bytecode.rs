@@ -788,3 +788,233 @@ fn spill_scope_accesses_validate() {
         assert_eq!(validate(&bad), Err(ValidateErrorKind::Spill));
     }
 }
+
+#[test]
+fn dynamic_shared_source_is_charged_once_and_freed_with_last_user() {
+    use oxide_core::bytecode::{SHARED_SOURCE_OVERHEAD, SharedSource};
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let baseline = rt.heap().bytes();
+    let backing_bytes = vec![b'a'; 32 * 1024].into_boxed_slice();
+    let shared = SharedSource::new(backing_bytes);
+
+    let make_unit = |start: u32, end: u32| {
+        let mut builder = CodeBuilder::new();
+        builder.op(Opcode::ReturnUndefined);
+        builder.finish(UnitLayout {
+            register_count: 1,
+            source: Some(shared.slice(start, end).unwrap()),
+            ..UnitLayout::default()
+        })
+    };
+
+    let mut handles = Vec::new();
+    let unit_own_bytes;
+    {
+        let mut compiler = rt.transient_compiler();
+        let u0 = make_unit(0, 32 * 1024);
+        unit_own_bytes = u0.bytes();
+        let id0 = compiler.publish(u0).unwrap();
+        let id1 = compiler.publish(make_unit(100, 120)).unwrap();
+        let id2 = compiler.publish(make_unit(200, 220)).unwrap();
+        let f0 = compiler.instantiate(id0, &[&[]]).unwrap();
+        handles.push(compiler.hold(Value::object(f0)));
+        let f1 = compiler.instantiate(id1, &[&[]]).unwrap();
+        handles.push(compiler.hold(Value::object(f1)));
+        let f2 = compiler.instantiate(id2, &[&[]]).unwrap();
+        handles.push(compiler.hold(Value::object(f2)));
+    }
+    let report = rt.memory_report();
+    assert_eq!(report.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(report.code.dynamic_units, 3);
+    assert_eq!(report.code.source_bytes, 32 * 1024);
+    assert_eq!(
+        report.code.dynamic_bytes,
+        3 * unit_own_bytes + 32 * 1024 + SHARED_SOURCE_OVERHEAD
+    );
+    rt.heap_mut().verify();
+
+    // Release the big unit: the two surviving 20-byte closures detach into owned
+    // copies and release the 32 KiB shared buffer.
+    rt.release(handles.remove(0));
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let after_detach = rt.memory_report();
+    assert_eq!(after_detach.reserved_bytes(), rt.heap().bytes());
+    assert_eq!(after_detach.code.dynamic_units, 2);
+    assert_eq!(after_detach.code.source_bytes, 40);
+    assert_eq!(after_detach.code.dynamic_bytes, 2 * unit_own_bytes + 40);
+    for (id, unit) in rt.units().all() {
+        if id.is_dynamic() {
+            assert!(unit.shared_source().is_none());
+            assert_eq!(unit.source().unwrap().len(), 20);
+        }
+    }
+
+    // Releasing the remaining users frees everything cleanly back to baseline.
+    for handle in handles {
+        rt.release(handle);
+    }
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let empty = rt.memory_report();
+    assert_eq!(empty.code.dynamic_units, 0);
+    assert_eq!(empty.code.dynamic_bytes, 0);
+    assert_eq!(empty.code.source_bytes, 0);
+    assert_eq!(empty.reserved_bytes(), rt.heap().bytes());
+    assert!(rt.heap().bytes() <= baseline + 512);
+}
+
+#[test]
+fn dynamic_shared_source_respects_heap_cap_without_double_charging() {
+    use oxide_core::bytecode::{SHARED_SOURCE_OVERHEAD, SharedSource};
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let baseline = rt.heap().bytes();
+    let shared = SharedSource::new(vec![b'x'; 16 * 1024].into_boxed_slice());
+
+    let make_unit = |start: u32, end: u32| {
+        let mut builder = CodeBuilder::new();
+        builder.op(Opcode::ReturnUndefined);
+        builder.finish(UnitLayout {
+            register_count: 1,
+            source: Some(shared.slice(start, end).unwrap()),
+            ..UnitLayout::default()
+        })
+    };
+
+    // Cap too small for the 16 KiB shared source: first publish must fail with
+    // OOM without installing any dynamic unit.
+    rt.heap_mut().gc_mut().limits.max_bytes = baseline + 8 * 1024;
+    let err = rt
+        .transient_compiler()
+        .publish(make_unit(0, 16 * 1024))
+        .unwrap_err();
+    assert_eq!(err.kind, ValidateErrorKind::OutOfMemory);
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+    assert!(rt.heap().bytes() <= baseline + 8 * 1024);
+
+    // Cap big enough for 1x the 16 KiB shared source + 10 small units, but far
+    // too small for 10x copies (160 KiB): all 10 units must succeed.
+    let cap = baseline + 16 * 1024 + SHARED_SOURCE_OVERHEAD + 16 * 1024;
+    rt.heap_mut().gc_mut().limits.max_bytes = cap;
+    {
+        let mut compiler = rt.transient_compiler();
+        for i in 0..10u32 {
+            compiler
+                .publish(make_unit(i * 100, 16 * 1024 - i * 100))
+                .unwrap();
+        }
+    }
+    let report = rt.memory_report();
+    assert_eq!(report.code.dynamic_units, 10);
+    assert_eq!(report.code.source_bytes, 16 * 1024);
+    assert!(rt.heap().bytes() <= cap);
+    assert_eq!(report.reserved_bytes(), rt.heap().bytes());
+
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+    assert_eq!(rt.memory_report().code.source_bytes, 0);
+}
+
+#[test]
+fn dynamic_overlapping_survivors_trim_to_smaller_shared_source_and_defer_while_running() {
+    use oxide_core::bytecode::{SHARED_SOURCE_OVERHEAD, SharedSource};
+
+    let mut rt = Runtime::new(HeapLimits::default()).unwrap();
+    rt.run_gc();
+    let mut raw = vec![b'a'; 64 * 1024];
+    let sub_start = 40_000u32;
+    let sub_len = 2_000u32;
+    for (i, byte) in raw[sub_start as usize..(sub_start + sub_len) as usize]
+        .iter_mut()
+        .enumerate()
+    {
+        *byte = b'b' + (i % 20) as u8;
+    }
+    let expected_outer = raw[sub_start as usize..(sub_start + sub_len) as usize].to_vec();
+    let expected_inner =
+        raw[(sub_start + 100) as usize..(sub_start + sub_len - 100) as usize].to_vec();
+    let shared = SharedSource::new(raw.into_boxed_slice());
+
+    let make_unit = |start: u32, end: u32| {
+        let mut builder = CodeBuilder::new();
+        builder.op(Opcode::ReturnUndefined);
+        builder.finish(UnitLayout {
+            register_count: 1,
+            source: Some(shared.slice(start, end).unwrap()),
+            ..UnitLayout::default()
+        })
+    };
+
+    let (h_big, h_outer, h_inner, id_outer);
+    {
+        let mut compiler = rt.transient_compiler();
+        let big = compiler.publish(make_unit(0, 64 * 1024)).unwrap();
+        let outer = compiler
+            .publish(make_unit(sub_start, sub_start + sub_len))
+            .unwrap();
+        let inner = compiler
+            .publish(make_unit(sub_start + 100, sub_start + sub_len - 100))
+            .unwrap();
+        id_outer = outer;
+        let fb = compiler.instantiate(big, &[&[]]).unwrap();
+        h_big = compiler.hold(Value::object(fb));
+        let fo = compiler.instantiate(outer, &[&[]]).unwrap();
+        h_outer = compiler.hold(Value::object(fo));
+        let fi = compiler.instantiate(inner, &[&[]]).unwrap();
+        h_inner = compiler.hold(Value::object(fi));
+    }
+
+    // Hold a live `Rc<CodeUnit>` (as the interpreter does while running a
+    // frame) when `big` is swept: detachment must safely defer rather than
+    // panic.
+    let running_guard = match rt.units().get(id_outer) {
+        oxide_core::bytecode::UnitRef::Dynamic(rc) => rc,
+        oxide_core::bytecode::UnitRef::Static(_) => panic!("expected dynamic unit"),
+    };
+    rt.release(h_big);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().code.source_bytes, 64 * 1024);
+
+    // Once the frame exits (`running_guard` dropped), the next GC trims the two
+    // overlapping survivors onto a single 2,000-byte shared buffer instead of
+    // copying both (2,000 + 1,800 = 3,800 > 2,000 + overhead).
+    drop(running_guard);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    let trimmed = rt.memory_report();
+    assert_eq!(trimmed.code.dynamic_units, 2);
+    assert_eq!(trimmed.code.source_bytes, sub_len as usize);
+    assert_eq!(trimmed.reserved_bytes(), rt.heap().bytes());
+
+    let mut units: Vec<_> = rt
+        .units()
+        .all()
+        .filter(|(id, _)| id.is_dynamic())
+        .map(|(_, u)| u)
+        .collect();
+    assert_eq!(units.len(), 2);
+    let s0 = units[0].shared_source().expect("trimmed shared source");
+    let s1 = units[1].shared_source().expect("trimmed shared source");
+    assert!(s0.ptr_eq(s1));
+    assert_eq!(s0.len(), sub_len as usize);
+    assert_eq!(
+        s0.allocation_bytes(),
+        sub_len as usize + SHARED_SOURCE_OVERHEAD
+    );
+    units.sort_by_key(|u| u.source().unwrap().len());
+    assert_eq!(units[0].source().unwrap(), expected_inner.as_slice());
+    assert_eq!(units[1].source().unwrap(), expected_outer.as_slice());
+
+    rt.release(h_outer);
+    rt.release(h_inner);
+    rt.run_gc();
+    rt.heap_mut().verify();
+    assert_eq!(rt.memory_report().code.dynamic_units, 0);
+    assert_eq!(rt.memory_report().code.source_bytes, 0);
+}

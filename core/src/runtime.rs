@@ -1044,6 +1044,8 @@ impl Runtime {
         let code = &mut report.code;
         code.static_units = self.code.len();
         code.static_metadata_bytes = self.code.header_bytes();
+        let mut seen_static_sources = crate::heap::hash::FxHashSet::default();
+        let mut seen_all_sources = crate::heap::hash::FxHashSet::default();
         for (id, unit) in self.units().all() {
             code.units += 1;
             code.instructions = code.instructions.saturating_add(unit.code.len());
@@ -1051,6 +1053,11 @@ impl Runtime {
             code.instruction_bytes = code.instruction_bytes.saturating_add(bytes);
             if !id.is_dynamic() {
                 code.static_metadata_bytes += unit.table_bytes();
+                if let Some(shared) = unit.shared_source()
+                    && seen_static_sources.insert(shared.id())
+                {
+                    code.static_metadata_bytes += shared.allocation_bytes();
+                }
                 #[cfg(feature = "static-code")]
                 if unit.code.borrowed().is_some() {
                     code.borrowed_instruction_bytes =
@@ -1061,7 +1068,18 @@ impl Runtime {
                 }
             }
             code.position_bytes += core::mem::size_of_val(unit.positions());
-            code.source_bytes += unit.source().map_or(0, |source| source.len());
+            if let Some(source) = unit.source_entry() {
+                match source.shared_source() {
+                    Some(shared) => {
+                        if seen_all_sources.insert(shared.id()) {
+                            code.source_bytes += shared.len();
+                        }
+                    }
+                    None => {
+                        code.source_bytes += source.len();
+                    }
+                }
+            }
         }
         report
     }

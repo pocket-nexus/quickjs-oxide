@@ -49,7 +49,84 @@ use crate::source::SourceOffset;
 use crate::source::text::SourceText;
 #[cfg(test)]
 use oxide_core::FxHashMap;
+use oxide_core::bytecode::{FunctionSource, SHARED_SOURCE_OVERHEAD, SharedSource};
 use std::ops::Range;
+
+/// Minimum bytes saved before copying function slices out of the script buffer
+/// (either into independent owned copies or into a trimmed shared buffer).
+const SOURCE_DETACH_MIN_SAVED_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceStrategy {
+    None,
+    Owned,
+    FullShared,
+    TrimmedShared { start: u32, end: u32 },
+}
+
+enum DebugSourceBacking<'a> {
+    Owned(&'a SourceText),
+    Shared { source: SharedSource, base: u32 },
+}
+
+fn plan_debug_source(
+    functions: &[Box<FunctionIr>],
+    source: &SourceText,
+    debug_info: DebugInfoMode,
+) -> SourceStrategy {
+    if debug_info != DebugInfoMode::Full {
+        return SourceStrategy::None;
+    }
+    let carrier = source.carrier();
+    let mut count = 0usize;
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    let mut sum_lens = 0usize;
+    for function in functions {
+        let Some(range) = function.source.range.as_ref() else {
+            continue;
+        };
+        let start = range.start.as_usize();
+        let end = range.end.as_usize();
+        if start > end
+            || end > carrier.len()
+            || !carrier.is_char_boundary(start)
+            || !carrier.is_char_boundary(end)
+        {
+            // Defer error reporting to `build_unlinked_debug` so site-location
+            // errors preserve their precedence over invalid source ranges.
+            return SourceStrategy::Owned;
+        }
+        count += 1;
+        min_start = min_start.min(start);
+        max_end = max_end.max(end);
+        sum_lens = sum_lens.saturating_add(end - start);
+    }
+    if count == 0 {
+        return SourceStrategy::None;
+    }
+    if count == 1 {
+        return SourceStrategy::Owned;
+    }
+    let source_len = source.raw_bytes().len();
+    let span_len = max_end - min_start;
+    let trimmed_shared_cost = span_len.saturating_add(SHARED_SOURCE_OVERHEAD);
+    let full_shared_cost = source_len.saturating_add(SHARED_SOURCE_OVERHEAD);
+    if trimmed_shared_cost.saturating_sub(sum_lens) >= SOURCE_DETACH_MIN_SAVED_BYTES
+        && sum_lens.saturating_mul(2) <= trimmed_shared_cost
+    {
+        return SourceStrategy::Owned;
+    }
+    if full_shared_cost.saturating_sub(trimmed_shared_cost) >= SOURCE_DETACH_MIN_SAVED_BYTES
+        && trimmed_shared_cost.saturating_mul(2) <= full_shared_cost
+    {
+        return SourceStrategy::TrimmedShared {
+            start: min_start as u32,
+            end: max_end as u32,
+        };
+    }
+    SourceStrategy::FullShared
+}
 
 #[derive(Debug, Default)]
 struct ScopeLifecycle {
@@ -258,26 +335,82 @@ pub(super) fn lower_detached_script(tree: FunctionTree) -> Result<DetachedByteco
 }
 
 pub(super) fn lower_unlinked_tree(
-    tree: FunctionTree,
+    tree: FunctionTree<'_>,
     debug_info: DebugInfoMode,
 ) -> Result<UnlinkedFunction, Error> {
     let FunctionTree {
-        functions: tree_functions,
-        mut names,
+        functions,
+        names,
         source,
         filename,
         module: _,
         pending_unsupported: _,
         path_scratch: _,
     } = tree;
+    lower_unlinked_parts(functions, names, source, filename, debug_info)
+}
+
+#[expect(clippy::vec_box)]
+pub(super) fn lower_unlinked_parts(
+    tree_functions: Vec<Box<FunctionIr>>,
+    mut names: crate::engine::compiler::names::NameTable,
+    source: std::borrow::Cow<'_, SourceText>,
+    filename: JsString,
+    debug_info: DebugInfoMode,
+) -> Result<UnlinkedFunction, Error> {
+    let source_strategy = plan_debug_source(&tree_functions, &source, debug_info);
+    let (full_shared, source_opt) = match source_strategy {
+        SourceStrategy::FullShared => {
+            let shared = match source {
+                std::borrow::Cow::Owned(owned) => SharedSource::new(owned.into_raw_bytes()),
+                std::borrow::Cow::Borrowed(borrowed) => {
+                    SharedSource::try_from_slice(borrowed.raw_bytes())
+                        .map_err(|_| Error::from(JsStringError::OutOfMemory))?
+                }
+            };
+            (Some(shared), None)
+        }
+        _ => (None, Some(source)),
+    };
+    let trimmed_shared = match source_strategy {
+        SourceStrategy::TrimmedShared { start, end } => {
+            let raw = source_opt
+                .as_ref()
+                .expect("trimmed shared source keeps original buffer for locator")
+                .raw_bytes();
+            Some((
+                SharedSource::try_from_slice(&raw[start as usize..end as usize])
+                    .map_err(|_| Error::from(JsStringError::OutOfMemory))?,
+                start,
+            ))
+        }
+        _ => None,
+    };
+    let locator_bytes = match (&full_shared, &source_opt) {
+        (Some(shared), _) => shared.as_bytes(),
+        (_, Some(source)) => source.raw_bytes(),
+        (None, None) => unreachable!("source backing is always present"),
+    };
     let source_index = if debug_info == DebugInfoMode::StripDebug {
         None
     } else {
         Some(
-            QuickJsSourceLocator::from_bytes(source.raw_bytes())
+            QuickJsSourceLocator::from_bytes(locator_bytes)
                 .index()
                 .map_err(|error| Error::internal(error.to_string()))?,
         )
+    };
+    let debug_source = match (&full_shared, &trimmed_shared, &source_opt) {
+        (Some(shared), _, _) => DebugSourceBacking::Shared {
+            source: shared.clone(),
+            base: 0,
+        },
+        (_, Some((shared, base)), _) => DebugSourceBacking::Shared {
+            source: shared.clone(),
+            base: *base,
+        },
+        (_, _, Some(source)) => DebugSourceBacking::Owned(source.as_ref()),
+        (None, None, None) => unreachable!("source backing is always present"),
     };
     // Every function's definition and source sites, located together.
     let located = source_index.as_ref().map(|index| {
@@ -625,7 +758,7 @@ pub(super) fn lower_unlinked_tree(
             .transpose()?;
         let debug = match debug_info {
             DebugInfoMode::Full | DebugInfoMode::StripSource => Some(build_unlinked_debug(
-                &source,
+                &debug_source,
                 located
                     .as_ref()
                     .ok_or_else(|| Error::internal("debug lowering has no source index"))?,
@@ -1456,14 +1589,13 @@ fn lower_ops(
 }
 
 fn build_unlinked_debug(
-    source: &SourceText,
+    source: &DebugSourceBacking<'_>,
     located: &QuickJsLocatedOffsets<'_, '_>,
     filename: JsString,
     definition: SourceOffset,
     source_range: Option<Range<SourceOffset>>,
     pc_sites: &[Option<SourceOffset>],
 ) -> Result<UnlinkedFunctionDebug, Error> {
-    let carrier = source.carrier();
     let mut previous_site = definition;
     let definition = located
         .locate(definition)
@@ -1495,21 +1627,39 @@ fn build_unlinked_debug(
     }
 
     let source = source_range
-        .map(|range| {
-            let start = range.start.as_usize();
-            let end = range.end.as_usize();
-            if start > end
-                || end > carrier.len()
-                || !carrier.is_char_boundary(start)
-                || !carrier.is_char_boundary(end)
-            {
-                return Err(Error::internal("function source range is invalid"));
+        .map(|range| match source {
+            DebugSourceBacking::Shared { source, base } => {
+                let start = range
+                    .start
+                    .get()
+                    .checked_sub(*base)
+                    .ok_or_else(|| Error::internal("function source range is invalid"))?;
+                let end = range
+                    .end
+                    .get()
+                    .checked_sub(*base)
+                    .ok_or_else(|| Error::internal("function source range is invalid"))?;
+                source
+                    .slice(start, end)
+                    .ok_or_else(|| Error::internal("function source range is invalid"))
             }
-            source
-                .try_range_to_raw_bytes(start..end)
-                .map_err(|_| Error::from(JsStringError::OutOfMemory))?
-                .map(Vec::into_boxed_slice)
-                .ok_or_else(|| Error::internal("function source range is invalid"))
+            DebugSourceBacking::Owned(source) => {
+                let carrier = source.carrier();
+                let start = range.start.as_usize();
+                let end = range.end.as_usize();
+                if start > end
+                    || end > carrier.len()
+                    || !carrier.is_char_boundary(start)
+                    || !carrier.is_char_boundary(end)
+                {
+                    return Err(Error::internal("function source range is invalid"));
+                }
+                source
+                    .try_range_to_raw_bytes(start..end)
+                    .map_err(|_| Error::from(JsStringError::OutOfMemory))?
+                    .map(|bytes| FunctionSource::owned(bytes.into_boxed_slice()))
+                    .ok_or_else(|| Error::internal("function source range is invalid"))
+            }
         })
         .transpose()?;
 
@@ -1590,7 +1740,7 @@ mod tests {
                      sites: &[Option<SourceOffset>]| {
             let offsets = std::iter::once(definition).chain(sites.iter().flatten().copied());
             build_unlinked_debug(
-                source,
+                &DebugSourceBacking::Owned(source),
                 &index.locate_all(offsets),
                 JsString::from_static("cache.js"),
                 definition,
@@ -1718,5 +1868,133 @@ mod tests {
         assert!(lifecycles[scope.index()].tdz_locals.is_empty());
         assert!(lifecycles[scope.index()].function_entries.is_empty());
         assert_eq!(lifecycles[scope.index()].close_locals, [0]);
+    }
+
+    #[test]
+    fn nested_functions_and_modules_share_one_source_while_sparse_and_single_detach() {
+        use crate::engine::compiler::{
+            compile_unlinked_module_bytes_with_name, compile_unlinked_script_bytes_with_filename,
+        };
+
+        fn collect_sources(
+            f: &UnlinkedFunction,
+            out: &mut Vec<oxide_core::bytecode::FunctionSource>,
+        ) {
+            if let Some(src) = f.debug().and_then(|d| d.source.clone()) {
+                out.push(src);
+            }
+            for c in f.constants() {
+                if let Some(child) = c.as_child() {
+                    collect_sources(child, out);
+                }
+            }
+        }
+
+        // 1. Nested script functions share a single SharedSource allocation.
+        let mut script = String::from(
+            "function outer(x) { const a = (y) => { function inner(z) { return x + y + z; } return inner; }; return a; }\n",
+        );
+        for i in 0..20 {
+            script.push_str(&format!(
+                "function pad{i}() {{ return function sub{i}() {{ return {i}; }}; }}\n"
+            ));
+        }
+        let unlinked = compile_unlinked_script_bytes_with_filename(
+            script.as_bytes(),
+            "nested.js",
+            DebugInfoMode::Full,
+        )
+        .unwrap();
+        let mut sources = Vec::new();
+        collect_sources(&unlinked, &mut sources);
+        assert!(sources.len() >= 43);
+        let shared = sources[0]
+            .shared_source()
+            .expect("multi-function script should share source");
+        assert_eq!(shared.len(), script.len());
+        assert!(
+            sources
+                .iter()
+                .all(|s| s.shared_source().is_some_and(|other| other.ptr_eq(shared)))
+        );
+
+        // 2. Module functions share a single SharedSource allocation.
+        let module_src = "export function outer() { return function inner() { return 7; }; }\n\
+                          export const arrow = (x) => x + 1;\n";
+        let module = compile_unlinked_module_bytes_with_name(
+            module_src.as_bytes(),
+            JsString::try_from_utf8("mod.mjs").unwrap(),
+            DebugInfoMode::Full,
+        )
+        .unwrap();
+        let mut mod_sources = Vec::new();
+        collect_sources(module.function(), &mut mod_sources);
+        assert_eq!(mod_sources.len(), 3);
+        let mod_shared = mod_sources[0]
+            .shared_source()
+            .expect("module functions should share source");
+        assert!(mod_sources.iter().all(|s| {
+            s.shared_source()
+                .is_some_and(|other| other.ptr_eq(mod_shared))
+        }));
+
+        // 3. Single-function script uses Owned (no SharedSource overhead, no surrounding code).
+        let single = format!(
+            "const pad = '{}'; function only() {{ return 1; }}",
+            "x".repeat(4096)
+        );
+        let single_unlinked = compile_unlinked_script_bytes_with_filename(
+            single.as_bytes(),
+            "single.js",
+            DebugInfoMode::Full,
+        )
+        .unwrap();
+        let mut single_sources = Vec::new();
+        collect_sources(&single_unlinked, &mut single_sources);
+        assert_eq!(single_sources.len(), 1);
+        assert!(!single_sources[0].is_shared());
+        assert_eq!(
+            single_sources[0].as_bytes(),
+            b"function only() { return 1; }"
+        );
+
+        // 4. Sparse tiny functions separated by huge data detach into Owned at compile time.
+        let big_data = "0,".repeat(20_000);
+        let sparse = format!(
+            "function first() {{ return 1; }}\nconst data = [{big_data}];\nfunction last() {{ return 2; }}\n"
+        );
+        let sparse_unlinked = compile_unlinked_script_bytes_with_filename(
+            sparse.as_bytes(),
+            "sparse.js",
+            DebugInfoMode::Full,
+        )
+        .unwrap();
+        let mut sparse_sources = Vec::new();
+        collect_sources(&sparse_unlinked, &mut sparse_sources);
+        assert_eq!(sparse_sources.len(), 2);
+        assert!(sparse_sources.iter().all(|s| !s.is_shared()));
+
+        // 5. Trailing nested functions after huge leading data trim to the function span.
+        let trailing = format!(
+            "const data = [{big_data}];\nfunction a() {{ return function b() {{ return 3; }}; }}\n"
+        );
+        let trailing_unlinked = compile_unlinked_script_bytes_with_filename(
+            trailing.as_bytes(),
+            "trailing.js",
+            DebugInfoMode::Full,
+        )
+        .unwrap();
+        let mut trailing_sources = Vec::new();
+        collect_sources(&trailing_unlinked, &mut trailing_sources);
+        assert_eq!(trailing_sources.len(), 2);
+        let trimmed = trailing_sources[0]
+            .shared_source()
+            .expect("trailing nested functions should share trimmed buffer");
+        assert!(trimmed.len() < 100);
+        assert!(
+            trailing_sources
+                .iter()
+                .all(|s| s.shared_source().is_some_and(|other| other.ptr_eq(trimmed)))
+        );
     }
 }
