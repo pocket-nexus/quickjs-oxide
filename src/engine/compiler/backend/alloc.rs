@@ -198,6 +198,34 @@ pub(super) struct Allocation {
     pub(super) block_op_base: Vec<usize>,
 }
 
+#[inline(always)]
+fn visit_op_uses<F: FnMut(VReg)>(
+    function: &HirFunction,
+    plan: &LoweringPlan,
+    has_concat: bool,
+    has_bypass: bool,
+    bb: BlockId,
+    ii: usize,
+    mut f: F,
+) {
+    let insn = &function.blocks[bb.index()].ops[ii];
+    if has_concat
+        && let Some(operands) = plan.concat_chains.get(&(bb, ii))
+    {
+        for &v in operands {
+            f(v);
+        }
+        return;
+    }
+    if has_bypass
+        && let Some(&orig) = plan.inc_dec_bypass.get(&(bb, ii))
+    {
+        f(orig);
+        return;
+    }
+    insn.op.for_each_use(&function.arg_pool, &function.cold, f);
+}
+
 /// Run exact CFG liveness + linear-scan register allocation over reachable blocks.
 ///
 /// Cross-block liveness uses per-variable backward worklist traversal over CSR
@@ -270,26 +298,6 @@ pub(super) fn allocate(
     let has_concat = !plan.concat_chains.is_empty();
     let has_bypass = !plan.inc_dec_bypass.is_empty();
     let has_fused = !plan.fused_branches.is_empty();
-    let visit_op_uses = |bb: BlockId, ii: usize, f: &mut dyn FnMut(VReg)| {
-        let insn = &function.blocks[bb.index()].ops[ii];
-        if has_concat
-            && let Some(operands) = plan.concat_chains.get(&(bb, ii))
-        {
-            for &v in operands {
-                f(v);
-            }
-            return;
-        }
-        if has_bypass
-            && let Some(&orig) = plan.inc_dec_bypass.get(&(bb, ii))
-        {
-            f(orig);
-            return;
-        }
-        insn.op.for_each_use(&function.arg_pool, &function.cold, |v| {
-            f(v);
-        });
-    };
 
     // Build live intervals [start[v], end[v]] in linear RPO coordinates.
     let mut iv_start = vec![u32::MAX; nv];
@@ -322,7 +330,7 @@ pub(super) fn allocate(
                 continue;
             }
             let p = b_start + 1 + (ii as u32);
-            visit_op_uses(bb, ii, &mut |v| {
+            visit_op_uses(function, plan, has_concat, has_bypass, bb, ii, |v| {
                 if needs_slot[v.index()] {
                     extend(v.index(), p, p, &mut iv_start, &mut iv_end);
                 }
@@ -340,7 +348,7 @@ pub(super) fn allocate(
         if has_fused
             && let Some(&fused_i) = plan.fused_branches.get(&bb)
         {
-            visit_op_uses(bb, fused_i, &mut |v| {
+            visit_op_uses(function, plan, has_concat, has_bypass, bb, fused_i, |v| {
                 if needs_slot[v.index()] {
                     extend(v.index(), b_end, b_end, &mut iv_start, &mut iv_end);
                 }
@@ -470,12 +478,16 @@ pub(super) fn allocate(
                     if plan.is_skipped(bb, ii) {
                         continue;
                     }
-                    visit_op_uses(bb, ii, &mut |v| record_use(v, bb));
+                    visit_op_uses(function, plan, has_concat, has_bypass, bb, ii, |v| {
+                        record_use(v, bb);
+                    });
                 }
                 if has_fused
                     && let Some(&fused_i) = plan.fused_branches.get(&bb)
                 {
-                    visit_op_uses(bb, fused_i, &mut |v| record_use(v, bb));
+                    visit_op_uses(function, plan, has_concat, has_bypass, bb, fused_i, |v| {
+                        record_use(v, bb);
+                    });
                 } else {
                     block.term.for_each_use(&function.arg_pool, |v| record_use(v, bb));
                 }
@@ -580,13 +592,17 @@ pub(super) fn allocate(
         }
     }
 
-    // Collect intervals; skip O(N log N) sort when already monotonic (typical for single-block).
-    let mut intervals: Vec<(u32, u32, usize)> = Vec::with_capacity(nv);
+    // Collect intervals in RPO definition order (almost always already sorted by start,
+    // avoiding O(N log N) quicksort even on large multi-block expression functions).
+    let mut intervals: Vec<(u32, u32, u32)> = Vec::with_capacity(nv);
     let mut sorted = true;
     let mut prev_start = 0u32;
     let mut prev_end = 0u32;
-    for v in 0..nv {
+    let mut push_iv = |v: usize,
+                       needs_slot: &mut [bool],
+                       intervals: &mut Vec<(u32, u32, u32)>| {
         if needs_slot[v] && iv_start[v] != u32::MAX {
+            needs_slot[v] = false;
             let s = iv_start[v];
             let e = iv_end[v];
             if !intervals.is_empty() && (s < prev_start || (s == prev_start && e < prev_end)) {
@@ -594,9 +610,26 @@ pub(super) fn allocate(
             }
             prev_start = s;
             prev_end = e;
-            intervals.push((s, e, v));
+            intervals.push((s, e, v as u32));
+        }
+    };
+    for &bb in rpo {
+        let block = &function.blocks[bb.index()];
+        for &p in &block.params {
+            push_iv(p.index(), &mut needs_slot, &mut intervals);
+        }
+        for insn in &block.ops {
+            if insn.dst.is_some() {
+                push_iv(insn.dst.index(), &mut needs_slot, &mut intervals);
+            }
+            if let Some(extra) = insn.op.extra_dst(&function.cold) {
+                push_iv(extra.index(), &mut needs_slot, &mut intervals);
+            }
         }
     }
+    drop(needs_slot);
+    drop(iv_start);
+    drop(iv_end);
     if !sorted {
         intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
     }
@@ -604,16 +637,17 @@ pub(super) fn allocate(
     // Classic linear scan assigning lowest free temp slot `0, 1, 2, ...`.
     // Slots 0..64 use a single `u64` bitmask (`trailing_zeros`) for O(1) lookup.
     let mut vreg_slot = vec![NO_LOC; nv];
-    let mut active: Vec<(u32, u32, usize)> = Vec::with_capacity(16);
+    let mut active: Vec<(u32, u32)> = Vec::with_capacity(16);
     let mut free_mask: u64 = 0;
     let mut free_overflow: Vec<u32> = Vec::new();
     let mut num_temps = 0u32;
 
-    for &(start, end, v) in &intervals {
+    for &(start, end, v_u32) in &intervals {
+        let v = v_u32 as usize;
         let mut i = 0;
         while i < active.len() {
             if active[i].0 <= start {
-                let (_, slot, _) = active.swap_remove(i);
+                let (_, slot) = active.swap_remove(i);
                 if slot < 64 {
                     free_mask |= 1u64 << slot;
                 } else {
@@ -624,7 +658,7 @@ pub(super) fn allocate(
             }
         }
         let min_slot = if is_method_callee[v] {
-            let active_top = active.iter().map(|&(_, s, _)| s + 1).max().unwrap_or(0);
+            let active_top = active.iter().map(|&(_, s)| s + 1).max().unwrap_or(0);
             active_top + 1
         } else {
             0
@@ -655,8 +689,11 @@ pub(super) fn allocate(
             s
         };
         vreg_slot[v] = slot;
-        active.push((end, slot, v));
+        active.push((end, slot));
     }
+    drop(is_method_callee);
+    drop(active);
+    drop(free_overflow);
 
     // Sweep sorted `intervals` once with a single cursor (zero `starts_at` Vec<Vec>!)
     // to compute `op_live_top`, `op_scratch_base`, `max_call_top`, and `max_call_argc`.
@@ -681,7 +718,7 @@ pub(super) fn allocate(
             let (_, e, v) = intervals[iv_cursor];
             iv_cursor += 1;
             if e > b_start {
-                live_after.push((e, vreg_slot[v]));
+                live_after.push((e, vreg_slot[v as usize]));
             }
         }
 
@@ -697,7 +734,7 @@ pub(super) fn allocate(
                 let (_, e, v) = intervals[iv_cursor];
                 iv_cursor += 1;
                 if e > p {
-                    live_after.push((e, vreg_slot[v]));
+                    live_after.push((e, vreg_slot[v as usize]));
                 }
             }
 
@@ -768,7 +805,7 @@ pub(super) fn allocate(
             let (_, e, v) = intervals[iv_cursor];
             iv_cursor += 1;
             if e > b_end {
-                live_after.push((e, vreg_slot[v]));
+                live_after.push((e, vreg_slot[v as usize]));
             }
         }
     }
