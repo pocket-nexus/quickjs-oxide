@@ -19,9 +19,10 @@
 
 use alloc::vec::Vec;
 
-use crate::bytecode::{CodeUnit, Opcode};
+use crate::bytecode::{CodeUnit, CodeUnitId, Opcode};
 use crate::heap::arena::Arena;
 use crate::heap::growth::Growth;
+use crate::heap::hash::FxHashMap;
 use crate::heap::object::{NONE, ObjectHeader, ObjectKind, flags};
 use crate::heap::string::StringRecord;
 use crate::heap::values::ValueHeap;
@@ -80,6 +81,59 @@ pub const FIELD_NO_SITE: u8 = u8::MAX;
 /// The site of a global form past the first 65,535 of a unit: reserved and
 /// never filled, as [`FIELD_NO_SITE`].
 pub const GLOBAL_NO_SITE: u32 = u16::MAX as u32;
+
+/// A resolved cache-store index paired with the executing instruction's `pc`
+/// when inline-cache statistics are enabled. In release builds without
+/// `ic-stats`, this is a single `usize`.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(any(feature = "ic-stats", debug_assertions)), repr(transparent))]
+pub(crate) struct IcSite {
+    pub index: usize,
+    #[cfg(any(feature = "ic-stats", debug_assertions))]
+    pc: u32,
+}
+
+impl IcSite {
+    #[inline(always)]
+    pub(crate) const fn at(index: usize, pc: u32) -> Self {
+        #[cfg(any(feature = "ic-stats", debug_assertions))]
+        {
+            Self { index, pc }
+        }
+        #[cfg(not(any(feature = "ic-stats", debug_assertions)))]
+        {
+            let _ = pc;
+            Self { index }
+        }
+    }
+
+    /// Constructs a site inside the dispatch loop, where `next_pc` has already
+    /// advanced past the executing instruction.
+    #[inline(always)]
+    pub(crate) const fn before(index: usize, next_pc: usize) -> Self {
+        #[cfg(any(feature = "ic-stats", debug_assertions))]
+        {
+            Self {
+                index,
+                pc: (next_pc - 1) as u32,
+            }
+        }
+        #[cfg(not(any(feature = "ic-stats", debug_assertions)))]
+        {
+            let _ = next_pc;
+            Self { index }
+        }
+    }
+
+    #[cfg(any(feature = "ic-stats", debug_assertions))]
+    #[inline(always)]
+    pub(crate) const fn pc(self) -> u32 {
+        self.pc
+    }
+}
+
+#[cfg(not(any(feature = "ic-stats", debug_assertions)))]
+const _: () = assert!(size_of::<IcSite>() == size_of::<usize>());
 
 /// One cache entry, read by the inline hit paths. The meaning of the words
 /// depends on the site's [`IcKind`].
@@ -248,12 +302,24 @@ pub struct IcStats {
     /// Misses that did not: an accessor, a dictionary, a complete miss, a
     /// megamorphic site.
     pub unfilled: [u64; 5],
-    /// Misses per entry, both kinds.
-    pub site_misses: Vec<u64>,
+    /// Misses per executed instruction, keyed by unit and instruction index so
+    /// instructions sharing a reserved no-cache site are counted separately.
+    pub site_misses: FxHashMap<CodeUnitId, FxHashMap<u32, u64>>,
     /// `IterStart`s that walked a pristine array by index, and the ones that
     /// ran the protocol.
     pub iter_pristine: u64,
     pub iter_generic: u64,
+}
+
+impl IcStats {
+    /// Misses recorded for instruction `pc` of `unit`.
+    pub fn misses_at(&self, unit: CodeUnitId, pc: u32) -> u64 {
+        self.site_misses
+            .get(&unit)
+            .and_then(|unit_misses| unit_misses.get(&pc))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 /// Every cache entry of every published unit: unit `u`'s entries are
@@ -361,6 +427,17 @@ impl Heap {
         }
         self.ics.reserve(unit, false);
         Ok(())
+    }
+
+    /// Records a cache miss for the currently executing frame's instruction.
+    #[inline(always)]
+    pub(crate) fn count_ic_miss(&mut self, site: IcSite, kind: IcKind, filled: bool) {
+        #[cfg(any(feature = "ic-stats", debug_assertions))]
+        {
+            let unit = self.vm.frames.last().expect("a frame").unit;
+            self.ics.count_miss(unit, site.pc(), kind, filled);
+        }
+        let _ = (site, kind, filled);
     }
 
     /// Fills are optional and cannot collect: their guards are weak.
@@ -538,8 +615,6 @@ impl IcStore {
         if len > self.entries.len() {
             self.entries.resize(len, IcEntry::EMPTY);
             self.kinds.resize(len, IcKind::Get);
-            #[cfg(any(feature = "ic-stats", debug_assertions))]
-            self.stats.site_misses.resize(len, 0);
         }
         // Sites the instructions do not name (the reserved no-cache field
         // site) keep the field kind and stay empty.
@@ -555,7 +630,11 @@ impl IcStore {
 
     /// Empties the entries of a freed unit and returns its range (and the
     /// polymorphic rows its sites own) to the free lists.
-    pub(crate) fn release(&mut self, unit: &CodeUnit) {
+    pub(crate) fn release(&mut self, id: CodeUnitId, unit: &CodeUnit) {
+        #[cfg(any(feature = "ic-stats", debug_assertions))]
+        self.stats.site_misses.remove(&id);
+        #[cfg(not(any(feature = "ic-stats", debug_assertions)))]
+        let _ = id;
         let (start, count) = (unit.ic_base.get(), unit.ic_count);
         if count == 0 {
             return;
@@ -572,8 +651,6 @@ impl IcStore {
             }
             self.entries[index] = IcEntry::EMPTY;
         }
-        #[cfg(any(feature = "ic-stats", debug_assertions))]
-        self.stats.site_misses[range].fill(0);
         let position = self.free.partition_point(|&(free, _)| free < start);
         let after = self
             .free
@@ -831,19 +908,22 @@ impl IcStore {
         let _ = kind;
     }
 
+    #[cfg(any(feature = "ic-stats", debug_assertions))]
     #[inline(always)]
-    pub(crate) fn count_miss(&mut self, index: usize, filled: bool) {
-        #[cfg(any(feature = "ic-stats", debug_assertions))]
-        {
-            let kind = self.kinds[index] as usize;
-            if filled {
-                self.stats.fills[kind] += 1;
-            } else {
-                self.stats.unfilled[kind] += 1;
-            }
-            self.stats.site_misses[index] += 1;
+    pub(crate) fn count_miss(&mut self, unit: CodeUnitId, pc: u32, kind: IcKind, filled: bool) {
+        let k = kind as usize;
+        if filled {
+            self.stats.fills[k] += 1;
+        } else {
+            self.stats.unfilled[k] += 1;
         }
-        let _ = (index, filled);
+        *self
+            .stats
+            .site_misses
+            .entry(unit)
+            .or_default()
+            .entry(pc)
+            .or_insert(0) += 1;
     }
 
     /// The counters, with the `ic-stats` feature or in a debug build.
@@ -1088,10 +1168,10 @@ mod tests {
         let mut store = IcStore::default();
         let [a, b, c, d] = [4, 6, 3, 5].map(|sites| reserve(&mut store, sites));
         assert_eq!([&a, &b, &c, &d].map(|u| u.ic_base.get()), [0, 4, 10, 13]);
-        store.release(&b);
-        store.release(&a);
+        store.release(CodeUnitId(1), &b);
+        store.release(CodeUnitId(0), &a);
         assert_eq!(store.free, [(0, 10)], "adjacent ranges merge");
-        store.release(&c);
+        store.release(CodeUnitId(2), &c);
         assert_eq!(store.free, [(0, 13)]);
         assert_eq!(store.free_len(), 13);
         // First fit, and the rest stays free.
@@ -1102,7 +1182,7 @@ mod tests {
         let f = reserve(&mut store, 9);
         assert_eq!(f.ic_base.get(), 18);
         // A free range at the end grows into the new entries.
-        store.release(&f);
+        store.release(CodeUnitId(5), &f);
         let g = reserve(&mut store, 12);
         assert_eq!(g.ic_base.get(), 18);
         assert_eq!(store.len(), 30);
@@ -1124,7 +1204,7 @@ mod tests {
         assert!(store.record(0, fill(2)));
         assert!(store.poly_row(0).is_some());
         assert!(store.record(1, fill(3)));
-        store.release(&a);
+        store.release(CodeUnitId(0), &a);
         assert!(store.entries[..2].iter().all(IcEntry::is_empty));
         store.verify_free();
         // The next polymorphic site takes the freed row.
@@ -1134,5 +1214,27 @@ mod tests {
         assert!(store.record(0, fill(5)));
         assert_eq!(store.poly_sites[0], 0, "the row is reused");
         assert_eq!(store.poly.len(), 1);
+    }
+
+    #[cfg(any(feature = "ic-stats", debug_assertions))]
+    #[test]
+    fn freed_unit_clears_per_instruction_miss_stats() {
+        let mut store = IcStore::default();
+        let a = reserve(&mut store, 2);
+        let id = CodeUnitId(7);
+        store.count_miss(id, 3, IcKind::Get, false);
+        store.count_miss(id, 3, IcKind::Get, false);
+        store.count_miss(id, 9, IcKind::Set, true);
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.misses_at(id, 3), 2);
+        assert_eq!(stats.misses_at(id, 9), 1);
+        assert_eq!(stats.misses_at(id, 4), 0);
+        store.release(id, &a);
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.misses_at(id, 3), 0);
+        assert_eq!(stats.misses_at(id, 9), 0);
+        // Reusing the same id starts clean.
+        store.count_miss(id, 3, IcKind::Get, false);
+        assert_eq!(store.stats().unwrap().misses_at(id, 3), 1);
     }
 }

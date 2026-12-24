@@ -482,3 +482,202 @@ fn a_pending_property_is_never_cached() {
                   print(fs.map((f) => f.prototype).join(), fs.map(get).join());";
     assert_eq!(session.run(source), "1,2,3\n0,1,2 1,2,3\n");
 }
+
+/// Sites past 255 in one function share `FIELD_NO_SITE` (255), which stays
+/// uncached; each instruction still accounts for its own misses in `ic_report`.
+#[test]
+fn shared_field_site_attributes_misses_per_instruction() {
+    use oxide_core::vm::ic::FIELD_NO_SITE;
+
+    let mut body = String::from("function f(o) {\n  var s = 0;\n");
+    for _ in 0..255 {
+        body.push_str("  s += o.p;\n");
+    }
+    body.push_str("  s += o.hot;\n  s += o.once;\n  s += o.end;\n  return s;\n}\n");
+    body.push_str("var o = { p: 1, hot: 2, once: 3, end: 4 };\nprint(f(o));\n");
+
+    let mut session = Session::new();
+    assert_eq!(session.run(&body), "264\n");
+
+    let shared_site = session.site("f", Opcode::GetField, 255);
+    assert!(
+        session.entry(shared_site).is_empty(),
+        "FIELD_NO_SITE stays uncached"
+    );
+
+    if let Some(report) = session.runtime.ic_report(300) {
+        for name in ["hot", "once", "end"] {
+            let line = report
+                .lines()
+                .find(|line| line.ends_with(&format!(" GetField {name}")))
+                .unwrap_or_else(|| panic!("missing {name} in:\n{report}"));
+            assert!(
+                line.contains("         1 misses  f @"),
+                "expected 1 miss for {name}, got `{line}` in:\n{report}"
+            );
+        }
+        assert!(
+            !report.contains("3 misses"),
+            "shared ic255 misses must not be duplicated:\n{report}"
+        );
+    }
+
+    // Now verify hotspot ranking and an unexecuted site sharing ic255.
+    let mut ranked = String::from("function g(o, runEnd) {\n  var s = 0;\n");
+    for _ in 0..255 {
+        ranked.push_str("  s += o.p;\n");
+    }
+    ranked.push_str(
+        "  for (var i = 0; i < 5; i++) s += o.hot;\n\
+           s += o.once;\n\
+           if (runEnd) s += o.end;\n\
+           return s;\n\
+         }\n\
+         print(g({ p: 1, hot: 2, once: 3, end: 4 }, false));\n",
+    );
+
+    let mut session = Session::new();
+    assert_eq!(session.run(&ranked), "268\n");
+
+    let code = session.runtime.code();
+    let (_, unit) = code
+        .units()
+        .find(|(_, u)| &*u.debug_name == "g")
+        .expect("unit g");
+    let shared_pcs: Vec<_> = unit
+        .code
+        .iter()
+        .enumerate()
+        .filter(|(_, insn)| insn.site() == Some(u32::from(FIELD_NO_SITE)))
+        .map(|(pc, _)| pc)
+        .collect();
+    assert_eq!(shared_pcs.len(), 3);
+
+    if let Some(report) = session.runtime.ic_report(300) {
+        let hot_line = report
+            .lines()
+            .find(|line| line.ends_with(" GetField hot"))
+            .unwrap_or_else(|| panic!("missing hot in:\n{report}"));
+        let once_line = report
+            .lines()
+            .find(|line| line.ends_with(" GetField once"))
+            .unwrap_or_else(|| panic!("missing once in:\n{report}"));
+        assert!(hot_line.contains("5 misses"), "got `{hot_line}`");
+        assert!(once_line.contains("1 misses"), "got `{once_line}`");
+        assert!(
+            report.find(hot_line).unwrap() < report.find(once_line).unwrap(),
+            "hot must rank ahead of once:\n{report}"
+        );
+        assert!(
+            !report.contains("GetField end"),
+            "unexecuted ic255 site must not appear:\n{report}"
+        );
+    }
+}
+
+/// `GetField`, `SetField` and `NewObjectLit` sharing `FIELD_NO_SITE` each keep
+/// their own miss counts and increment their own `IcKind` unfilled counter.
+#[test]
+fn shared_field_site_separates_get_set_and_literal_kinds() {
+    let mut source = String::from("function mixed(o) {\n  var s = 0;\n");
+    for _ in 0..255 {
+        source.push_str("  s += o.p;\n");
+    }
+    source.push_str(
+        "  for (var i = 0; i < 3; i++) s += o.hot;\n\
+           for (var j = 0; j < 2; j++) o.written = j;\n\
+           var lit = { a: 1, b: 2 };\n\
+           return s + o.written + lit.a;\n\
+         }\n\
+         var target = { p: 1, hot: 2, written: 0 };\n\
+         print(mixed(target));\n",
+    );
+
+    let mut session = Session::new();
+    let before = session.stats();
+    assert_eq!(session.run(&source), "263\n");
+    let after = session.stats();
+
+    if let (Some(before), Some(after)) = (before.as_ref(), after.as_ref()) {
+        // `o.hot` x3 plus `o.written` x1 plus `lit.a` x1 = 5 unfilled GetField misses;
+        // `o.written = j` x2 = 2 unfilled SetField misses;
+        // `{ a: 1, b: 2 }` x1 = 1 unfilled NewObjectLit miss.
+        assert_eq!(
+            after.unfilled[IcKind::Get as usize] - before.unfilled[IcKind::Get as usize],
+            5
+        );
+        assert_eq!(
+            after.unfilled[IcKind::Set as usize] - before.unfilled[IcKind::Set as usize],
+            2
+        );
+        assert_eq!(
+            after.unfilled[IcKind::Literal as usize] - before.unfilled[IcKind::Literal as usize],
+            1
+        );
+    }
+
+    if let Some(report) = session.runtime.ic_report(300) {
+        let hot = report
+            .lines()
+            .find(|line| line.contains("mixed @") && line.ends_with(" GetField hot"))
+            .unwrap_or_else(|| panic!("missing GetField hot:\n{report}"));
+        let written = report
+            .lines()
+            .find(|line| line.contains("mixed @") && line.ends_with(" SetField written"))
+            .unwrap_or_else(|| panic!("missing SetField written:\n{report}"));
+        let lit = report
+            .lines()
+            .find(|line| line.contains("mixed @") && line.contains(" NewObjectLit"))
+            .unwrap_or_else(|| panic!("missing NewObjectLit:\n{report}"));
+        assert!(hot.contains("3 misses"), "got `{hot}`");
+        assert!(written.contains("2 misses"), "got `{written}`");
+        assert!(lit.contains("1 misses"), "got `{lit}`");
+    }
+}
+
+/// Sweeping a dynamic unit clears its recorded per-instruction misses so a
+/// later dynamic unit reusing the same `CodeUnitId` slot starts clean.
+#[test]
+fn swept_dynamic_unit_clears_its_ic_report_misses() {
+    let mut session = Session::new();
+    session
+        .runtime
+        .set_compiler(crate::engine::api::core::compile::compile_for_core);
+    let mut dynamic_body = String::from("var s = 0; ");
+    for _ in 0..255 {
+        dynamic_body.push_str("s += o.p; ");
+    }
+    dynamic_body.push_str("for (var i = 0; i < 7; i++) s += o.stale_hot; return s;");
+
+    let first_script = format!(
+        "var fn1 = new Function('o', {dynamic_body:?});\n\
+         print(fn1({{ p: 1, stale_hot: 2 }}));\n\
+         fn1 = null;\n"
+    );
+    assert_eq!(session.run(&first_script), "269\n");
+
+    if let Some(report) = session.runtime.ic_report(10) {
+        assert!(
+            report.contains("7 misses") && report.contains("stale_hot"),
+            "expected dynamic unit misses before GC:\n{report}"
+        );
+    }
+
+    session.runtime.run_gc();
+
+    let second_script = "var fn2 = new Function('o', 'return o.fresh;');\n\
+                         print(fn2({ fresh: 42 }));\n";
+    assert_eq!(session.run(second_script), "42\n");
+
+    if let Some(report) = session.runtime.ic_report(20) {
+        assert!(
+            !report.contains("stale_hot") && !report.contains("7 misses"),
+            "swept dynamic unit's misses leaked after GC:\n{report}"
+        );
+        let fresh = report
+            .lines()
+            .find(|line| line.ends_with(" GetField fresh"))
+            .unwrap_or_else(|| panic!("missing fresh in:\n{report}"));
+        assert!(fresh.contains("1 misses"), "got `{fresh}`");
+    }
+}
