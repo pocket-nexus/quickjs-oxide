@@ -86,6 +86,8 @@ Compilation and module loading are function pointers on the core's services, bec
 
 ## Compilation
 
+The [register-based semantic IR proposal (中文)](semantic-ir.zh-CN.md) describes a possible successor to the first two stages. The stages below describe the current engine.
+
 A source passes four stages:
 
 1. **Front end** (`src/engine/compiler`). The parser emits `IrOp`s into a recursive `FunctionIr` tree; identifier resolution runs child-first once every scope is known, as QuickJS's `resolve_scope_var` does; then `lowering` emits QuickJS-shaped stack `Instruction`s, `optimize` applies bounded local rewrites, and `compute_stack_size` (`code/bytecode.rs`) computes each function's maximum operand-stack depth and enforces QuickJS's stack bound. The result is an `UnlinkedFunction` tree (or an `UnlinkedModule` with its request, import and export tables) whose operand-stack depth is static at every instruction.
