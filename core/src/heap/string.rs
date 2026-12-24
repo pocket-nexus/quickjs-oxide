@@ -83,19 +83,30 @@ impl StringRepr {
     }
 
     pub fn from_units(units: &[u16]) -> StringRepr {
-        Self::from_units_with_width(units, units.iter().all(|&unit| unit <= 0xFF))
+        if units.iter().all(|&unit| unit <= 0xFF) {
+            Self::one_byte_from_units(units)
+        } else {
+            StringRepr::TwoByte(units.into())
+        }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn from_units_with_width(units: &[u16], one_byte: bool) -> StringRepr {
         if one_byte {
             debug_assert!(units.iter().all(|&unit| unit <= 0xFF));
-            StringRepr::OneByte(Latin1::Owned(
-                units.iter().map(|&unit| unit as u8).collect(),
-            ))
+            Self::one_byte_from_units(units)
         } else {
             debug_assert!(units.iter().any(|&unit| unit > 0xFF));
             StringRepr::TwoByte(units.into())
         }
+    }
+
+    #[inline(always)]
+    fn one_byte_from_units(units: &[u16]) -> StringRepr {
+        StringRepr::OneByte(Latin1::Owned(
+            units.iter().map(|&unit| unit as u8).collect(),
+        ))
     }
 
     pub fn len(&self) -> usize {
@@ -146,19 +157,11 @@ impl StringRepr {
 
     /// The canonical array index (`0 ..= 2^32 - 2`) this string spells, if any.
     pub fn array_index(&self) -> Option<u32> {
-        match self {
-            StringRepr::OneByte(bytes) => {
-                array_index(bytes.len(), bytes.iter().map(|&byte| u16::from(byte)))
-            }
-            StringRepr::TwoByte(_) => None,
-        }
+        array_index(self.len(), self.units())
     }
 
     pub fn content_hash(&self) -> u32 {
-        match self {
-            StringRepr::OneByte(bytes) => content_hash(bytes.iter().map(|&byte| u16::from(byte))),
-            StringRepr::TwoByte(units) => content_hash(units.iter().copied()),
-        }
+        content_hash(self.units())
     }
 }
 
