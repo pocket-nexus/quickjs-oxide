@@ -975,7 +975,7 @@ impl Heap {
             .sweep_in(room, |_, record| *buffers -= record.data.buffer_bytes());
         freed += self.shapes.sweep_in(room, |_, _| {});
         let ics = &mut self.ics;
-        self.code.sweep(room, |unit| ics.release(unit));
+        self.code.sweep(room, |id, unit| ics.release(id, unit));
         self.regexps.sweep(room);
         let (rope_bytes, atoms) = (&self.rope_bytes, &mut self.atoms);
         freed += self.strings.sweep_in(room, |index, record| {
