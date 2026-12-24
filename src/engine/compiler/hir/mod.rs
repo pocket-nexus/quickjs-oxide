@@ -902,33 +902,7 @@ impl HirFunction {
         let push_succs = |bb: BlockId, succ_buf: &mut Vec<BlockId>| -> (usize, usize) {
             let start = succ_buf.len();
             let block = &self.blocks[bb.index()];
-            match block.term {
-                HirTerminator::BranchNullish {
-                    nullish_block,
-                    non_nullish_block,
-                    ..
-                } => {
-                    succ_buf.push(non_nullish_block);
-                    succ_buf.push(nullish_block);
-                }
-                HirTerminator::ForInNext {
-                    body_block,
-                    done_block,
-                    ..
-                } => {
-                    succ_buf.push(done_block);
-                    succ_buf.push(body_block);
-                }
-                HirTerminator::Gosub {
-                    target, ret_block, ..
-                } => {
-                    succ_buf.push(ret_block);
-                    succ_buf.push(target);
-                }
-                _ => {
-                    block.term.for_each_succ(|s| succ_buf.push(s));
-                }
-            }
+            block.term.for_each_succ(|s| succ_buf.push(s));
             let mut r = block.region;
             while !r.is_none() {
                 let reg = self.regions[r.index()];
@@ -938,7 +912,18 @@ impl HirFunction {
                 r = reg.parent;
             }
             let end = succ_buf.len();
-            succ_buf[start..end].reverse();
+            // Visit higher BlockIds first in postorder DFS so that after
+            // `order.reverse()` lower BlockIds (loop bodies, earlier arms,
+            // local catch handlers) stay adjacent to their header instead of
+            // being pushed past the rest of the function.
+            let slice = &mut succ_buf[start..end];
+            if slice.len() == 2 {
+                if slice[0].0 < slice[1].0 {
+                    slice.swap(0, 1);
+                }
+            } else if slice.len() > 2 {
+                slice.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            }
             (start, end)
         };
         seen[BlockId::ENTRY.index()] = true;
