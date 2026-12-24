@@ -44,6 +44,7 @@ pub(in crate::engine::compiler) enum ScopeKind {
     For,
     Switch,
     Catch,
+    With,
 }
 
 #[derive(Debug)]

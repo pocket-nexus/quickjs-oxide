@@ -1934,3 +1934,62 @@ fn script_finally_saves_and_normally_restores_eval_completion() {
         Value::Int(3)
     );
 }
+
+#[test]
+fn with_statement_reports_inner_early_syntax_errors_before_backend_rejection() {
+    // Strict mode still rejects `with` at the keyword itself.
+    let strict_err = compile_script_for_test("\"use strict\"; with ({}) {}").unwrap_err();
+    assert_eq!(strict_err.kind(), ErrorKind::Syntax);
+    assert_eq!(strict_err.message(), "invalid keyword: with");
+
+    // Sloppy mode must parse the header expression and body first so nested
+    // syntax errors keep QuickJS's message and exact column before backend
+    // lowering rejects unsupported `with` statements.
+    for (source, expected_msg, expected_col) in [
+        (
+            "with (import()) {}",
+            "unexpected token in expression: ')'",
+            14,
+        ),
+        (
+            "with ({}) new import('x');",
+            "invalid use of 'import()'",
+            22,
+        ),
+        (
+            "with ({}) import(...a);",
+            "unexpected token in expression: '...'",
+            18,
+        ),
+        ("with ({}) import('a', 'b', 'c');", "expecting ')'", 28),
+        ("with ({}) typeof import;", "expecting '('", 24),
+    ] {
+        let err = compile_script_for_test(source).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Syntax, "{source}");
+        assert_eq!(err.message(), expected_msg, "{source}");
+        assert_eq!(
+            err.span().expect("error span").start.column,
+            expected_col,
+            "{source}"
+        );
+    }
+
+    // Valid sloppy `with` (top-level or nested inside a function) parses cleanly
+    // and is rejected by backend lowering with the standard SyntaxError.
+    let (_runtime, context) = test_context();
+    for source in [
+        "with ({}) {}",
+        "with ({}) { let x = 1; }",
+        "function f() { with ({}) {} }",
+    ] {
+        let err = context.eval(source).unwrap_err();
+        let RuntimeError::Exception(Value::Object(_)) = err else {
+            panic!("expected SyntaxError exception for {source}, got {err:?}");
+        };
+        let compiled = compile_script_for_test(source);
+        assert!(
+            compiled.is_ok(),
+            "parser should accept valid sloppy {source}"
+        );
+    }
+}

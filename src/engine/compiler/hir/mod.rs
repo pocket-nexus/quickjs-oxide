@@ -338,6 +338,7 @@ pub(in crate::engine::compiler) struct HirFunction {
     pub(in crate::engine::compiler) new_target_local: Option<u16>,
     pub(in crate::engine::compiler) needs_home_object: bool,
     pub(in crate::engine::compiler) has_direct_eval: bool,
+    pub(in crate::engine::compiler) has_with_statement: bool,
 
     pub(in crate::engine::compiler) parameters: Vec<Option<NameId>>,
     pub(in crate::engine::compiler) parameter_names: Vec<NameId>,
@@ -531,6 +532,7 @@ impl HirFunction {
             closure_index: None,
             strict: options.strict,
             has_direct_eval: false,
+            has_with_statement: false,
             local_info: Vec::new(),
         };
         for (index, name) in function.parameters.clone().into_iter().enumerate() {

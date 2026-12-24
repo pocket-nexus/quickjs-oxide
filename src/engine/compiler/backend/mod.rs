@@ -54,7 +54,6 @@ use crate::source::{QuickJsSourceLocator, SourceOffset};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LowerError {
     Unsupported(String),
-    #[allow(dead_code)]
     Syntax(String),
     Internal(String),
     Heap(HeapError),
@@ -358,6 +357,14 @@ fn lower_tree_node(
         named_children,
     ) = {
         let func = tree.func(func_id);
+        if func.has_with_statement {
+            return Err(LowerError::Syntax(
+                "with statements are not supported".into(),
+            ));
+        }
+        if matches!(func.kind, FunctionKind::Eval(EvalKind::Direct)) {
+            return Err(LowerError::unsupported("direct eval code"));
+        }
         let flags_scan = scan_func_op_flags(func);
         let spec = FrameSpec {
             param_count: func.parameters.len() as u32,

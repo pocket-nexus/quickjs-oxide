@@ -112,7 +112,7 @@ impl<'source> Parser<'source> {
             TokenKind::Keyword(Keyword::For) => self.parse_for_statement(completion, None),
             TokenKind::Keyword(Keyword::Switch) => self.parse_switch_statement(completion),
             TokenKind::Keyword(Keyword::Try) => self.parse_try_statement(completion),
-            TokenKind::Keyword(Keyword::With) => self.parse_with_statement(),
+            TokenKind::Keyword(Keyword::With) => self.parse_with_statement(completion),
             TokenKind::Keyword(Keyword::Break) => self.parse_loop_jump_statement(false),
             TokenKind::Keyword(Keyword::Continue) => self.parse_loop_jump_statement(true),
             TokenKind::Keyword(Keyword::Function) => {
@@ -282,18 +282,45 @@ impl<'source> Parser<'source> {
         self.pop_scope(scope)
     }
 
-    /// `with` is an early `SyntaxError` in both strict and sloppy code
-    /// (`TARGET-WITH-001` in `docs/deviations.md`).
-    pub(in crate::engine::compiler) fn parse_with_statement(&mut self) -> Result<(), Error> {
+    /// Parses `with (expr) stmt` so early syntax and binding errors inside the
+    /// header expression and body are reported in QuickJS order before backend
+    /// lowering rejects `with` as unsupported (`TARGET-WITH-001` in
+    /// `docs/deviations.md`). In strict mode, `with` remains an immediate
+    /// syntax error at the keyword itself.
+    pub(in crate::engine::compiler) fn parse_with_statement(
+        &mut self,
+        completion: StatementCompletion,
+    ) -> Result<(), Error> {
         let with_span = self.current().span;
         if self.current_ir().strict {
-            Err(Error::syntax("invalid keyword: with", with_span))
-        } else {
-            Err(Error::syntax(
-                "with statements are not supported",
-                with_span,
-            ))
+            return Err(Error::syntax("invalid keyword: with", with_span));
         }
+        self.advance()?;
+        self.expect_punctuator(Punctuator::LeftParen)?;
+        self.parse_expression()?;
+        let obj = self.pop_val()?;
+        self.expect_punctuator(Punctuator::RightParen)?;
+        let _ = self.emit_val_op_at(
+            crate::engine::compiler::hir::HirOp::Unary {
+                op: crate::engine::compiler::hir::UnaryOp::ToObject,
+                src: obj,
+            },
+            None,
+        );
+
+        let scope = self.push_scope(ScopeKind::With);
+        self.current_ir_mut().has_with_statement = true;
+        if matches!(completion, StatementCompletion::Eval) {
+            self.set_eval_ret_undefined()?;
+        }
+        // The `with (head)` prefix is consumed; charge at the body token.
+        let weight = self.enter_recursion(ParserStackFrame::StatementHead)?;
+        let result = self.parse_statement_or_decl(completion, StatementPosition::Single);
+        if result.is_ok() {
+            self.leave_recursion(weight);
+        }
+        result?;
+        self.pop_scope(scope)
     }
 
     pub(in crate::engine::compiler) fn parse_if_statement(
