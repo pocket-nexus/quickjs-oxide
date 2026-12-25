@@ -1025,3 +1025,79 @@ fn streaming_hir_lifecycle_env_probe() {
     assert_eq!(snap.live_blocks, 0);
     assert_eq!(snap.live_insns, 0);
 }
+
+#[test]
+fn streaming_module_child_import_meta_keeps_bindings_aligned_and_releases_hir() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+    use crate::engine::compiler::module::{IrModule, IrModuleBinding};
+    use crate::engine::compiler::names::NameId;
+    use crate::engine::compiler::resolution::module_bindings_aligned;
+
+    for (name, source) in [
+        (
+            "case_a.mjs",
+            concat!(
+                "export let counter = 1;\n",
+                "export const k = 2;\n",
+                "export function bump(d) {\n",
+                "  counter = counter + d + k;\n",
+                "  const m1 = import.meta;\n",
+                "  const m2 = import.meta;\n",
+                "  return () => counter + k + (m1 === m2 ? 1 : 0);\n",
+                "}\n",
+                "const rootMeta = import.meta;\n",
+                "export const ok = rootMeta !== null;\n",
+            ),
+        ),
+        (
+            "case_b.mjs",
+            concat!(
+                "export function getMeta() { return import.meta; }\n",
+                "export const answer = 42;\n",
+                "export let sum = answer + 1;\n",
+            ),
+        ),
+    ] {
+        let mut runtime =
+            oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+        let (res, snap) = lifecycle::track(|| {
+            crate::engine::compiler::compile_module_bytes_into(
+                &mut runtime.compiler(),
+                source.as_bytes(),
+                JsString::from_static(name),
+                crate::engine::compiler::hir::DebugInfoMode::Full,
+            )
+        });
+        assert!(
+            res.is_ok(),
+            "module `{name}` compile failed: {:?}",
+            res.err()
+        );
+        assert_eq!(snap.peak_live_functions, 1, "streaming peak in `{name}`");
+        assert_eq!(snap.live_functions, 0);
+        assert_eq!(snap.live_blocks, 0);
+        assert_eq!(snap.live_insns, 0);
+    }
+
+    // Verify the conservative `module_bindings_aligned` guard still detects
+    // synthetic binding-order divergence.
+    let mut names = crate::engine::compiler::names::NameTable::new();
+    let n_meta = names.intern("<import.meta>");
+    let n_var = names.intern("x");
+    let make_binding = |name: NameId, is_import_meta: bool| IrModuleBinding {
+        name,
+        declaration: None,
+        declaration_scope: None,
+        import: None,
+        is_import_meta,
+        closure_index: None,
+    };
+    let mut a = IrModule::default();
+    a.bindings.push(make_binding(n_meta, true));
+    a.bindings.push(make_binding(n_var, false));
+    let mut b = IrModule::default();
+    b.bindings.push(make_binding(n_var, false));
+    b.bindings.push(make_binding(n_meta, true));
+    assert!(!module_bindings_aligned(&a, &b));
+    assert!(module_bindings_aligned(&a, &a));
+}

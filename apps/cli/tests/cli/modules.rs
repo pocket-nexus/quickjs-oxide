@@ -442,3 +442,145 @@ fn tracked_file_module_demo_matches_quickjs_oracle() {
     assert_eq!(oxide.stdout, quickjs.stdout);
     assert_eq!(oxide.stderr, quickjs.stderr);
 }
+
+#[test]
+fn import_meta_in_child_functions_keeps_subsequent_top_level_bindings_and_exports_aligned() {
+    let fixture = ModuleFixture::new();
+
+    // Case A: child `bump` reads `import.meta` twice BEFORE top-level `rootMeta = import.meta`
+    // and `export const ok`, plus live-binding mutation across modules.
+    let case_a = fixture.write(
+        "case_a.mjs",
+        concat!(
+            "export let counter = 1;\n",
+            "export const k = 2;\n",
+            "export function bump(d) {\n",
+            "    counter = counter + d + k;\n",
+            "    const meta1 = import.meta;\n",
+            "    const meta2 = import.meta;\n",
+            "    return () => counter + k + (meta1 === meta2 && meta1 === rootMeta ? 1 : 0);\n",
+            "}\n",
+            "const rootMeta = import.meta;\n",
+            "export const ok = rootMeta !== null && rootMeta.url === bumpMeta().url;\n",
+            "export function bumpMeta() { return import.meta; }\n",
+            "export const rootUrl = rootMeta.url;\n",
+        ),
+    );
+    let import_a = fixture.write(
+        "import_a.mjs",
+        concat!(
+            "import { counter, k, ok, bump, bumpMeta, rootUrl } from './case_a.mjs';\n",
+            "const before = counter;\n",
+            "const r1 = bump(10)();\n",
+            "const mid = counter;\n",
+            "const r2 = bump(5)();\n",
+            "const after = counter;\n",
+            "const sameMeta = bumpMeta() === bumpMeta();\n",
+            "const ownMetaDiff = import.meta !== bumpMeta();\n",
+            "print(JSON.stringify({ before, k, ok, r1, mid, r2, after, sameMeta, ownMetaDiff, rootUrl }));\n",
+        ),
+    );
+
+    // Case B: child `getMeta` reads `import.meta` with NO top-level `import.meta`,
+    // followed by plain top-level exported bindings and a later static import.
+    let dep = fixture.write(
+        "dep.mjs",
+        "export let base = 10; export function inc() { base += 5; }\n",
+    );
+    let _ = dep;
+    let case_b = fixture.write(
+        "case_b.mjs",
+        concat!(
+            "export function getMeta() { return import.meta; }\n",
+            "export const answer = 42;\n",
+            "export let sum = answer + 1;\n",
+            "import { base, inc } from './dep.mjs';\n",
+            "export default function () { inc(); return base + sum + (import.meta === getMeta() ? 1 : 0); }\n",
+            "export class Box {\n",
+            "    static { this.meta = import.meta; }\n",
+            "    static same = () => Box.meta === getMeta();\n",
+            "}\n",
+        ),
+    );
+    let import_b = fixture.write(
+        "import_b.mjs",
+        concat!(
+            "import runDefault, { getMeta, answer, sum, Box } from './case_b.mjs';\n",
+            "import * as ns from './case_b.mjs';\n",
+            "const defVal = runDefault();\n",
+            "print(JSON.stringify({\n",
+            "    answer,\n",
+            "    sum,\n",
+            "    defVal,\n",
+            "    boxSame: Box.same(),\n",
+            "    nsMatch: ns.getMeta() === getMeta() && ns.answer === answer,\n",
+            "    url: getMeta().url,\n",
+            "}));\n",
+        ),
+    );
+
+    // Run import_a.mjs
+    let out_a = run_file(&["-m"], &import_a);
+    assert!(
+        out_a.status.success(),
+        "import_a failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let expected_a = format!(
+        "{{\"before\":1,\"k\":2,\"ok\":true,\"r1\":16,\"mid\":13,\"r2\":23,\"after\":20,\"sameMeta\":true,\"ownMetaDiff\":true,\"rootUrl\":{:?}}}\n",
+        expected_file_url(&case_a)
+    );
+    assert_eq!(String::from_utf8(out_a.stdout).unwrap(), expected_a);
+    assert!(out_a.stderr.is_empty());
+
+    // Run import_b.mjs
+    let out_b = run_file(&["-m"], &import_b);
+    assert!(
+        out_b.status.success(),
+        "import_b failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    // base: 10 -> inc() -> 15; sum: 43; import.meta === getMeta(): 1 -> 59
+    let expected_b = format!(
+        "{{\"answer\":42,\"sum\":43,\"defVal\":59,\"boxSame\":true,\"nsMatch\":true,\"url\":{:?}}}\n",
+        expected_file_url(&case_b)
+    );
+    assert_eq!(String::from_utf8(out_b.stdout).unwrap(), expected_b);
+    assert!(out_b.stderr.is_empty());
+
+    // Illegal const write after child `import.meta` must still report TypeError (not corrupt another slot).
+    let const_write = fixture.write(
+        "const_write.mjs",
+        "export function m() { return import.meta; }\nexport const fixed = 7;\nfixed = 8;\n",
+    );
+    let out_const = run_file(&["-m"], &const_write);
+    assert_eq!(out_const.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_const.stderr).contains("TypeError"),
+        "{}",
+        String::from_utf8_lossy(&out_const.stderr)
+    );
+
+    // Invalid `import.meta` in script mode and invalid `import.foo` in module mode.
+    let bad_script = fixture.write("bad_script.js", "function f() { return import.meta; }\n");
+    let out_script = run_file(&["--script"], &bad_script);
+    assert_eq!(out_script.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_script.stderr)
+            .contains("import.meta only valid in module code"),
+        "{}",
+        String::from_utf8_lossy(&out_script.stderr)
+    );
+
+    let bad_meta = fixture.write(
+        "bad_meta.mjs",
+        "export function f() { return import.foo; }\n",
+    );
+    let out_bad_meta = run_file(&["-m"], &bad_meta);
+    assert_eq!(out_bad_meta.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_bad_meta.stderr).contains("meta expected"),
+        "{}",
+        String::from_utf8_lossy(&out_bad_meta.stderr)
+    );
+}

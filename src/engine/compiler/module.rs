@@ -230,6 +230,7 @@ struct IrModuleImport {
 pub(super) struct IrModule {
     pub(super) bindings: Vec<IrModuleBinding>,
     pub(super) declaration_order: Vec<ModuleBindingId>,
+    pub(super) has_import_meta: bool,
     requested_modules: Vec<ModuleRequest>,
     imports: Vec<IrModuleImport>,
     local_exports: Vec<IrModuleLocalExport>,
@@ -321,6 +322,13 @@ impl IrModule {
 
 impl<'source> Parser<'source> {
     pub(super) fn parse_module_body(&mut self) -> Result<(), Error> {
+        self.parse_module_body_with_import_meta(false)
+    }
+
+    pub(super) fn parse_module_body_with_import_meta(
+        &mut self,
+        force_import_meta: bool,
+    ) -> Result<(), Error> {
         while !self.at_eof() {
             if matches!(self.current().kind, TokenKind::Keyword(Keyword::Export)) {
                 self.parse_module_export()?;
@@ -335,6 +343,7 @@ impl<'source> Parser<'source> {
                 )?;
             }
         }
+        self.finalize_module_import_meta_binding(force_import_meta)?;
         let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
         self.terminate(HirTerminator::Return(undef), None);
         Ok(())
@@ -904,6 +913,20 @@ impl<'source> Parser<'source> {
     }
 
     pub(super) fn ensure_module_import_meta_binding(&mut self) -> Result<(), Error> {
+        // Defer appending `<import.meta>` to `finalize_module_import_meta_binding`
+        // at the end of module parsing so nested child functions parsed in Pass 1
+        // (and skipped in Pass 2) never shift `ModuleBindingId` indices for
+        // subsequent top-level declarations.
+        self.module_ir_mut()?.has_import_meta = true;
+        Ok(())
+    }
+
+    pub(super) fn finalize_module_import_meta_binding(&mut self, force: bool) -> Result<(), Error> {
+        let needs_import_meta = force || self.module_ir_mut()?.has_import_meta;
+        if !needs_import_meta {
+            return Ok(());
+        }
+        self.module_ir_mut()?.has_import_meta = true;
         let import_meta_name = self.pseudo_name(MODULE_IMPORT_META_BINDING_NAME);
         let binding = if let Some((index, _)) = self
             .module
@@ -1148,6 +1171,7 @@ pub(super) fn finish_module_tables(
     let IrModule {
         bindings,
         declaration_order,
+        has_import_meta: _,
         requested_modules,
         imports,
         local_exports,

@@ -851,11 +851,14 @@ fn lower_streaming_node(
     let materialize_and_resolve = |tree: &mut HirTree<'_>,
                                    skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)>|
      -> Result<Box<HirFunction>, CompileTreeError> {
+        let module_has_import_meta =
+            func_id == 0 && tree.module.as_ref().is_some_and(|m| m.has_import_meta);
         let skeleton = tree.take_func(func_id);
         let mat_res = Parser::materialize_function_hir(
             source,
             &mut tree.names,
             in_module,
+            module_has_import_meta,
             &skeleton,
             skip_pairs,
         );

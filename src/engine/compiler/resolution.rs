@@ -248,11 +248,13 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
 
 /// Verify Pass-2 re-parsed module bindings align 1-to-1 with Pass-1's resolved
 /// module table before trusting cached `ModuleLocal` / `ImportMeta` slots on
-/// the module root. Any index or identity divergence (e.g. a skipped child
-/// registering `<import.meta>` before a later top-level binding in Pass 1)
-/// conservatively disables reuse for the module root so Pass 2 falls back to
-/// the authoritative full resolver.
-fn module_bindings_aligned(resolved_mod: &module::IrModule, parsed_mod: &module::IrModule) -> bool {
+/// the module root. Any index or identity divergence conservatively disables
+/// reuse for the module root so Pass 2 falls back to the authoritative full
+/// resolver.
+pub(super) fn module_bindings_aligned(
+    resolved_mod: &module::IrModule,
+    parsed_mod: &module::IrModule,
+) -> bool {
     resolved_mod.bindings.len() == parsed_mod.bindings.len()
         && resolved_mod
             .bindings
@@ -902,6 +904,14 @@ fn install_module_declaration_hoists_single(
     for binding_id in &parsed_module.declaration_order {
         let parsed_binding = parsed_module.binding(*binding_id)?;
         let resolved_binding = resolved_module.binding(*binding_id)?;
+        if parsed_binding.name != resolved_binding.name
+            || parsed_binding.is_import_meta != resolved_binding.is_import_meta
+            || parsed_binding.import != resolved_binding.import
+        {
+            return Err(Error::internal(
+                "module declaration binding misaligned between Pass 1 and Pass 2",
+            ));
+        }
         let declaration = parsed_binding.declaration.ok_or_else(|| {
             Error::internal("module declaration order referenced an import-only binding")
         })?;

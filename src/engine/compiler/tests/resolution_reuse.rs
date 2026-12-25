@@ -315,11 +315,11 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
     );
 
     // Case A (original order): child `bump` uses `import.meta` BEFORE top-level
-    // `rootMeta = import.meta` and `export const ok`. Because Pass-2 single-function
-    // parsing skips `bump`, `parsed_module.bindings` shifts relative to `tree.module`;
-    // the module-alignment guard must conservatively fall back on the module root so
-    // candidate never silently adopts a different slot than full resolution, while
-    // child `bump` still safely reuses and differentially verifies `import.meta`.
+    // `rootMeta = import.meta` and `export const ok`. Because `<import.meta>` is
+    // finalized at the end of module parsing in both Pass 1 and Pass 2,
+    // `parsed_module.bindings` aligns 1-to-1 with `tree.module`, so both the
+    // module root and child `bump` reuse Pass-1 resolution with zero unaligned
+    // fallbacks and zero differential mismatches.
     let original_order_source = r#"
         export let counter = 1;
         export const k = 2;
@@ -333,17 +333,25 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
         export const ok = rootMeta !== null;
     "#;
     let stats_orig = compile_module_checked(original_order_source, "mod_original_order.mjs");
-    assert!(
-        stats_orig.fb_module_unaligned > 0,
-        "expected unaligned module root to fall back to full resolution"
+    assert_eq!(
+        stats_orig.fb_module_unaligned, 0,
+        "expected deferred <import.meta> finalization to keep module root aligned"
+    );
+    assert_eq!(
+        stats_orig.pass2_import_meta_fallback, 0,
+        "expected root and child import.meta to reuse without unaligned fallback"
     );
     assert!(
-        stats_orig.pass2_import_meta_fallback >= 1,
-        "expected root import.meta to fall back on unaligned module root"
+        stats_orig.hit_module_local > 0,
+        "expected module-local hits on aligned module root"
     );
     assert!(
-        stats_orig.pass2_import_meta_reused >= 2,
-        "expected child bump import.meta reuse, got {}",
+        stats_orig.hit_capture > 0,
+        "expected captured module hits in child bump"
+    );
+    assert!(
+        stats_orig.pass2_import_meta_reused >= 3,
+        "expected root + child bump import.meta reuse, got {}",
         stats_orig.pass2_import_meta_reused
     );
     assert_eq!(
@@ -352,9 +360,9 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
     );
 
     // Case B: child function uses `import.meta`, followed by plain top-level
-    // module bindings (no top-level `import.meta`). Module root must fall back
-    // due to binding-table length/identity mismatch; child `import.meta` reuses
-    // and passes differential verification.
+    // module bindings (no top-level `import.meta`). Pass 2 still appends
+    // `<import.meta>` at the end of `parsed_module.bindings` using Pass-1's
+    // `has_import_meta`, keeping module bindings 1-to-1 aligned.
     let child_meta_then_bindings = r#"
         export function getMeta() {
             return import.meta;
@@ -364,9 +372,14 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
     "#;
     let stats_child_meta =
         compile_module_checked(child_meta_then_bindings, "mod_child_meta_then_bindings.mjs");
+    assert_eq!(
+        stats_child_meta.fb_module_unaligned, 0,
+        "expected child-only import.meta module root to stay aligned"
+    );
+    assert_eq!(stats_child_meta.pass2_import_meta_fallback, 0);
     assert!(
-        stats_child_meta.fb_module_unaligned > 0,
-        "expected module root with binding-count divergence to fall back"
+        stats_child_meta.hit_module_local > 0,
+        "expected module-local reuse hits for subsequent top-level bindings"
     );
     assert!(
         stats_child_meta.pass2_import_meta_reused >= 1,

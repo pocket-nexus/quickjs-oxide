@@ -310,6 +310,7 @@ impl<'source> Parser<'source> {
         source: &'source SourceText,
         names: &mut NameTable,
         in_module: bool,
+        module_has_import_meta: bool,
         skeleton: &HirFunction,
         direct_children: Vec<(FunctionId, Option<LexerCheckpoint>)>,
     ) -> Result<(Box<HirFunction>, Option<module::IrModule>), Error> {
@@ -688,7 +689,7 @@ impl<'source> Parser<'source> {
                 parser.functions[0].strict = *strict;
                 parser.restore_checkpoint(*entry)?;
                 if *is_module {
-                    parser.parse_module_body()?;
+                    parser.parse_module_body_with_import_meta(module_has_import_meta)?;
                 } else {
                     parser.parse_script_body()?;
                 }
