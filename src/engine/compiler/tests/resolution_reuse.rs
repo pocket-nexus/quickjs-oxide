@@ -13,6 +13,19 @@ fn compile_streaming_script_checked(source: &str) -> reuse_stats::ReuseStats {
         "resolution reuse disagreed with full resolver on `{source}`"
     );
     assert_eq!(
+        stats.diff_import_meta_mismatches, 0,
+        "import.meta reuse disagreed with full resolver on `{source}`"
+    );
+    assert_eq!(
+        stats.caches_dropped, stats.caches_created,
+        "not all created caches executed Drop on `{source}`"
+    );
+    assert_eq!(
+        stats.live_caches, 0,
+        "resolution reuse leaked {} live caches after compile of `{source}`",
+        stats.live_caches
+    );
+    assert_eq!(
         stats.live_cache_bytes, 0,
         "resolution reuse cache leaked {} bytes after compile of `{source}`",
         stats.live_cache_bytes
@@ -234,7 +247,38 @@ fn reuse_matches_full_resolver_across_scoping_and_capture_edge_cases() {
 
 #[test]
 fn reuse_covers_modules_and_import_meta_and_releases_cache() {
-    let source = r#"
+    let compile_module_checked = |source: &str, name: &'static str| {
+        let mut runtime =
+            oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+        let (res, stats) = reuse_stats::track(true, || {
+            compile_module_bytes_into(
+                &mut runtime.compiler(),
+                source.as_bytes(),
+                JsString::from_static(name),
+                DebugInfoMode::Full,
+            )
+        });
+        assert!(
+            res.is_ok(),
+            "module `{name}` compile failed: {:?}",
+            res.err()
+        );
+        assert_eq!(stats.diff_mismatches, 0, "ident diff mismatch in `{name}`");
+        assert_eq!(
+            stats.diff_import_meta_mismatches, 0,
+            "import.meta diff mismatch in `{name}`"
+        );
+        assert_eq!(
+            stats.caches_dropped, stats.caches_created,
+            "unreleased caches in `{name}`"
+        );
+        assert_eq!(stats.live_caches, 0);
+        assert_eq!(stats.live_cache_bytes, 0);
+        stats
+    };
+
+    // Case C (aligned module): top-level `import.meta` before child function `bump`.
+    let aligned_source = r#"
         export let counter = 1;
         export const k = 2;
         const rootMeta = import.meta;
@@ -246,48 +290,204 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
             return () => counter + k + (meta1 === meta2 ? 1 : 0);
         }
     "#;
-    let mut runtime =
-        oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
-    let (res, stats) = reuse_stats::track(true, || {
-        compile_module_bytes_into(
-            &mut runtime.compiler(),
-            source.as_bytes(),
-            JsString::from_static("mod.mjs"),
-            DebugInfoMode::Full,
-        )
-    });
-    assert!(res.is_ok(), "module compile failed: {:?}", res.err());
-    assert_eq!(stats.diff_mismatches, 0);
-    assert_eq!(stats.live_cache_bytes, 0);
-    assert!(stats.hit_module_local > 0, "expected module-local hits");
-    assert!(stats.hit_capture > 0, "expected captured module hits");
+    let stats_aligned = compile_module_checked(aligned_source, "mod_aligned.mjs");
+    assert_eq!(stats_aligned.fb_module_unaligned, 0);
     assert!(
-        stats.pass2_import_meta_reused >= 3,
-        "expected import.meta reuse hits, got {}",
-        stats.pass2_import_meta_reused
+        stats_aligned.hit_module_local > 0,
+        "expected module-local hits"
     );
     assert!(
-        stats.pass1_import_meta_reused >= 1,
+        stats_aligned.hit_capture > 0,
+        "expected captured module hits"
+    );
+    assert!(
+        stats_aligned.pass2_import_meta_reused >= 3,
+        "expected import.meta reuse hits, got {}",
+        stats_aligned.pass2_import_meta_reused
+    );
+    assert_eq!(
+        stats_aligned.diff_import_meta_checked,
+        stats_aligned.pass2_import_meta_reused
+    );
+    assert!(
+        stats_aligned.pass1_import_meta_reused >= 1,
         "expected Pass-1 import.meta dedup hit"
+    );
+
+    // Case A (original order): child `bump` uses `import.meta` BEFORE top-level
+    // `rootMeta = import.meta` and `export const ok`. Because Pass-2 single-function
+    // parsing skips `bump`, `parsed_module.bindings` shifts relative to `tree.module`;
+    // the module-alignment guard must conservatively fall back on the module root so
+    // candidate never silently adopts a different slot than full resolution, while
+    // child `bump` still safely reuses and differentially verifies `import.meta`.
+    let original_order_source = r#"
+        export let counter = 1;
+        export const k = 2;
+        export function bump(d) {
+            counter = counter + d + k;
+            const meta1 = import.meta;
+            const meta2 = import.meta;
+            return () => counter + k + (meta1 === meta2 ? 1 : 0);
+        }
+        const rootMeta = import.meta;
+        export const ok = rootMeta !== null;
+    "#;
+    let stats_orig = compile_module_checked(original_order_source, "mod_original_order.mjs");
+    assert!(
+        stats_orig.fb_module_unaligned > 0,
+        "expected unaligned module root to fall back to full resolution"
+    );
+    assert!(
+        stats_orig.pass2_import_meta_fallback >= 1,
+        "expected root import.meta to fall back on unaligned module root"
+    );
+    assert!(
+        stats_orig.pass2_import_meta_reused >= 2,
+        "expected child bump import.meta reuse, got {}",
+        stats_orig.pass2_import_meta_reused
+    );
+    assert_eq!(
+        stats_orig.diff_import_meta_checked,
+        stats_orig.pass2_import_meta_reused
+    );
+
+    // Case B: child function uses `import.meta`, followed by plain top-level
+    // module bindings (no top-level `import.meta`). Module root must fall back
+    // due to binding-table length/identity mismatch; child `import.meta` reuses
+    // and passes differential verification.
+    let child_meta_then_bindings = r#"
+        export function getMeta() {
+            return import.meta;
+        }
+        export const answer = 42;
+        export let sum = answer + 1;
+    "#;
+    let stats_child_meta =
+        compile_module_checked(child_meta_then_bindings, "mod_child_meta_then_bindings.mjs");
+    assert!(
+        stats_child_meta.fb_module_unaligned > 0,
+        "expected module root with binding-count divergence to fall back"
+    );
+    assert!(
+        stats_child_meta.pass2_import_meta_reused >= 1,
+        "expected child getMeta import.meta reuse"
+    );
+    assert_eq!(
+        stats_child_meta.diff_import_meta_checked,
+        stats_child_meta.pass2_import_meta_reused
     );
 }
 
 #[test]
 fn reuse_releases_cache_on_compile_error() {
-    let runtime = Runtime::new();
-    let context = runtime.new_context().expect("create context");
-    // `with` parses through Pass 1 outline + resolution, then fails in Pass 2 lowering.
-    let (res, stats) = reuse_stats::track(false, || {
-        context.compile_with_filename(
-            "function a(x) { return x + 1; } function b(o) { with (o) { return x; } }",
-            "err.js",
-        )
-    });
-    assert!(res.is_err());
-    // Note: when lowering aborts early on `b`, `a` may already be lowered (freed)
-    // and the remaining tree is dropped on Err return — verify zero leaks by
-    // checking no panic and clean drop of HirTree.
-    assert!(stats.functions_total >= 2);
+    let compile_raw = |source: &str, filename: &str| {
+        let mut runtime =
+            oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+        reuse_stats::track(false, || {
+            compile_script_bytes_into(
+                &mut runtime.compiler(),
+                source.as_bytes(),
+                filename,
+                DebugInfoMode::Full,
+            )
+        })
+    };
+
+    // 1. Mid-Pass-1 resolution error: function `ok_fn` populates its cache in
+    //    `resolve_outline_tree`, then sibling `bad_priv` fails on undefined
+    //    private field `#missing` before Pass 2 starts. Real `Drop` on
+    //    `CacheLiveGuard` must release every unconsumed cache.
+    let (res1, s1) = compile_raw(
+        "function ok_fn(x) { return x + 1; } class C { bad_priv() { return this.#missing; } }",
+        "err_pass1.js",
+    );
+    match res1.err().expect("expected undefined private field error") {
+        CompileTreeError::Front(err) => {
+            assert_eq!(err.kind(), ErrorKind::Syntax);
+            assert!(
+                err.message().contains("undefined private field '#missing'"),
+                "unexpected Pass-1 error: {}",
+                err.message()
+            );
+        }
+        other => panic!("expected Front syntax error, got {other:?}"),
+    }
+    assert!(
+        s1.caches_created >= 1,
+        "expected at least one cache created before Pass-1 error"
+    );
+    assert_eq!(
+        s1.caches_consumed_by_pass2, 0,
+        "Pass 2 should not have started"
+    );
+    assert_eq!(
+        s1.caches_dropped, s1.caches_created,
+        "real Drop must run on all caches"
+    );
+    assert_eq!(s1.live_caches, 0);
+    assert_eq!(s1.live_cache_bytes, 0);
+
+    // 2. Mid-Pass-2 lowering rejection (`with` statement): Pass 1 populates caches
+    //    for `a`, `b`, and root; Pass 2 lowers `a` (consuming 1 cache) and aborts
+    //    on `b` while `b` and root still hold unconsumed caches.
+    let (res2, s2) = compile_raw(
+        "function a(x) { return x + 1; } function b(o) { with (o) { return x; } } a(1); b({});",
+        "err_pass2_with.js",
+    );
+    match res2.err().expect("expected with statement rejection") {
+        CompileTreeError::Lower(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("with statements are not supported"),
+                "unexpected Pass-2 error: {msg}"
+            );
+        }
+        other => panic!("expected Lower error for with statement, got {other:?}"),
+    }
+    assert!(s2.caches_created >= 3, "expected caches for a, b, and root");
+    assert!(
+        s2.caches_consumed_by_pass2 < s2.caches_created,
+        "expected unconsumed caches at error point: consumed={} created={}",
+        s2.caches_consumed_by_pass2,
+        s2.caches_created
+    );
+    assert_eq!(
+        s2.caches_dropped, s2.caches_created,
+        "real Drop must release unconsumed caches"
+    );
+    assert_eq!(s2.live_caches, 0);
+    assert_eq!(s2.live_cache_bytes, 0);
+
+    // 3. Mid-Pass-2 `resolve_single_function_hir` error: inner function exceeds
+    //    `MAX_BYTECODE_STACK` in `validate_compat_stack_limit`, while outer root
+    //    still holds an unconsumed cache.
+    let mut deep_call = String::from("function boom(g, x) { return g(");
+    for i in 0..=MAX_BYTECODE_STACK {
+        if i > 0 {
+            deep_call.push(',');
+        }
+        deep_call.push('x');
+    }
+    deep_call.push_str("); } function keep(y) { return y + 1; } boom; keep(1);");
+    let (res3, s3) = compile_raw(&deep_call, "err_pass2_stack.js");
+    match res3.err().expect("expected stack overflow error") {
+        CompileTreeError::Front(err) => {
+            assert!(
+                err.message().contains("stack overflow"),
+                "unexpected Pass-2 validation error: {}",
+                err.message()
+            );
+        }
+        other => panic!("expected Front stack overflow error, got {other:?}"),
+    }
+    assert!(s3.caches_created >= 2);
+    assert!(
+        s3.caches_consumed_by_pass2 < s3.caches_created,
+        "expected outer unconsumed cache at stack-overflow error point"
+    );
+    assert_eq!(s3.caches_dropped, s3.caches_created);
+    assert_eq!(s3.live_caches, 0);
+    assert_eq!(s3.live_cache_bytes, 0);
 }
 
 #[test]
@@ -347,12 +547,27 @@ fn audit_external_files() {
             s.diff_mismatches
         );
         assert_eq!(
+            s.diff_import_meta_mismatches, 0,
+            "import.meta diff mismatch in {line}: {}",
+            s.diff_import_meta_mismatches
+        );
+        assert_eq!(
+            s.caches_dropped, s.caches_created,
+            "unreleased caches in {line}: dropped={} created={}",
+            s.caches_dropped, s.caches_created
+        );
+        assert_eq!(
+            s.live_caches, 0,
+            "leaked live caches in {line}: {}",
+            s.live_caches
+        );
+        assert_eq!(
             s.live_cache_bytes, 0,
             "leaked cache bytes in {line}: {}",
             s.live_cache_bytes
         );
         println!(
-            "{{\"case\":\"{name}\",\"bytes\":{},\"funcs\":{},\"funcs_cached\":{},\"funcs_hash\":{},\"p1_ident_total\":{},\"p1_ident_reused\":{},\"p1_ident_full\":{},\"p1_import_meta\":{},\"p1_private\":{},\"p2_ident_total\":{},\"p2_ident_reused\":{},\"p2_ident_fallback\":{},\"p2_import_meta\":{},\"p2_private\":{},\"hit_arg\":{},\"hit_local\":{},\"hit_capture\":{},\"hit_module_local\":{},\"hit_global_decl\":{},\"hit_global\":{},\"hit_pseudo_local\":{},\"hit_pseudo_capture\":{},\"fb_annex_b\":{},\"fb_delete\":{},\"fb_param\":{},\"fb_const_write\":{},\"fb_eval_put_ref\":{},\"fb_mismatch\":{},\"fb_unseen\":{},\"fb_other\":{},\"total_cache_bytes\":{},\"peak_cache_bytes\":{},\"total_summary_ref_bytes\":{},\"peak_summary_ref_bytes\":{},\"diff_checked\":{},\"diff_mismatches\":{}}}",
+            "{{\"case\":\"{name}\",\"bytes\":{},\"funcs\":{},\"funcs_cached\":{},\"funcs_hash\":{},\"p1_ident_total\":{},\"p1_ident_reused\":{},\"p1_ident_full\":{},\"p1_import_meta\":{},\"p1_private\":{},\"p2_ident_total\":{},\"p2_ident_reused\":{},\"p2_ident_fallback\":{},\"p2_import_meta\":{},\"p2_private\":{},\"hit_arg\":{},\"hit_local\":{},\"hit_capture\":{},\"hit_module_local\":{},\"hit_global_decl\":{},\"hit_global\":{},\"hit_pseudo_local\":{},\"hit_pseudo_capture\":{},\"fb_annex_b\":{},\"fb_delete\":{},\"fb_param\":{},\"fb_const_write\":{},\"fb_eval_put_ref\":{},\"fb_module_unaligned\":{},\"fb_mismatch\":{},\"fb_unseen\":{},\"fb_other\":{},\"caches_created\":{},\"caches_dropped\":{},\"total_cache_bytes\":{},\"peak_cache_bytes\":{},\"total_summary_ref_bytes\":{},\"peak_summary_ref_bytes\":{},\"diff_checked\":{},\"diff_mismatches\":{},\"diff_import_meta_checked\":{},\"diff_import_meta_mismatches\":{}}}",
             source.len(),
             s.functions_total,
             s.functions_with_cache,
@@ -380,15 +595,20 @@ fn audit_external_files() {
             s.fb_parameter_scope,
             s.fb_const_write,
             s.fb_eval_put_ref,
+            s.fb_module_unaligned,
             s.fb_cache_mismatch,
             s.fb_unseen_in_pass1,
             s.fb_other_access,
+            s.caches_created,
+            s.caches_dropped,
             s.total_cache_bytes,
             s.peak_live_cache_bytes,
             s.total_summary_ref_bytes,
             s.peak_summary_ref_bytes,
             s.diff_checked,
             s.diff_mismatches,
+            s.diff_import_meta_checked,
+            s.diff_import_meta_mismatches,
         );
     }
 }

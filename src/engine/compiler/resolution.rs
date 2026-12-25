@@ -9,7 +9,7 @@ pub(crate) use reuse::stats as reuse_stats;
 
 use reuse::{
     CompactBindingKind, ResolvedIdentTarget, ReuseBuilder, can_cache_ident_access,
-    is_parameter_scope, materialize_ident_op,
+    is_parameter_scope, materialize_ident_op, target_valid_for_function,
 };
 
 use crate::engine::api::error::{Error, ErrorKind};
@@ -230,10 +230,6 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
                     s.functions_hash_mode += 1;
                 }
                 s.total_cache_bytes += bytes;
-                s.live_cache_bytes += bytes;
-                if s.live_cache_bytes > s.peak_live_cache_bytes {
-                    s.peak_live_cache_bytes = s.live_cache_bytes;
-                }
             });
         }
         func.resolved_refs = cache;
@@ -248,6 +244,26 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Verify Pass-2 re-parsed module bindings align 1-to-1 with Pass-1's resolved
+/// module table before trusting cached `ModuleLocal` / `ImportMeta` slots on
+/// the module root. Any index or identity divergence (e.g. a skipped child
+/// registering `<import.meta>` before a later top-level binding in Pass 1)
+/// conservatively disables reuse for the module root so Pass 2 falls back to
+/// the authoritative full resolver.
+fn module_bindings_aligned(resolved_mod: &module::IrModule, parsed_mod: &module::IrModule) -> bool {
+    resolved_mod.bindings.len() == parsed_mod.bindings.len()
+        && resolved_mod
+            .bindings
+            .iter()
+            .zip(&parsed_mod.bindings)
+            .all(|(r, p)| {
+                r.name == p.name
+                    && r.is_import_meta == p.is_import_meta
+                    && r.import == p.import
+                    && r.declaration.is_some() == p.declaration.is_some()
+            })
 }
 
 /// Resolve, hoist, expand scopes, fold constant branches, validate QuickJS
@@ -278,6 +294,13 @@ pub(super) fn resolve_single_function_hir(
         },
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    enum DiffCheck {
+        Ident { op_index: u32, cached: HirOp },
+        ImportMeta { cached: HirOp },
+    }
+
     // Take the compact Pass-1 cache off the skeleton up front so it is always
     // dropped on completion OR error.
     let cache = tree.functions[func_id]
@@ -285,19 +308,35 @@ pub(super) fn resolve_single_function_hir(
         .map(|skel| std::mem::take(&mut skel.resolved_refs))
         .unwrap_or_default();
     #[cfg(test)]
-    let cache_bytes = cache.heap_bytes() as u64;
+    if cache.is_active() {
+        reuse::stats::update(|s| s.caches_consumed_by_pass2 += 1);
+    }
 
-    let cache_valid = cache.matches_function(&hir_fn);
+    let module_aligned = if matches!(hir_fn.kind, FunctionKind::Module) {
+        match (tree.module.as_ref(), parsed_module) {
+            (Some(resolved_mod), Some(parsed_mod)) => {
+                module_bindings_aligned(resolved_mod, parsed_mod)
+            }
+            _ => false,
+        }
+    } else {
+        true
+    };
+    let cache_valid = module_aligned && cache.matches_function(&hir_fn);
     let has_param_scope = hir_fn.parameter_scope.is_some();
     let mut unresolved = Vec::new();
     #[cfg(test)]
-    let mut diff_checks: Vec<(BlockId, usize, u32, HirOp)> = Vec::new();
+    let mut diff_checks: Vec<DiffCheck> = Vec::new();
     #[cfg(test)]
     let diff_verify = reuse::stats::is_diff_verify();
 
     {
         let cold_idents = &hir_fn.cold.unresolved_idents;
         let scopes = &hir_fn.scopes;
+        let param_len = hir_fn.parameters.len();
+        let local_len = hir_fn.locals.len();
+        let closure_vars = &hir_fn.closure_variables;
+        let hir_kind = hir_fn.kind;
         for (bi, block) in hir_fn.blocks.iter_mut().enumerate() {
             let bb = BlockId(bi as u32);
             for (ii, insn) in block.ops.iter_mut().enumerate() {
@@ -309,6 +348,12 @@ pub(super) fn resolve_single_function_hir(
                         let is_param = has_param_scope && is_parameter_scope(scopes, entry.scope);
                         if cache_valid && !is_param && can_cache_ident_access(entry.access) {
                             if let Some(target) = cache.lookup_ident(entry.scope, entry.name)
+                                && target_valid_for_function(
+                                    target,
+                                    param_len,
+                                    local_len,
+                                    closure_vars,
+                                )
                                 && let Some(op) = materialize_ident_op(
                                     target,
                                     entry.access,
@@ -320,7 +365,10 @@ pub(super) fn resolve_single_function_hir(
                                 {
                                     reuse::stats::record_hit_source(target);
                                     if diff_verify {
-                                        diff_checks.push((bb, ii, op_index, op));
+                                        diff_checks.push(DiffCheck::Ident {
+                                            op_index,
+                                            cached: op,
+                                        });
                                     }
                                 }
                                 insn.op = op;
@@ -329,6 +377,7 @@ pub(super) fn resolve_single_function_hir(
                             #[cfg(test)]
                             reuse::stats::record_fallback_reason(
                                 cache_valid,
+                                module_aligned,
                                 is_param,
                                 entry.access,
                                 cache.lookup_ident(entry.scope, entry.name),
@@ -338,6 +387,7 @@ pub(super) fn resolve_single_function_hir(
                             #[cfg(test)]
                             reuse::stats::record_fallback_reason(
                                 cache_valid,
+                                module_aligned,
                                 is_param,
                                 entry.access,
                                 None,
@@ -353,9 +403,17 @@ pub(super) fn resolve_single_function_hir(
                     HirOp::ImportMeta { .. } => {
                         #[cfg(test)]
                         reuse::stats::update(|s| s.pass2_import_meta_total += 1);
-                        if cache_valid && let Some(op) = cache.resolve_import_meta() {
+                        if cache_valid
+                            && let Some(op) =
+                                cache.resolve_import_meta_checked(hir_kind, closure_vars)
+                        {
                             #[cfg(test)]
-                            reuse::stats::update(|s| s.pass2_import_meta_reused += 1);
+                            {
+                                reuse::stats::update(|s| s.pass2_import_meta_reused += 1);
+                                if diff_verify {
+                                    diff_checks.push(DiffCheck::ImportMeta { cached: op });
+                                }
+                            }
                             insn.op = op;
                             continue;
                         }
@@ -383,10 +441,6 @@ pub(super) fn resolve_single_function_hir(
 
     // Release the compact Pass-1 cache immediately before fallback/hoists/scope expansion.
     drop(cache);
-    #[cfg(test)]
-    reuse::stats::update(|s| {
-        s.live_cache_bytes = s.live_cache_bytes.saturating_sub(cache_bytes);
-    });
 
     #[cfg(test)]
     let need_tree_swap = !unresolved.is_empty() || !diff_checks.is_empty();
@@ -397,33 +451,52 @@ pub(super) fn resolve_single_function_hir(
         let saved_skeleton = tree.functions[func_id].replace(hir_fn);
         let resolve_res: Result<(), Error> = (|| {
             #[cfg(test)]
-            for (_, _, op_index, cached_op) in diff_checks {
-                let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
-                let span = tree.func(func_id).cold.span(entry.span);
-                let full_op = resolve_identifier(
-                    tree,
-                    func_id,
-                    entry.scope,
-                    entry.name,
-                    span,
-                    entry.access,
-                    entry.val,
-                    entry.env,
-                )?;
-                reuse::stats::update(|s| {
-                    s.diff_checked += 1;
-                    if full_op != cached_op {
-                        s.diff_mismatches += 1;
+            for check in diff_checks {
+                match check {
+                    DiffCheck::Ident { op_index, cached } => {
+                        let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
+                        let span = tree.func(func_id).cold.span(entry.span);
+                        let full_op = resolve_identifier(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
+                            span,
+                            entry.access,
+                            entry.val,
+                            entry.env,
+                        )?;
+                        reuse::stats::update(|s| {
+                            s.diff_checked += 1;
+                            if full_op != cached {
+                                s.diff_mismatches += 1;
+                            }
+                        });
+                        if full_op != cached {
+                            return Err(Error::internal(format!(
+                                "resolution reuse mismatch for {:?} (access {:?}): cached {:?} != full {:?}",
+                                tree.names.name(entry.name),
+                                entry.access,
+                                cached,
+                                full_op
+                            )));
+                        }
                     }
-                });
-                if full_op != cached_op {
-                    return Err(Error::internal(format!(
-                        "resolution reuse mismatch for {:?} (access {:?}): cached {:?} != full {:?}",
-                        tree.names.name(entry.name),
-                        entry.access,
-                        cached_op,
-                        full_op
-                    )));
+                    DiffCheck::ImportMeta { cached } => {
+                        let full_op = resolve_import_meta(tree, func_id)?;
+                        reuse::stats::update(|s| {
+                            s.diff_import_meta_checked += 1;
+                            if full_op != cached {
+                                s.diff_import_meta_mismatches += 1;
+                            }
+                        });
+                        if full_op != cached {
+                            return Err(Error::internal(format!(
+                                "import.meta reuse mismatch: cached {:?} != full {:?}",
+                                cached, full_op
+                            )));
+                        }
+                    }
                 }
             }
             for slot in unresolved {

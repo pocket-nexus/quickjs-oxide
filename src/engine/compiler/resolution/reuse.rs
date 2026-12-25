@@ -14,7 +14,9 @@ use std::hash::{Hash, Hasher};
 
 use oxide_core::FxHasher;
 
-use crate::engine::compiler::hir::{HirFunction, HirOp, IdentAccess, VReg};
+use crate::engine::compiler::hir::{
+    ClosureSource, FunctionKind, HirFunction, HirOp, IdentAccess, VReg,
+};
 use crate::engine::compiler::model::bindings::BindingKind;
 use crate::engine::compiler::model::scope::{IrScope, ScopeId, ScopeKind};
 use crate::engine::compiler::names::NameId;
@@ -222,15 +224,20 @@ pub(in crate::engine::compiler) struct ResolvedIdentEntry {
 /// [`HirFunction`] and consumed/dropped by Pass-2 `resolve_single_function_hir`.
 ///
 /// Packs `scope_count` (29 bits) + flags (3 bits) into one `u32` so the entire
-/// struct is 24 bytes with zero padding and at most one heap allocation (zero
-/// allocation when empty), retaining no `VReg`s or `SummaryRef`s.
+/// struct is 24 bytes in non-test builds with zero padding and at most one heap
+/// allocation (zero allocation when empty), retaining no `VReg`s or `SummaryRef`s.
 #[derive(Debug)]
 pub(in crate::engine::compiler) struct ResolvedRefCache {
     entries: Box<[ResolvedIdentEntry]>,
     scope_and_flags: u32,
     closure_count: u16,
     import_meta_slot: u16,
+    #[cfg(test)]
+    live_guard: stats::CacheLiveGuard,
 }
+
+#[cfg(not(test))]
+const _: () = assert!(size_of::<ResolvedRefCache>() == 24);
 
 impl Default for ResolvedRefCache {
     #[inline]
@@ -247,6 +254,8 @@ impl ResolvedRefCache {
             scope_and_flags: 0,
             closure_count: 0,
             import_meta_slot: NO_IMPORT_META,
+            #[cfg(test)]
+            live_guard: stats::CacheLiveGuard::default(),
         }
     }
 
@@ -256,6 +265,10 @@ impl ResolvedRefCache {
         self.scope_and_flags = 0;
         self.closure_count = 0;
         self.import_meta_slot = NO_IMPORT_META;
+        #[cfg(test)]
+        {
+            self.live_guard = stats::CacheLiveGuard::default();
+        }
     }
 
     #[inline]
@@ -324,14 +337,25 @@ impl ResolvedRefCache {
     }
 
     #[inline]
-    pub(super) fn resolve_import_meta(&self) -> Option<HirOp> {
+    pub(super) fn resolve_import_meta_checked(
+        &self,
+        kind: FunctionKind,
+        closure_variables: &[crate::engine::compiler::hir::ClosureVariable],
+    ) -> Option<HirOp> {
         if self.import_meta_slot == NO_IMPORT_META {
             return None;
         }
-        Some(HirOp::GetCapture {
-            slot: self.import_meta_slot,
-            check: true,
-        })
+        let slot = self.import_meta_slot;
+        let desc = closure_variables.get(usize::from(slot))?;
+        let valid_source = if matches!(kind, FunctionKind::Module) {
+            desc.source == ClosureSource::ModuleImportMeta
+        } else {
+            matches!(desc.source, ClosureSource::ParentClosure(_))
+        };
+        if !valid_source || !desc.is_lexical || !desc.is_const {
+            return None;
+        }
+        Some(HirOp::GetCapture { slot, check: true })
     }
 }
 
@@ -517,7 +541,7 @@ impl ReuseBuilder {
         if has_direct_eval_chain {
             scope_and_flags |= FLAG_HAS_DIRECT_EVAL_CHAIN;
         }
-        let entries = if self.hash_len == 0 {
+        let entries: Box<[ResolvedIdentEntry]> = if self.hash_len == 0 {
             if self.linear.is_empty() && self.import_meta_slot == NO_IMPORT_META {
                 return ResolvedRefCache::empty();
             }
@@ -526,11 +550,16 @@ impl ReuseBuilder {
             scope_and_flags |= FLAG_IS_HASH_TABLE;
             self.hash_slots[..self.hash_len].into()
         };
+        #[cfg(test)]
+        let live_guard =
+            stats::CacheLiveGuard::new(entries.len() * size_of::<ResolvedIdentEntry>());
         ResolvedRefCache {
             entries,
             scope_and_flags,
             closure_count,
             import_meta_slot: self.import_meta_slot,
+            #[cfg(test)]
+            live_guard,
         }
     }
 }
@@ -559,6 +588,35 @@ pub(super) fn is_parameter_scope(scopes: &[IrScope], scope: ScopeId) -> bool {
     scopes
         .get(scope.index())
         .is_none_or(|s| s.kind == ScopeKind::Parameter || s.is_parameter_initializer)
+}
+
+/// Validate that a cached target's slot/index and storage class are structurally
+/// compatible with the materialized Pass-2 `HirFunction`.
+#[inline(always)]
+pub(super) fn target_valid_for_function(
+    target: ResolvedIdentTarget,
+    param_len: usize,
+    local_len: usize,
+    closure_variables: &[crate::engine::compiler::hir::ClosureVariable],
+) -> bool {
+    let idx = usize::from(target.index());
+    match target.source() {
+        TargetSource::Arg => idx < param_len,
+        TargetSource::Local | TargetSource::PseudoLocal => idx < local_len,
+        TargetSource::ModuleLocal => closure_variables.get(idx).is_some_and(|cv| {
+            matches!(
+                cv.source,
+                ClosureSource::ModuleDeclaration
+                    | ClosureSource::ModuleImport
+                    | ClosureSource::ModuleImportCollision
+                    | ClosureSource::ModuleImportMeta
+            )
+        }),
+        TargetSource::Capture
+        | TargetSource::GlobalDecl
+        | TargetSource::Global
+        | TargetSource::PseudoCapture => idx < closure_variables.len(),
+    }
 }
 
 /// Pure, allocation-free materialization of a Pass-2 `HirOp` from a cached
@@ -816,11 +874,17 @@ pub(crate) mod stats {
         pub(crate) fb_parameter_scope: u64,
         pub(crate) fb_const_write: u64,
         pub(crate) fb_eval_put_ref: u64,
+        pub(crate) fb_module_unaligned: u64,
         pub(crate) fb_cache_mismatch: u64,
         pub(crate) fb_unseen_in_pass1: u64,
         pub(crate) fb_other_access: u64,
 
-        // Memory bytes (entries slice)
+        // Real Drop-tracked live cache count & entry-slice heap bytes
+        pub(crate) caches_created: u64,
+        pub(crate) caches_consumed_by_pass2: u64,
+        pub(crate) caches_dropped: u64,
+        pub(crate) live_caches: u64,
+        pub(crate) peak_live_caches: u64,
         pub(crate) total_cache_bytes: u64,
         pub(crate) live_cache_bytes: u64,
         pub(crate) peak_live_cache_bytes: u64,
@@ -830,6 +894,60 @@ pub(crate) mod stats {
         // Differential verification mismatches (must be 0)
         pub(crate) diff_checked: u64,
         pub(crate) diff_mismatches: u64,
+        pub(crate) diff_import_meta_checked: u64,
+        pub(crate) diff_import_meta_mismatches: u64,
+    }
+
+    /// Test-only RAII guard owned by [`super::ResolvedRefCache`] whose `Drop`
+    /// impl updates live cache count and live entry-slice bytes on every exit
+    /// path (normal consumption, clear, or unwinding / early error).
+    #[derive(Debug, Default)]
+    pub(super) struct CacheLiveGuard {
+        tracked: bool,
+        bytes: usize,
+    }
+
+    impl CacheLiveGuard {
+        pub(super) fn new(bytes: usize) -> Self {
+            if ACTIVE.get() {
+                update(|s| {
+                    s.caches_created += 1;
+                    s.live_caches += 1;
+                    s.live_cache_bytes += bytes as u64;
+                    if s.live_caches > s.peak_live_caches {
+                        s.peak_live_caches = s.live_caches;
+                    }
+                    if s.live_cache_bytes > s.peak_live_cache_bytes {
+                        s.peak_live_cache_bytes = s.live_cache_bytes;
+                    }
+                });
+                Self {
+                    tracked: true,
+                    bytes,
+                }
+            } else {
+                Self {
+                    tracked: false,
+                    bytes: 0,
+                }
+            }
+        }
+    }
+
+    impl Drop for CacheLiveGuard {
+        fn drop(&mut self) {
+            if self.tracked {
+                self.tracked = false;
+                let bytes = self.bytes as u64;
+                if ACTIVE.get() {
+                    update(|s| {
+                        s.caches_dropped += 1;
+                        s.live_caches = s.live_caches.saturating_sub(1);
+                        s.live_cache_bytes = s.live_cache_bytes.saturating_sub(bytes);
+                    });
+                }
+            }
+        }
     }
 
     thread_local! {
@@ -865,9 +983,15 @@ pub(crate) mod stats {
             fb_parameter_scope: 0,
             fb_const_write: 0,
             fb_eval_put_ref: 0,
+            fb_module_unaligned: 0,
             fb_cache_mismatch: 0,
             fb_unseen_in_pass1: 0,
             fb_other_access: 0,
+            caches_created: 0,
+            caches_consumed_by_pass2: 0,
+            caches_dropped: 0,
+            live_caches: 0,
+            peak_live_caches: 0,
             total_cache_bytes: 0,
             live_cache_bytes: 0,
             peak_live_cache_bytes: 0,
@@ -875,6 +999,8 @@ pub(crate) mod stats {
             peak_summary_ref_bytes: 0,
             diff_checked: 0,
             diff_mismatches: 0,
+            diff_import_meta_checked: 0,
+            diff_import_meta_mismatches: 0,
         }) };
     }
 
@@ -936,6 +1062,7 @@ pub(crate) mod stats {
     #[inline]
     pub(in crate::engine::compiler::resolution) fn record_fallback_reason(
         cache_valid: bool,
+        module_aligned: bool,
         is_param: bool,
         access: IdentAccess,
         target: Option<ResolvedIdentTarget>,
@@ -943,7 +1070,9 @@ pub(crate) mod stats {
     ) {
         update(|s| {
             s.pass2_ident_fallback += 1;
-            if access == IdentAccess::AnnexBPut {
+            if !module_aligned {
+                s.fb_module_unaligned += 1;
+            } else if access == IdentAccess::AnnexBPut {
                 s.fb_annex_b += 1;
             } else if access == IdentAccess::Delete {
                 s.fb_delete += 1;
@@ -987,7 +1116,12 @@ mod tests {
     fn compact_entry_and_target_sizes() {
         assert_eq!(size_of::<ResolvedIdentTarget>(), 4);
         assert_eq!(size_of::<ResolvedIdentEntry>(), 12);
-        assert_eq!(size_of::<ResolvedRefCache>(), 24);
+        // Non-test build enforces exact 24 bytes via compile-time const assert;
+        // test build adds `CacheLiveGuard` for Drop-based release verification.
+        assert_eq!(
+            size_of::<ResolvedRefCache>() - size_of::<stats::CacheLiveGuard>(),
+            24
+        );
     }
 
     #[test]
