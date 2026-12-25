@@ -7,6 +7,11 @@
 //!   spill slot), so the callee's frame window starting at `call_base` never clobbers
 //!   any caller value.
 
+mod events;
+#[cfg(test)]
+mod tests;
+
+use self::events::{EndMinHeap, LiveSet, NarrowLiveSet, WideLiveSet, assign_slots};
 use super::opt::LoweringPlan;
 use crate::engine::compiler::hir::{
     BlockId, HirFunction, HirOp, HirRegionKind, HirTerminator, IterVar, ParentCaptureSummary,
@@ -669,7 +674,7 @@ pub(super) fn allocate(
     // Identify `CallMethod` callees whose receiver is a pure/direct local/arg/this
     // so linear scan places the callee at `active_top + 1` (leaving `active_top`
     // open for the receiver in the CallMethod window, eliminating an extra `Mov`!).
-    let mut is_method_callee = vec![false; nv];
+    let mut is_method_callee: Vec<bool> = Vec::new();
     for &bb in rpo {
         for (ii, insn) in function.blocks[bb.index()].ops.iter().enumerate() {
             if plan.is_skipped(bb, ii) {
@@ -683,6 +688,9 @@ pub(super) fn allocate(
                     && needs_slot[callee.index()]
                     && plan.use_count[callee.index()] == 1
                 {
+                    if is_method_callee.is_empty() {
+                        is_method_callee.resize(nv, false);
+                    }
                     is_method_callee[callee.index()] = true;
                 }
             }
@@ -729,78 +737,135 @@ pub(super) fn allocate(
         intervals.sort_unstable_by_key(|&(s, e, v)| (s, e, v));
     }
 
-    // Classic linear scan assigning lowest free temp slot `0, 1, 2, ...`.
-    // Slots 0..64 use a single `u64` bitmask (`trailing_zeros`) for O(1) lookup.
+    // Event-driven linear scan assigning lowest free temp slot `0, 1, 2, ...`.
+    // Retires intervals via `EndMinHeap` and tracks active/free slots with an
+    // inline `u64` fast path that promotes lazily to a 3-level bitmap above 64.
     let mut vreg_slot = vec![NO_LOC; nv];
-    let mut active: Vec<(u32, u32)> = Vec::with_capacity(16);
-    let mut free_mask: u64 = 0;
-    let mut free_overflow: Vec<u32> = Vec::new();
-    let mut num_temps = 0u32;
-
-    for &(start, end, v_u32) in &intervals {
-        let v = v_u32 as usize;
-        let mut i = 0;
-        while i < active.len() {
-            if active[i].0 <= start {
-                let (_, slot) = active.swap_remove(i);
-                if slot < 64 {
-                    free_mask |= 1u64 << slot;
-                } else {
-                    free_overflow.push(slot);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        let min_slot = if is_method_callee[v] {
-            let active_top = active.iter().map(|&(_, s)| s + 1).max().unwrap_or(0);
-            active_top + 1
-        } else {
-            0
-        };
-        let slot = if min_slot < 64 && (free_mask & (!0u64 << min_slot)) != 0 {
-            let avail = free_mask & (!0u64 << min_slot);
-            let s = avail.trailing_zeros();
-            free_mask &= !(1u64 << s);
-            s
-        } else if let Some((pos_i, _)) = free_overflow
-            .iter()
-            .enumerate()
-            .filter(|&(_, &s)| s >= min_slot)
-            .min_by_key(|&(_, &s)| s)
-        {
-            free_overflow.swap_remove(pos_i)
-        } else {
-            while num_temps < min_slot {
-                if num_temps < 64 {
-                    free_mask |= 1u64 << num_temps;
-                } else {
-                    free_overflow.push(num_temps);
-                }
-                num_temps += 1;
-            }
-            let s = num_temps;
-            num_temps += 1;
-            s
-        };
-        vreg_slot[v] = slot;
-        active.push((end, slot));
-    }
+    let mut ends = EndMinHeap::new();
+    let num_temps = assign_slots(&intervals, &is_method_callee, &mut vreg_slot, &mut ends);
     drop(is_method_callee);
-    drop(active);
-    drop(free_overflow);
 
-    // Sweep sorted `intervals` once with a single cursor (zero `starts_at` Vec<Vec>!)
-    // to compute `op_live_top`, `op_scratch_base`, `max_call_rel_top`, and `max_call_argc`.
+    // Sweep sorted `intervals` once with a single cursor and incremental live-slot
+    // top tracking to compute `op_live_top`, `op_scratch_base`, `max_call_rel_top`,
+    // `max_call_argc`, and `max_scratch_top`.
     let mut op_live_top = vec![0u32; total_ops];
     let mut op_scratch_base = vec![0u32; total_ops];
+    ends.clear();
+    let (max_call_rel_top, max_call_argc, max_scratch_top) = if num_temps <= 64 {
+        let mut live = NarrowLiveSet::new();
+        sweep_live_tops(
+            function,
+            rpo,
+            plan,
+            has_concat,
+            has_bypass,
+            &block_start_pos,
+            &block_end_pos,
+            &block_op_base,
+            &intervals,
+            &vreg_slot,
+            &mut ends,
+            &mut live,
+            &mut op_live_top,
+            &mut op_scratch_base,
+        )
+    } else {
+        let mut live = WideLiveSet::new(num_temps);
+        sweep_live_tops(
+            function,
+            rpo,
+            plan,
+            has_concat,
+            has_bypass,
+            &block_start_pos,
+            &block_end_pos,
+            &block_op_base,
+            &intervals,
+            &vreg_slot,
+            &mut ends,
+            &mut live,
+            &mut op_live_top,
+            &mut op_scratch_base,
+        )
+    };
+    drop(ends);
+
+    // Account for catch handler unused-exception slot if any catch region exists.
+    let catch_extra = u32::from(
+        function
+            .regions
+            .iter()
+            .any(|r| matches!(r.kind, HirRegionKind::Catch { .. })),
+    );
+    let need_unspilled = (num_temps + catch_extra)
+        .max(max_call_rel_top)
+        .max(max_scratch_top);
+    let layout = if let Some(prefix) = fast_prefix {
+        prefix.finalize_fast_prefix(num_temps + 1, need_unspilled, max_call_argc)?
+    } else {
+        FrameLayout::resolve(spec, num_temps + 1, need_unspilled, max_call_argc)?
+    };
+    let final_temps = if !layout.temps_spilled() {
+        num_temps.max(max_call_rel_top)
+    } else {
+        num_temps
+    };
+
+    Ok(Allocation {
+        layout,
+        vreg_slot,
+        num_temps: final_temps,
+        op_live_top,
+        op_scratch_base,
+        block_op_base,
+    })
+}
+
+#[inline(always)]
+fn advance_live_at<L: LiveSet>(
+    pos: u32,
+    intervals: &[(u32, u32, u32)],
+    iv_cursor: &mut usize,
+    vreg_slot: &[u32],
+    ends: &mut EndMinHeap,
+    live: &mut L,
+) {
+    while let Some(expired_slot) = ends.pop_if_le(pos) {
+        live.remove(expired_slot);
+    }
+    let n_iv = intervals.len();
+    while *iv_cursor < n_iv && intervals[*iv_cursor].0 <= pos {
+        let (_, e, v) = intervals[*iv_cursor];
+        *iv_cursor += 1;
+        if e > pos {
+            let slot = vreg_slot[v as usize];
+            live.insert(slot);
+            ends.push(e, slot);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_live_tops<L: LiveSet>(
+    function: &HirFunction,
+    rpo: &[BlockId],
+    plan: &LoweringPlan,
+    has_concat: bool,
+    has_bypass: bool,
+    block_start_pos: &[u32],
+    block_end_pos: &[u32],
+    block_op_base: &[usize],
+    intervals: &[(u32, u32, u32)],
+    vreg_slot: &[u32],
+    ends: &mut EndMinHeap,
+    live: &mut L,
+    op_live_top: &mut [u32],
+    op_scratch_base: &mut [u32],
+) -> (u32, u32, u32) {
     let mut max_call_rel_top = 0u32;
     let mut max_call_argc = 0u32;
     let mut max_scratch_top = 0u32;
-
-    let mut live_after: Vec<(u32, u32)> = Vec::new();
     let mut iv_cursor = 0usize;
-    let n_iv = intervals.len();
 
     for &bb in rpo {
         let bi = bb.index();
@@ -809,30 +874,13 @@ pub(super) fn allocate(
         let ops = &function.blocks[bi].ops;
 
         // Advance through block entry position `b_start`.
-        live_after.retain(|&(e, _)| e > b_start);
-        while iv_cursor < n_iv && intervals[iv_cursor].0 <= b_start {
-            let (_, e, v) = intervals[iv_cursor];
-            iv_cursor += 1;
-            if e > b_start {
-                live_after.push((e, vreg_slot[v as usize]));
-            }
-        }
+        advance_live_at(b_start, intervals, &mut iv_cursor, vreg_slot, ends, live);
 
         for (ii, insn) in ops.iter().enumerate() {
             let p = b_start + 1 + (ii as u32);
-            let mut before_top = 0u32;
-            for &(_, slot) in &live_after {
-                before_top = before_top.max(slot + 1);
-            }
+            let before_top = live.top();
 
-            live_after.retain(|&(e, _)| e > p);
-            while iv_cursor < n_iv && intervals[iv_cursor].0 <= p {
-                let (_, e, v) = intervals[iv_cursor];
-                iv_cursor += 1;
-                if e > p {
-                    live_after.push((e, vreg_slot[v as usize]));
-                }
-            }
+            advance_live_at(p, intervals, &mut iv_cursor, vreg_slot, ends, live);
 
             let dst_slot = if insn.dst.is_some() {
                 vreg_slot[insn.dst.index()]
@@ -844,12 +892,7 @@ pub(super) fn allocate(
                 .extra_dst(&function.cold)
                 .map_or(NO_LOC, |v| vreg_slot[v.index()]);
 
-            let mut top = 0u32;
-            for &(_, slot) in &live_after {
-                if slot != dst_slot && slot != extra_slot {
-                    top = top.max(slot + 1);
-                }
-            }
+            let top = live.top_excluding(dst_slot, extra_slot);
             op_live_top[op_base + ii] = top;
             op_scratch_base[op_base + ii] = top.max(before_top);
 
@@ -914,43 +957,8 @@ pub(super) fn allocate(
 
         // Advance through block end position.
         let b_end = block_end_pos[bi];
-        live_after.retain(|&(e, _)| e > b_end);
-        while iv_cursor < n_iv && intervals[iv_cursor].0 <= b_end {
-            let (_, e, v) = intervals[iv_cursor];
-            iv_cursor += 1;
-            if e > b_end {
-                live_after.push((e, vreg_slot[v as usize]));
-            }
-        }
+        advance_live_at(b_end, intervals, &mut iv_cursor, vreg_slot, ends, live);
     }
 
-    // Account for catch handler unused-exception slot if any catch region exists.
-    let catch_extra = u32::from(
-        function
-            .regions
-            .iter()
-            .any(|r| matches!(r.kind, HirRegionKind::Catch { .. })),
-    );
-    let need_unspilled = (num_temps + catch_extra)
-        .max(max_call_rel_top)
-        .max(max_scratch_top);
-    let layout = if let Some(prefix) = fast_prefix {
-        prefix.finalize_fast_prefix(num_temps + 1, need_unspilled, max_call_argc)?
-    } else {
-        FrameLayout::resolve(spec, num_temps + 1, need_unspilled, max_call_argc)?
-    };
-    let final_temps = if !layout.temps_spilled() {
-        num_temps.max(max_call_rel_top)
-    } else {
-        num_temps
-    };
-
-    Ok(Allocation {
-        layout,
-        vreg_slot,
-        num_temps: final_temps,
-        op_live_top,
-        op_scratch_base,
-        block_op_base,
-    })
+    (max_call_rel_top, max_call_argc, max_scratch_top)
 }
