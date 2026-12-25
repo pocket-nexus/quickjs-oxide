@@ -1,6 +1,17 @@
 //! Resolve lexical names, declaration hoists, scope lifecycles, and closure
 //! captures directly on Register HIR ([`HirTree`] / [`HirFunction`]).
 
+mod reuse;
+
+pub(in crate::engine::compiler) use reuse::ResolvedRefCache;
+#[cfg(test)]
+pub(crate) use reuse::stats as reuse_stats;
+
+use reuse::{
+    CompactBindingKind, ResolvedIdentTarget, ReuseBuilder, can_cache_ident_access,
+    is_parameter_scope, materialize_ident_op, target_valid_for_function,
+};
+
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::hir::{
     BlockId, ClosureKey, ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName,
@@ -88,15 +99,48 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
     seed_module_bindings(tree)?;
     module::resolve_module_exports(tree)?;
 
-    for function_id in function_resolution_order(tree)? {
-        let refs = {
-            let outline = tree
-                .func_mut(function_id)
+    let order = function_resolution_order(tree)?;
+    let mut has_eval_chain = vec![false; tree.functions.len()];
+    for (id, slot) in tree.functions.iter().enumerate() {
+        if let Some(func) = slot.as_deref() {
+            let parent_eval = func.parent.is_some_and(|p| has_eval_chain[p.function]);
+            has_eval_chain[id] = func.has_direct_eval || parent_eval;
+        }
+    }
+
+    #[cfg(test)]
+    {
+        if reuse::stats::is_active() {
+            let mut sum_bytes: u64 = 0;
+            for slot in &tree.functions {
+                if let Some(func) = slot.as_deref()
+                    && let Some(outline) = func.outline.as_deref()
+                {
+                    sum_bytes += (outline.summary_refs.len() * size_of::<SummaryRef>()) as u64;
+                }
+            }
+            reuse::stats::update(|s| {
+                s.total_summary_ref_bytes += sum_bytes;
+                if sum_bytes > s.peak_summary_ref_bytes {
+                    s.peak_summary_ref_bytes = sum_bytes;
+                }
+            });
+        }
+    }
+
+    let mut builder = ReuseBuilder::new();
+    for function_id in order {
+        builder.reset();
+        let (refs, has_param_scope) = {
+            let func = tree.func_mut(function_id);
+            let has_param_scope = func.parameter_scope.is_some();
+            let outline = func
                 .outline
                 .as_deref_mut()
                 .ok_or_else(|| Error::internal("outline resolution missing FunctionOutline"))?;
-            std::mem::take(&mut outline.summary_refs)
+            (std::mem::take(&mut outline.summary_refs), has_param_scope)
         };
+        let func_has_eval = has_eval_chain[function_id];
         for item in refs {
             match item {
                 SummaryRef::Ident {
@@ -105,7 +149,22 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
                     span,
                     access,
                 } => {
-                    let _ = resolve_identifier(
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_ident_total += 1);
+                    let cacheable = can_cache_ident_access(access)
+                        && (!has_param_scope
+                            || !is_parameter_scope(&tree.func(function_id).scopes, scope));
+                    if cacheable
+                        && let Some(target) = builder.lookup(scope, name)
+                        && materialize_ident_op(target, access, VReg::NONE, func_has_eval).is_some()
+                    {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass1_ident_reused += 1);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_ident_full += 1);
+                    let (_, target) = resolve_identifier_with_target(
                         tree,
                         function_id,
                         scope,
@@ -115,15 +174,30 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
                         VReg::NONE,
                         VReg::NONE,
                     )?;
+                    if cacheable && let Some(target) = target {
+                        builder.insert(scope, name, target);
+                    }
                 }
                 SummaryRef::ImportMeta => {
-                    let _ = resolve_import_meta(tree, function_id)?;
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_import_meta_total += 1);
+                    if builder.import_meta_slot().is_some() {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass1_import_meta_reused += 1);
+                        continue;
+                    }
+                    let op = resolve_import_meta(tree, function_id)?;
+                    if let HirOp::GetCapture { slot, check: true } = op {
+                        builder.set_import_meta_slot(slot);
+                    }
                 }
                 SummaryRef::Private {
                     scope,
                     name,
                     access,
                 } => {
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_private_total += 1);
                     let _ = private_reference::resolve_private_field_operation(
                         tree,
                         function_id,
@@ -136,6 +210,29 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
                 }
             }
         }
+        let func = tree.func_mut(function_id);
+        let cache = builder.finish(
+            func.scopes.len(),
+            func.closure_variables.len(),
+            func_has_eval,
+        );
+        #[cfg(test)]
+        if reuse::stats::is_active() {
+            let bytes = cache.heap_bytes() as u64;
+            let active = cache.is_active();
+            let hash_mode = cache.is_hash_table();
+            reuse::stats::update(|s| {
+                s.functions_total += 1;
+                if active {
+                    s.functions_with_cache += 1;
+                }
+                if hash_mode {
+                    s.functions_hash_mode += 1;
+                }
+                s.total_cache_bytes += bytes;
+            });
+        }
+        func.resolved_refs = cache;
     }
 
     for slot in &mut tree.functions {
@@ -149,13 +246,33 @@ pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
     Ok(())
 }
 
+/// Verify Pass-2 re-parsed module bindings align 1-to-1 with Pass-1's resolved
+/// module table before trusting cached `ModuleLocal` / `ImportMeta` slots on
+/// the module root. Any index or identity divergence (e.g. a skipped child
+/// registering `<import.meta>` before a later top-level binding in Pass 1)
+/// conservatively disables reuse for the module root so Pass 2 falls back to
+/// the authoritative full resolver.
+fn module_bindings_aligned(resolved_mod: &module::IrModule, parsed_mod: &module::IrModule) -> bool {
+    resolved_mod.bindings.len() == parsed_mod.bindings.len()
+        && resolved_mod
+            .bindings
+            .iter()
+            .zip(&parsed_mod.bindings)
+            .all(|(r, p)| {
+                r.name == p.name
+                    && r.is_import_meta == p.is_import_meta
+                    && r.import == p.import
+                    && r.declaration.is_some() == p.declaration.is_some()
+            })
+}
+
 /// Resolve, hoist, expand scopes, fold constant branches, validate QuickJS
 /// logical stack depth, and verify ONE materialized [`HirFunction`] at a time
 /// using ancestor skeletons in `tree`.
 pub(super) fn resolve_single_function_hir(
     tree: &mut HirTree,
     func_id: FunctionId,
-    hir_fn: Box<HirFunction>,
+    mut hir_fn: Box<HirFunction>,
     parsed_module: Option<&module::IrModule>,
     captured_locals: &[bool],
 ) -> Result<Box<HirFunction>, Error> {
@@ -177,88 +294,268 @@ pub(super) fn resolve_single_function_hir(
         },
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    enum DiffCheck {
+        Ident { op_index: u32, cached: HirOp },
+        ImportMeta { cached: HirOp },
+    }
+
+    // Take the compact Pass-1 cache off the skeleton up front so it is always
+    // dropped on completion OR error.
+    let cache = tree.functions[func_id]
+        .as_deref_mut()
+        .map(|skel| std::mem::take(&mut skel.resolved_refs))
+        .unwrap_or_default();
+    #[cfg(test)]
+    if cache.is_active() {
+        reuse::stats::update(|s| s.caches_consumed_by_pass2 += 1);
+    }
+
+    let module_aligned = if matches!(hir_fn.kind, FunctionKind::Module) {
+        match (tree.module.as_ref(), parsed_module) {
+            (Some(resolved_mod), Some(parsed_mod)) => {
+                module_bindings_aligned(resolved_mod, parsed_mod)
+            }
+            _ => false,
+        }
+    } else {
+        true
+    };
+    let cache_valid = module_aligned && cache.matches_function(&hir_fn);
+    let has_param_scope = hir_fn.parameter_scope.is_some();
     let mut unresolved = Vec::new();
-    for (bi, block) in hir_fn.blocks.iter().enumerate() {
-        let bb = BlockId(bi as u32);
-        for (ii, insn) in block.ops.iter().enumerate() {
-            match insn.op {
-                HirOp::UnresolvedIdent(op_index) => unresolved.push(UnresolvedSlot::Ident {
-                    block: bb,
-                    insn: ii,
-                    op_index,
-                }),
-                HirOp::ImportMeta { .. } => unresolved.push(UnresolvedSlot::ImportMeta {
-                    block: bb,
-                    insn: ii,
-                }),
-                HirOp::UnresolvedPrivate(op_index) => unresolved.push(UnresolvedSlot::Private {
-                    block: bb,
-                    insn: ii,
-                    op_index,
-                }),
-                _ => {}
+    #[cfg(test)]
+    let mut diff_checks: Vec<DiffCheck> = Vec::new();
+    #[cfg(test)]
+    let diff_verify = reuse::stats::is_diff_verify();
+
+    {
+        let cold_idents = &hir_fn.cold.unresolved_idents;
+        let scopes = &hir_fn.scopes;
+        let param_len = hir_fn.parameters.len();
+        let local_len = hir_fn.locals.len();
+        let closure_vars = &hir_fn.closure_variables;
+        let hir_kind = hir_fn.kind;
+        for (bi, block) in hir_fn.blocks.iter_mut().enumerate() {
+            let bb = BlockId(bi as u32);
+            for (ii, insn) in block.ops.iter_mut().enumerate() {
+                match insn.op {
+                    HirOp::UnresolvedIdent(op_index) => {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_ident_total += 1);
+                        let entry = cold_idents[op_index as usize];
+                        let is_param = has_param_scope && is_parameter_scope(scopes, entry.scope);
+                        if cache_valid && !is_param && can_cache_ident_access(entry.access) {
+                            if let Some(target) = cache.lookup_ident(entry.scope, entry.name)
+                                && target_valid_for_function(
+                                    target,
+                                    param_len,
+                                    local_len,
+                                    closure_vars,
+                                )
+                                && let Some(op) = materialize_ident_op(
+                                    target,
+                                    entry.access,
+                                    entry.val,
+                                    cache.has_direct_eval_chain(),
+                                )
+                            {
+                                #[cfg(test)]
+                                {
+                                    reuse::stats::record_hit_source(target);
+                                    if diff_verify {
+                                        diff_checks.push(DiffCheck::Ident {
+                                            op_index,
+                                            cached: op,
+                                        });
+                                    }
+                                }
+                                insn.op = op;
+                                continue;
+                            }
+                            #[cfg(test)]
+                            reuse::stats::record_fallback_reason(
+                                cache_valid,
+                                module_aligned,
+                                is_param,
+                                entry.access,
+                                cache.lookup_ident(entry.scope, entry.name),
+                                cache.has_direct_eval_chain(),
+                            );
+                        } else {
+                            #[cfg(test)]
+                            reuse::stats::record_fallback_reason(
+                                cache_valid,
+                                module_aligned,
+                                is_param,
+                                entry.access,
+                                None,
+                                cache.has_direct_eval_chain(),
+                            );
+                        }
+                        unresolved.push(UnresolvedSlot::Ident {
+                            block: bb,
+                            insn: ii,
+                            op_index,
+                        });
+                    }
+                    HirOp::ImportMeta { .. } => {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_import_meta_total += 1);
+                        if cache_valid
+                            && let Some(op) =
+                                cache.resolve_import_meta_checked(hir_kind, closure_vars)
+                        {
+                            #[cfg(test)]
+                            {
+                                reuse::stats::update(|s| s.pass2_import_meta_reused += 1);
+                                if diff_verify {
+                                    diff_checks.push(DiffCheck::ImportMeta { cached: op });
+                                }
+                            }
+                            insn.op = op;
+                            continue;
+                        }
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_import_meta_fallback += 1);
+                        unresolved.push(UnresolvedSlot::ImportMeta {
+                            block: bb,
+                            insn: ii,
+                        });
+                    }
+                    HirOp::UnresolvedPrivate(op_index) => {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_private_total += 1);
+                        unresolved.push(UnresolvedSlot::Private {
+                            block: bb,
+                            insn: ii,
+                            op_index,
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
-    let saved_skeleton = tree.functions[func_id].replace(hir_fn);
-    let resolve_res: Result<(), Error> = (|| {
-        for slot in unresolved {
-            match slot {
-                UnresolvedSlot::Ident {
-                    block,
-                    insn,
-                    op_index,
-                } => {
-                    let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
-                    let span = tree.func(func_id).cold.span(entry.span);
-                    let op = resolve_identifier(
-                        tree,
-                        func_id,
-                        entry.scope,
-                        entry.name,
-                        span,
-                        entry.access,
-                        entry.val,
-                        entry.env,
-                    )?;
-                    tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
-                }
-                UnresolvedSlot::ImportMeta { block, insn } => {
-                    let op = resolve_import_meta(tree, func_id)?;
-                    tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
-                }
-                UnresolvedSlot::Private {
-                    block,
-                    insn,
-                    op_index,
-                } => {
-                    let entry = tree.func(func_id).cold.unresolved_privates[op_index as usize];
-                    let op = private_reference::resolve_private_field_operation(
-                        tree,
-                        func_id,
-                        entry.scope,
-                        entry.name,
-                        entry.access,
-                        entry.obj,
-                        entry.val,
-                    )?;
-                    tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+    // Release the compact Pass-1 cache immediately before fallback/hoists/scope expansion.
+    drop(cache);
+
+    #[cfg(test)]
+    let need_tree_swap = !unresolved.is_empty() || !diff_checks.is_empty();
+    #[cfg(not(test))]
+    let need_tree_swap = !unresolved.is_empty();
+
+    if need_tree_swap {
+        let saved_skeleton = tree.functions[func_id].replace(hir_fn);
+        let resolve_res: Result<(), Error> = (|| {
+            #[cfg(test)]
+            for check in diff_checks {
+                match check {
+                    DiffCheck::Ident { op_index, cached } => {
+                        let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
+                        let span = tree.func(func_id).cold.span(entry.span);
+                        let full_op = resolve_identifier(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
+                            span,
+                            entry.access,
+                            entry.val,
+                            entry.env,
+                        )?;
+                        reuse::stats::update(|s| {
+                            s.diff_checked += 1;
+                            if full_op != cached {
+                                s.diff_mismatches += 1;
+                            }
+                        });
+                        if full_op != cached {
+                            return Err(Error::internal(format!(
+                                "resolution reuse mismatch for {:?} (access {:?}): cached {:?} != full {:?}",
+                                tree.names.name(entry.name),
+                                entry.access,
+                                cached,
+                                full_op
+                            )));
+                        }
+                    }
+                    DiffCheck::ImportMeta { cached } => {
+                        let full_op = resolve_import_meta(tree, func_id)?;
+                        reuse::stats::update(|s| {
+                            s.diff_import_meta_checked += 1;
+                            if full_op != cached {
+                                s.diff_import_meta_mismatches += 1;
+                            }
+                        });
+                        if full_op != cached {
+                            return Err(Error::internal(format!(
+                                "import.meta reuse mismatch: cached {:?} != full {:?}",
+                                cached, full_op
+                            )));
+                        }
+                    }
                 }
             }
-        }
-        Ok(())
-    })();
+            for slot in unresolved {
+                match slot {
+                    UnresolvedSlot::Ident {
+                        block,
+                        insn,
+                        op_index,
+                    } => {
+                        let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
+                        let span = tree.func(func_id).cold.span(entry.span);
+                        let op = resolve_identifier(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
+                            span,
+                            entry.access,
+                            entry.val,
+                            entry.env,
+                        )?;
+                        tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                    }
+                    UnresolvedSlot::ImportMeta { block, insn } => {
+                        let op = resolve_import_meta(tree, func_id)?;
+                        tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                    }
+                    UnresolvedSlot::Private {
+                        block,
+                        insn,
+                        op_index,
+                    } => {
+                        let entry = tree.func(func_id).cold.unresolved_privates[op_index as usize];
+                        let op = private_reference::resolve_private_field_operation(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
+                            entry.access,
+                            entry.obj,
+                            entry.val,
+                        )?;
+                        tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                    }
+                }
+            }
+            Ok(())
+        })();
 
-    let mut hir_fn = match saved_skeleton {
-        Some(skel) => tree.functions[func_id]
-            .replace(skel)
-            .expect("materialized HIR present"),
-        None => tree.functions[func_id]
-            .take()
-            .expect("materialized HIR present"),
-    };
-    resolve_res?;
+        hir_fn = match saved_skeleton {
+            Some(skel) => tree.functions[func_id]
+                .replace(skel)
+                .expect("materialized HIR present"),
+            None => tree.functions[func_id]
+                .take()
+                .expect("materialized HIR present"),
+        };
+        resolve_res?;
+    }
 
     if func_id == 0 {
         install_global_function_hoists_single(&mut hir_fn)?;
@@ -1183,6 +1480,21 @@ fn resolve_identifier(
     val: VReg,
     env: VReg,
 ) -> Result<HirOp, Error> {
+    resolve_identifier_with_target(tree, function_id, use_scope, name, span, access, val, env)
+        .map(|(op, _)| op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_identifier_with_target(
+    tree: &mut HirTree,
+    function_id: FunctionId,
+    use_scope: ScopeId,
+    name: NameId,
+    span: Span,
+    access: IdentAccess,
+    val: VReg,
+    env: VReg,
+) -> Result<(HirOp, Option<ResolvedIdentTarget>), Error> {
     if access == IdentAccess::AnnexBPut {
         let binding = find_or_create_own_binding(tree, function_id, use_scope, name, span)?
             .ok_or_else(|| Error::internal("Annex B root binding was not registered"))?;
@@ -1193,11 +1505,14 @@ fn resolve_identifier(
         }
         if binding.storage == BindingStorage::Global {
             let slot = capture_global_path(tree, function_id, name)?;
-            return Ok(HirOp::PutGlobal {
-                slot,
-                val,
-                define: false,
-            });
+            return Ok((
+                HirOp::PutGlobal {
+                    slot,
+                    val,
+                    define: false,
+                },
+                None,
+            ));
         }
         let HirTree {
             functions, names, ..
@@ -1205,7 +1520,8 @@ fn resolve_identifier(
         let func = functions[function_id]
             .as_deref_mut()
             .expect("function present");
-        return binding_op(func, names, binding, IdentAccess::Put, name, val);
+        let op = binding_op(func, names, binding, IdentAccess::Put, name, val)?;
+        return Ok((op, None));
     }
 
     let pseudo = PseudoBinding::from_name(tree.names.name(name));
@@ -1248,6 +1564,7 @@ fn resolve_identifier(
                     name,
                     val,
                     env,
+                    pseudo.is_some(),
                 );
             }
 
@@ -1267,7 +1584,7 @@ fn resolve_identifier(
                     FunctionKind::Ordinary | FunctionKind::Method
                 )
             {
-                return Ok(HirOp::False);
+                return Ok((HirOp::False, None));
             }
             if matches!(tree.func(owner).kind, FunctionKind::Eval(_)) {
                 None
@@ -1280,7 +1597,17 @@ fn resolve_identifier(
             }
         };
         if let Some(binding) = own_binding {
-            return resolved_binding_op(tree, owner, function_id, binding, access, name, val, env);
+            return resolved_binding_op(
+                tree,
+                owner,
+                function_id,
+                binding,
+                access,
+                name,
+                val,
+                env,
+                pseudo.is_some(),
+            );
         }
 
         let Some(parent) = tree.func(owner).parent else {
@@ -1297,47 +1624,55 @@ fn resolve_identifier(
     }
     let slot = capture_global_path(tree, function_id, name)?;
     let has_eval = function_or_ancestor_has_direct_eval(tree, function_id);
-    match access {
-        IdentAccess::Get => Ok(HirOp::GetGlobal {
+    let target = Some(ResolvedIdentTarget::global(slot));
+    let op = match access {
+        IdentAccess::Get => HirOp::GetGlobal {
             slot,
             or_undef: false,
-        }),
-        IdentAccess::GetOrUndefined => Ok(HirOp::GetGlobal {
+        },
+        IdentAccess::GetOrUndefined => HirOp::GetGlobal {
             slot,
             or_undef: true,
-        }),
-        IdentAccess::Delete => Ok(HirOp::DeleteGlobal(slot)),
-        IdentAccess::Put => Ok(HirOp::PutGlobal {
+        },
+        IdentAccess::Delete => HirOp::DeleteGlobal(slot),
+        IdentAccess::Put => HirOp::PutGlobal {
             slot,
             val,
             define: false,
-        }),
-        IdentAccess::PrepareRef if has_eval => Ok(HirOp::GlobalRef(slot)),
-        IdentAccess::PrepareRef => Ok(HirOp::Undefined),
+        },
+        IdentAccess::PrepareRef if has_eval => HirOp::GlobalRef(slot),
+        IdentAccess::PrepareRef => HirOp::Undefined,
         IdentAccess::PutPreparedRef if has_eval => {
             let js_name = tree.names.js_string(name)?;
             let name_const = ensure_string_constant(tree.func_mut(function_id), js_name)?;
-            Ok(HirOp::PutRef {
+            HirOp::PutRef {
                 env,
                 name: name_const,
                 val,
-            })
+            }
         }
-        IdentAccess::PutPreparedRef => Ok(HirOp::PutGlobal {
+        IdentAccess::PutPreparedRef => HirOp::PutGlobal {
             slot,
             val,
             define: false,
-        }),
-        IdentAccess::Initialize => Err(Error::internal(
-            "lexical initializer did not resolve to its owning local",
-        )),
-        IdentAccess::InitializeDerivedThis => Err(Error::internal(
-            "derived this initializer escaped its authenticated binding",
-        )),
-        IdentAccess::AnnexBPut => Err(Error::internal(
-            "Annex B write escaped its dedicated resolver path",
-        )),
-    }
+        },
+        IdentAccess::Initialize => {
+            return Err(Error::internal(
+                "lexical initializer did not resolve to its owning local",
+            ));
+        }
+        IdentAccess::InitializeDerivedThis => {
+            return Err(Error::internal(
+                "derived this initializer escaped its authenticated binding",
+            ));
+        }
+        IdentAccess::AnnexBPut => {
+            return Err(Error::internal(
+                "Annex B write escaped its dedicated resolver path",
+            ));
+        }
+    };
+    Ok((op, target))
 }
 
 fn resolve_import_meta(tree: &mut HirTree, consuming_function: FunctionId) -> Result<HirOp, Error> {
@@ -1370,7 +1705,9 @@ fn resolve_import_meta(tree: &mut HirTree, consuming_function: FunctionId) -> Re
         name,
         VReg::NONE,
         VReg::NONE,
+        false,
     )
+    .map(|(op, _)| op)
 }
 
 fn function_or_ancestor_has_direct_eval(tree: &HirTree, mut function_id: FunctionId) -> bool {
@@ -1396,7 +1733,8 @@ fn resolved_binding_op(
     name: NameId,
     val: VReg,
     env: VReg,
-) -> Result<HirOp, Error> {
+    is_pseudo: bool,
+) -> Result<(HirOp, Option<ResolvedIdentTarget>), Error> {
     if binding.storage == BindingStorage::Global {
         return global_declaration_op(
             tree,
@@ -1429,7 +1767,7 @@ fn resolved_binding_op(
         let func = functions[consuming_function]
             .as_deref_mut()
             .expect("function present");
-        return module_binding_op(
+        let op = module_binding_op(
             func,
             names,
             slot,
@@ -1438,7 +1776,12 @@ fn resolved_binding_op(
             name,
             val,
             import_lexical_collision,
-        );
+        )?;
+        let init_allowed =
+            import_lexical_collision || matches!(binding.kind, BindingKind::Lexical { .. });
+        let target = CompactBindingKind::from_binding_kind(binding.kind)
+            .map(|k| ResolvedIdentTarget::module_local(slot, k, init_allowed));
+        return Ok((op, target));
     }
     if defining_function == consuming_function {
         let HirTree {
@@ -1447,7 +1790,24 @@ fn resolved_binding_op(
         let func = functions[consuming_function]
             .as_deref_mut()
             .expect("function present");
-        return binding_op(func, names, binding, access, name, val);
+        let op = binding_op(func, names, binding, access, name, val)?;
+        let target = if is_pseudo {
+            match binding.storage {
+                BindingStorage::Local(local) => Some(ResolvedIdentTarget::pseudo_local(
+                    local,
+                    matches!(binding.kind, BindingKind::Lexical { is_const: false }),
+                )),
+                _ => None,
+            }
+        } else {
+            match binding.storage {
+                BindingStorage::Argument(arg) => Some(ResolvedIdentTarget::arg(arg)),
+                BindingStorage::Local(local) => CompactBindingKind::from_binding_kind(binding.kind)
+                    .map(|k| ResolvedIdentTarget::local(local, k)),
+                BindingStorage::Module(_) | BindingStorage::Global => None,
+            }
+        };
+        return Ok((op, target));
     }
     let (slot, kind) = capture_binding_path(
         tree,
@@ -1464,7 +1824,16 @@ fn resolved_binding_op(
     let func = functions[consuming_function]
         .as_deref_mut()
         .expect("function present");
-    closure_binding_op(func, names, slot, kind, access, name, val)
+    let op = closure_binding_op(func, names, slot, kind, access, name, val)?;
+    let target = if is_pseudo {
+        Some(ResolvedIdentTarget::pseudo_capture(
+            slot,
+            matches!(kind, BindingKind::Lexical { is_const: false }),
+        ))
+    } else {
+        CompactBindingKind::from_binding_kind(kind).map(|k| ResolvedIdentTarget::capture(slot, k))
+    };
+    Ok((op, target))
 }
 
 fn module_binding_closure_index(
@@ -1526,7 +1895,7 @@ fn global_declaration_op(
     name: NameId,
     val: VReg,
     env: VReg,
-) -> Result<HirOp, Error> {
+) -> Result<(HirOp, Option<ResolvedIdentTarget>), Error> {
     let binding_is_lexical = match kind {
         BindingKind::Normal => false,
         BindingKind::Lexical { .. } => true,
@@ -1540,7 +1909,8 @@ fn global_declaration_op(
         binding_is_lexical && !tree.func(0).first_global_declaration_is_normal(name);
     let slot =
         capture_global_declaration_path(tree, consuming_function, name, descriptor_is_lexical)?;
-    Ok(match access {
+    let target = Some(ResolvedIdentTarget::global_decl(slot, binding_is_lexical));
+    let op = match access {
         IdentAccess::Get => HirOp::GetGlobal {
             slot,
             or_undef: false,
@@ -1600,7 +1970,8 @@ fn global_declaration_op(
                 "Annex B write reached declaration-bound global resolution",
             ));
         }
-    })
+    };
+    Ok((op, target))
 }
 
 fn capture_global_declaration_path(
