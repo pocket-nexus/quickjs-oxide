@@ -226,6 +226,8 @@ impl<'source> Parser<'source> {
         } else {
             None
         };
+        let held_depth = if computed_key_v.is_some() { 2 } else { 1 };
+        self.add_compat_depth(held_depth);
 
         let mut init_checkpoint = None;
         let val = if self.consume_punctuator(Punctuator::Equal)? {
@@ -299,6 +301,7 @@ impl<'source> Parser<'source> {
                 unreachable!("private field reached public field lowering")
             }
         }
+        self.sub_compat_depth(held_depth);
         self.leave_class_field_initializer(parent);
         self.anonymous_function_definition = None;
         self.consume_statement_terminator()

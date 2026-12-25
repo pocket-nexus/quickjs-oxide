@@ -587,6 +587,7 @@ impl<'source> Parser<'source> {
                     match item {
                         ClassInitItem::PublicFixed { value, init, span } => {
                             let (_, this_v) = parser.emit_val_op_at(HirOp::This, None);
+                            parser.add_compat_depth(1);
                             let val = if let Some(cp) = init {
                                 parser.restore_checkpoint(*cp)?;
                                 parser.parse_assignment()?;
@@ -611,6 +612,7 @@ impl<'source> Parser<'source> {
                                 },
                                 None,
                             );
+                            parser.sub_compat_depth(1);
                             parser.anonymous_function_definition = None;
                         }
                         ClassInitItem::PublicComputed {
@@ -629,6 +631,7 @@ impl<'source> Parser<'source> {
                                 VReg::NONE,
                                 None,
                             )?;
+                            parser.add_compat_depth(2);
                             let val = if let Some(cp) = init {
                                 parser.restore_checkpoint(*cp)?;
                                 parser.parse_assignment()?;
@@ -648,10 +651,12 @@ impl<'source> Parser<'source> {
                                 },
                                 None,
                             );
+                            parser.sub_compat_depth(2);
                             parser.anonymous_function_definition = None;
                         }
                         ClassInitItem::PrivateField { name, init, span } => {
                             let (_, this_v) = parser.emit_val_op_at(HirOp::This, None);
+                            parser.add_compat_depth(1);
                             let val = if let Some(cp) = init {
                                 parser.restore_checkpoint(*cp)?;
                                 parser.parse_assignment()?;
@@ -680,10 +685,18 @@ impl<'source> Parser<'source> {
                                 val,
                                 source_offset(*span)?,
                             )?;
+                            parser.sub_compat_depth(1);
                             parser.anonymous_function_definition = None;
                         }
                         ClassInitItem::StaticBlock { child } => {
-                            let constant = parser.add_constant(HirConstant::Child(*child))?;
+                            let (skipped_child, _) = parser.next_skipped_child()?;
+                            if skipped_child != *child {
+                                return Err(Error::internal(
+                                    "SingleFunction static block child cursor mismatch",
+                                ));
+                            }
+                            let constant =
+                                parser.add_constant(HirConstant::Child(skipped_child))?;
                             let (_, block_closure) =
                                 parser.emit_val_op_at(HirOp::MakeClosure(constant), None);
                             parser.emit_void_at(HirOp::CallStaticBlock(block_closure), None);
@@ -712,6 +725,19 @@ impl<'source> Parser<'source> {
         // Always restore `names` back into the caller even on error.
         *names = parser.names;
         parse_res?;
+
+        if let Some(skip) = parser.single_skip.as_ref() {
+            if skip.next_child != skip.direct_children.len() {
+                return Err(Error::internal(
+                    "SingleFunction direct child cursor did not consume all children",
+                ));
+            }
+            if skip.next_class_init != skip.skipped_class_inits.len() {
+                return Err(Error::internal(
+                    "SingleFunction class-init skip cursor did not consume all initializers",
+                ));
+            }
+        }
 
         let mut hir_fn = parser
             .functions

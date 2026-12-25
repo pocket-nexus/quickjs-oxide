@@ -58,6 +58,53 @@ fn image_relocates_literals_onto_a_fresh_host_and_runs_jobs() {
 }
 
 #[test]
+fn image_preserves_interleaved_class_static_blocks_and_field_closures() {
+    let source = br#"
+        const log = [];
+        let outer = 10;
+        class C {
+            static { log.push("s1"); }
+            static f = () => (log.push("f"), outer + 32);
+            static { log.push("s2:" + C.f()); outer += 5; }
+            static g = function(k) { log.push("g"); return k + outer; };
+            static Inner = class {
+                static { log.push("is"); }
+                static h = () => 7;
+            };
+        }
+        globalThis.res = C.f() + C.g(1) + C.Inner.h();
+        globalThis.trace = log.join(",");
+    "#;
+    let image = compile_script_image(source, "static_blocks.js").unwrap();
+    assert_eq!(
+        image,
+        compile_script_image(source, "static_blocks.js").unwrap()
+    );
+
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = ScriptImage::decode(&image)
+        .unwrap()
+        .instantiate(&mut runtime)
+        .unwrap();
+    runtime.run_script(script).unwrap();
+    let cx = &mut runtime.native_cx();
+    let global = cx.global_object();
+    let receiver = Value::object(global);
+    let res_key = cx.heap_mut().property_key("res").unwrap();
+    // C.f() in s2 = 42, then outer=15 -> C.f()=47, C.g(1)=16, C.Inner.h()=7 -> 70
+    assert_eq!(
+        cx.get(global, res_key, receiver).unwrap().as_int32(),
+        Some(70)
+    );
+    let trace_key = cx.heap_mut().property_key("trace").unwrap();
+    let trace = cx.get(global, trace_key, receiver).unwrap();
+    assert_eq!(
+        cx.heap().string_text(trace.as_string().unwrap()),
+        "s1,f,s2:42,is,f,g"
+    );
+}
+
+#[test]
 fn rejects_corrupt_or_incompatible_images_before_publication() {
     let image = compile_script_image(b"globalThis.flag = 1;", "bundle.js").unwrap();
     let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();

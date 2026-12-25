@@ -159,6 +159,7 @@ impl<'source> Parser<'source> {
         }
         let parent = self.enter_class_field_initializer(child);
         let (_, this_v) = self.emit_val_op_at(HirOp::This, None);
+        self.add_compat_depth(1);
 
         let mut init_checkpoint = None;
         let val = if self.consume_punctuator(Punctuator::Equal)? {
@@ -202,6 +203,7 @@ impl<'source> Parser<'source> {
             val,
             source_offset(span)?,
         )?;
+        self.sub_compat_depth(1);
         self.leave_class_field_initializer(parent);
         self.anonymous_function_definition = None;
         self.consume_statement_terminator()

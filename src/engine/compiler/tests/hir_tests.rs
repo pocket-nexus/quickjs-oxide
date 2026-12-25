@@ -487,6 +487,78 @@ fn streaming_hir_lifecycle_wide_parent_bounds_sibling_children() {
 }
 
 #[test]
+fn streaming_class_static_blocks_interleaved_with_field_closures() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+
+    // Minimal repro: static block followed by static arrow field must not shift direct_children.
+    let minimal = "class C { static {} static f = () => 42; } C.f();";
+    let (_, context) = test_context();
+    let (res, snap) = lifecycle::track(|| context.eval(minimal));
+    assert_eq!(res.unwrap(), Value::number(42.0));
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+
+    // Interleaved static blocks, arrows, ordinary functions, computed/private fields,
+    // captured values, nested class expression, and side-effect order.
+    let complex = r#"
+        const log = [];
+        let outer = 10;
+        let capturedFromBlock;
+        class C {
+            static {
+                log.push("b1");
+                let inside = 5;
+                capturedFromBlock = () => inside + outer;
+                inside = 7;
+            }
+            static f = () => (log.push("f"), outer + 32);
+            static {
+                log.push("b2:" + C.f());
+                outer += 1;
+            }
+            static g = function (x) {
+                log.push("g:" + x);
+                return x + outer + capturedFromBlock();
+            };
+            static #priv = () => (log.push("priv"), 100);
+            static {
+                log.push("b3:" + C.#priv());
+            }
+            static ["comp"] = () => (log.push("comp"), 77);
+            static Inner = class {
+                static {
+                    log.push("inner-b");
+                }
+                static h = () => (log.push("inner-h"), 9);
+            };
+            static run() {
+                return [
+                    C.f(),
+                    C.g(3),
+                    C.#priv(),
+                    C.comp(),
+                    C.Inner.h(),
+                    log.join(","),
+                ].join("|");
+            }
+        }
+        C.run();
+    "#;
+    let (_, context) = test_context();
+    let (res, snap) = lifecycle::track(|| context.eval(complex));
+    assert_eq!(
+        res.unwrap(),
+        Value::String(JsString::from_static(
+            "43|32|100|77|9|b1,f,b2:42,priv,b3:100,inner-b,f,g:3,priv,comp,inner-h"
+        ))
+    );
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+}
+
+#[test]
 #[ignore = "diagnostic probe: set OXIDE_LIFECYCLE_PROBE_FILE=/path/to/script.js"]
 fn streaming_hir_lifecycle_env_probe() {
     use crate::engine::compiler::hir::outline::lifecycle;

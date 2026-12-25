@@ -280,3 +280,98 @@ fn quickjs_outer_live_values_count_toward_bytecode_stack_limit() {
     assert_eq!(error.kind(), ErrorKind::Syntax);
     assert_eq!(error.message(), "function name expected");
 }
+
+#[test]
+fn quickjs_class_field_rhs_counts_this_and_computed_key_toward_stack_limit() {
+    let template = |n: usize| format!("`{}`", "${0}".repeat(n));
+    let assert_class_field_boundary = |make_source: &dyn Fn(usize) -> String, max_ok: usize| {
+        let ok_source = make_source(max_ok);
+        let tree = compile_script_for_test(&ok_source)
+            .unwrap_or_else(|e| panic!("expected ok at n={max_ok}: {e:?}"));
+        let init_peak = tree
+            .functions
+            .iter()
+            .flatten()
+            .filter(|f| f.class_initializer_kind.is_some())
+            .map(|f| f.max_compat_stack)
+            .max()
+            .expect("expected class initializer function");
+        assert_eq!(
+            init_peak, MAX_BYTECODE_STACK as u16,
+            "expected exact class-initializer peak at n={max_ok}"
+        );
+        let (_, context) = test_context();
+        context
+            .compile(&ok_source)
+            .unwrap_or_else(|e| panic!("public compile failed at n={max_ok}: {e:?}"));
+
+        let overflow_source = make_source(max_ok + 1);
+        let error = compile_script_for_test(&overflow_source)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::JsInternal);
+        assert_eq!(error.message(), "stack overflow");
+
+        let (runtime, context) = test_context();
+        let Err(RuntimeError::Exception(Value::Object(exc))) = context.compile(&overflow_source)
+        else {
+            panic!(
+                "public compile must materialize InternalError at n={}",
+                max_ok + 1
+            );
+        };
+        let name = runtime.intern_property_key("name").unwrap();
+        let message = runtime.intern_property_key("message").unwrap();
+        assert_eq!(
+            context.get_property(&exc, &name).unwrap(),
+            Value::String(JsString::from_static("InternalError"))
+        );
+        assert_eq!(
+            context.get_property(&exc, &message).unwrap(),
+            Value::String(JsString::from_static("stack overflow"))
+        );
+    };
+
+    // Public fixed & private field initializers hold `this` (1) + template (2 + n) = n + 3 -> max n = 65531.
+    assert_class_field_boundary(
+        &|n| format!("function w() {{ class C {{ x = {}; }} }}", template(n)),
+        MAX_BYTECODE_STACK - 3,
+    );
+    assert_class_field_boundary(
+        &|n| {
+            format!(
+                "function w() {{ class C {{ static x = {}; }} }}",
+                template(n)
+            )
+        },
+        MAX_BYTECODE_STACK - 3,
+    );
+    assert_class_field_boundary(
+        &|n| format!("function w() {{ class C {{ #x = {}; }} }}", template(n)),
+        MAX_BYTECODE_STACK - 3,
+    );
+    assert_class_field_boundary(
+        &|n| {
+            format!(
+                "function w() {{ class C {{ static #x = {}; }} }}",
+                template(n)
+            )
+        },
+        MAX_BYTECODE_STACK - 3,
+    );
+
+    // Computed field initializers hold `this` (1) + hidden key (1) + template (2 + n) = n + 4 -> max n = 65530.
+    assert_class_field_boundary(
+        &|n| format!("function w() {{ class C {{ [0] = {}; }} }}", template(n)),
+        MAX_BYTECODE_STACK - 4,
+    );
+    assert_class_field_boundary(
+        &|n| {
+            format!(
+                "function w() {{ class C {{ static [0] = {}; }} }}",
+                template(n)
+            )
+        },
+        MAX_BYTECODE_STACK - 4,
+    );
+}
