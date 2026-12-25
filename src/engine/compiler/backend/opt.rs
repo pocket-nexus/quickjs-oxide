@@ -929,7 +929,6 @@ fn is_array_index_string(string: &JsString) -> bool {
 }
 
 /// Infer anonymous function names from parent `HirFunction` before children are dropped.
-#[cfg(test)]
 pub(super) fn inferred_child_names<'f>(
     parent: &'f HirFunction,
     child_is_anonymous: &[bool],

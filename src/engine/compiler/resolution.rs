@@ -25,10 +25,9 @@ use crate::engine::compiler::model::bindings::{
 };
 use crate::engine::compiler::model::scope::ScopeId;
 use crate::engine::compiler::names::{NameId, NameTable};
-#[cfg(test)]
-use crate::engine::compiler::pseudo_binding::install_pseudo_binding_prologues;
 use crate::engine::compiler::pseudo_binding::{
-    PseudoBinding, find_or_create_own_pseudo_binding, install_pseudo_binding_prologues_single,
+    PseudoBinding, find_or_create_own_pseudo_binding, install_pseudo_binding_prologues,
+    install_pseudo_binding_prologues_single,
 };
 use crate::engine::value::{JsString, PrimitiveValue as Value};
 
@@ -583,81 +582,136 @@ pub(super) fn resolve_single_function_hir(
 
 /// Complete post-parse resolution on [`HirTree`]:
 /// 1. Seed global & module declarations and resolve module exports.
-/// 2. Resolve identifiers, `import.meta`, and private fields child-first.
+/// 2. Resolve identifiers, `import.meta`, and private fields child-first in
+///    exact parse encounter order (matching `resolve_outline_tree` so capture
+///    slot ordering and error priority stay identical to the streaming path).
 /// 3. Install global/function-body/pseudo-binding/module hoists.
 /// 4. Compute captured locals, build `LocalInfo`, and expand `EnterScope`,
 ///    `PrepareCatchScope`, and `LeaveScope` markers.
-/// 5. Fold constant branches and validate the QuickJS compatibility stack bound.
-/// 6. Release cold resolution side tables and verify HIR invariants in tests.
+/// 5. Fold constant branches, sync live counts, and release cold resolution
+///    side tables. When `validate_stack` is true (test-only `compile_*_hir`),
+///    also validate the QuickJS compatibility stack bound and verify HIR here;
+///    in production single-pass lowering, `lower_tree_node` performs stack
+///    validation child-first right after `with`/eval checks so error ordering
+///    matches `lower_streaming_node`.
 #[cfg(test)]
 pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
+    resolve_hir_tree_inner(tree, true)
+}
+
+/// Resolve a full single-pass script [`HirTree`] prior to child-first lowering
+/// (`lower_full_tree_into`), leaving `validate_compat_stack_limit` to
+/// `lower_tree_node` so `with` and stack-overflow error priority matches
+/// streaming compilation.
+pub(super) fn resolve_hir_tree_for_lowering(tree: &mut HirTree) -> Result<(), Error> {
+    resolve_hir_tree_inner(tree, false)
+}
+
+fn resolve_hir_tree_inner(tree: &mut HirTree, validate_stack: bool) -> Result<(), Error> {
     seed_global_declarations(tree)?;
     seed_module_bindings(tree)?;
     module::resolve_module_exports(tree)?;
 
     #[derive(Clone, Copy)]
-    enum UnresolvedSlot {
-        Ident {
-            block: BlockId,
-            insn: usize,
-            op_index: u32,
-        },
-        ImportMeta {
-            block: BlockId,
-            insn: usize,
-        },
-        Private {
-            block: BlockId,
-            insn: usize,
-            op_index: u32,
-        },
+    enum UnresolvedKind {
+        Ident(u32),
+        ImportMeta,
+        Private(u32),
+    }
+
+    #[derive(Clone, Copy)]
+    struct UnresolvedSlot {
+        /// Exact parse-encounter sort key: `(span_id, kind_tag, op_index)`.
+        /// `HirColdOps::add_span` assigns monotonically non-decreasing `SpanId`s
+        /// in parse order, and `op_index` strictly orders same-span ops.
+        order_key: (u32, u8, u32),
+        block: BlockId,
+        insn: usize,
+        kind: UnresolvedKind,
+    }
+
+    let order = function_resolution_order(tree)?;
+    let mut has_eval_chain = vec![false; tree.functions.len()];
+    for (id, slot) in tree.functions.iter().enumerate() {
+        if let Some(func) = slot.as_deref() {
+            let parent_eval = func.parent.is_some_and(|p| has_eval_chain[p.function]);
+            has_eval_chain[id] = func.has_direct_eval || parent_eval;
+        }
     }
 
     let mut unresolved = Vec::new();
-    for function_id in function_resolution_order(tree)? {
+    let mut builder = ReuseBuilder::new();
+    for function_id in order {
         unresolved.clear();
-        {
+        builder.reset();
+        let (has_param_scope, needs_sort) = {
             let function = tree.func(function_id);
+            let mut prev_key = (0_u32, 0_u8, 0_u32);
+            let mut needs_sort = false;
+            let cold = &function.cold;
             for (bi, block) in function.blocks.iter().enumerate() {
                 let bb = BlockId(bi as u32);
                 for (ii, insn) in block.ops.iter().enumerate() {
-                    match insn.op {
+                    let slot = match insn.op {
                         HirOp::UnresolvedIdent(op_index) => {
-                            unresolved.push(UnresolvedSlot::Ident {
+                            let span_id = cold.unresolved_idents[op_index as usize].span.0;
+                            UnresolvedSlot {
+                                order_key: (span_id, 0, op_index),
                                 block: bb,
                                 insn: ii,
-                                op_index,
-                            });
+                                kind: UnresolvedKind::Ident(op_index),
+                            }
                         }
-                        HirOp::ImportMeta { .. } => {
-                            unresolved.push(UnresolvedSlot::ImportMeta {
-                                block: bb,
-                                insn: ii,
-                            });
-                        }
+                        HirOp::ImportMeta { span, .. } => UnresolvedSlot {
+                            order_key: (span.0, 1, ii as u32),
+                            block: bb,
+                            insn: ii,
+                            kind: UnresolvedKind::ImportMeta,
+                        },
                         HirOp::UnresolvedPrivate(op_index) => {
-                            unresolved.push(UnresolvedSlot::Private {
+                            let span_id = cold.unresolved_privates[op_index as usize].span.0;
+                            UnresolvedSlot {
+                                order_key: (span_id, 2, op_index),
                                 block: bb,
                                 insn: ii,
-                                op_index,
-                            });
+                                kind: UnresolvedKind::Private(op_index),
+                            }
                         }
-                        _ => {}
+                        _ => continue,
+                    };
+                    if slot.order_key < prev_key {
+                        needs_sort = true;
                     }
+                    prev_key = slot.order_key;
+                    unresolved.push(slot);
                 }
             }
+            (function.parameter_scope.is_some(), needs_sort)
+        };
+
+        if needs_sort {
+            unresolved.sort_unstable_by_key(|slot| slot.order_key);
         }
 
+        let func_has_eval = has_eval_chain[function_id];
         for slot in unresolved.drain(..) {
-            match slot {
-                UnresolvedSlot::Ident {
-                    block,
-                    insn,
-                    op_index,
-                } => {
+            match slot.kind {
+                UnresolvedKind::Ident(op_index) => {
                     let entry = tree.func(function_id).cold.unresolved_idents[op_index as usize];
+                    let cacheable = can_cache_ident_access(entry.access)
+                        && (!has_param_scope
+                            || !is_parameter_scope(&tree.func(function_id).scopes, entry.scope));
+                    if cacheable
+                        && let Some(target) = builder.lookup(entry.scope, entry.name)
+                        && let Some(op) =
+                            materialize_ident_op(target, entry.access, entry.val, func_has_eval)
+                    {
+                        tree.func_mut(function_id).blocks[slot.block.index()].ops[slot.insn].op =
+                            op;
+                        continue;
+                    }
                     let span = tree.func(function_id).cold.span(entry.span);
-                    let op = resolve_identifier(
+                    let (op, target) = resolve_identifier_with_target(
                         tree,
                         function_id,
                         entry.scope,
@@ -667,17 +721,31 @@ pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
                         entry.val,
                         entry.env,
                     )?;
-                    tree.func_mut(function_id).blocks[block.index()].ops[insn].op = op;
+                    if cacheable && let Some(target) = target {
+                        builder.insert(entry.scope, entry.name, target);
+                    }
+                    tree.func_mut(function_id).blocks[slot.block.index()].ops[slot.insn].op = op;
                 }
-                UnresolvedSlot::ImportMeta { block, insn } => {
-                    let op = resolve_import_meta(tree, function_id)?;
-                    tree.func_mut(function_id).blocks[block.index()].ops[insn].op = op;
+                UnresolvedKind::ImportMeta => {
+                    let op = if let Some(slot_idx) = builder.import_meta_slot() {
+                        HirOp::GetCapture {
+                            slot: slot_idx,
+                            check: true,
+                        }
+                    } else {
+                        let op = resolve_import_meta(tree, function_id)?;
+                        if let HirOp::GetCapture {
+                            slot: slot_idx,
+                            check: true,
+                        } = op
+                        {
+                            builder.set_import_meta_slot(slot_idx);
+                        }
+                        op
+                    };
+                    tree.func_mut(function_id).blocks[slot.block.index()].ops[slot.insn].op = op;
                 }
-                UnresolvedSlot::Private {
-                    block,
-                    insn,
-                    op_index,
-                } => {
+                UnresolvedKind::Private(op_index) => {
                     let entry = tree.func(function_id).cold.unresolved_privates[op_index as usize];
                     let op = private_reference::resolve_private_field_operation(
                         tree,
@@ -688,7 +756,7 @@ pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
                         entry.obj,
                         entry.val,
                     )?;
-                    tree.func_mut(function_id).blocks[block.index()].ops[insn].op = op;
+                    tree.func_mut(function_id).blocks[slot.block.index()].ops[slot.insn].op = op;
                 }
             }
         }
@@ -697,7 +765,13 @@ pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
     install_global_function_hoists(tree)?;
     install_function_body_hoists(tree)?;
     install_pseudo_binding_prologues(tree)?;
+    #[cfg(test)]
     install_module_declaration_hoists(tree)?;
+    #[cfg(not(test))]
+    debug_assert!(
+        tree.module.is_none(),
+        "single-pass Full resolution is reserved for scripts"
+    );
     expand_scopes_and_build_local_info(tree)?;
 
     for slot in &mut tree.functions {
@@ -705,9 +779,14 @@ pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
             continue;
         };
         fold_constant_branches(function);
-        validate_compat_stack_limit(function)?;
+        if validate_stack {
+            validate_compat_stack_limit(function)?;
+        }
+        function.sync_live_counts();
         #[cfg(test)]
-        if let Err(err) = crate::engine::compiler::hir::verify::verify_function(function) {
+        if validate_stack
+            && let Err(err) = crate::engine::compiler::hir::verify::verify_function(function)
+        {
             return Err(Error::internal(format!("HIR verification failed: {err}")));
         }
         function.release_post_resolution_tables();
@@ -845,7 +924,6 @@ fn seed_module_bindings(tree: &mut HirTree) -> Result<(), Error> {
 }
 
 /// Prepend hoisted Program function declarations to the root entry block.
-#[cfg(test)]
 fn install_global_function_hoists(tree: &mut HirTree) -> Result<(), Error> {
     install_global_function_hoists_single(tree.func_mut(0))
 }
@@ -1009,7 +1087,6 @@ fn install_module_declaration_hoists_single(
 
 /// Install `arguments`, simple `...rest`, and hoisted body function
 /// declarations for non-script/non-module functions.
-#[cfg(test)]
 fn install_function_body_hoists(tree: &mut HirTree) -> Result<(), Error> {
     for function_id in 0..tree.functions.len() {
         install_function_body_hoists_single(tree.func_mut(function_id))?;
@@ -1189,7 +1266,6 @@ struct ScopeLifecycle {
 /// Compute captured locals across the tree, build per-local `LocalInfo`, and
 /// expand `EnterScope`, `PrepareCatchScope`, and `LeaveScope` markers in every
 /// function.
-#[cfg(test)]
 fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
     let mut captured_locals = tree
         .functions
@@ -1433,7 +1509,9 @@ fn fold_constant_branches(function: &mut HirFunction) {
 }
 
 /// Verify QuickJS's reachable logical stack depth bound (`MAX_BYTECODE_STACK`).
-fn validate_compat_stack_limit(function: &mut HirFunction) -> Result<(), Error> {
+pub(in crate::engine::compiler) fn validate_compat_stack_limit(
+    function: &mut HirFunction,
+) -> Result<(), Error> {
     let mut visited = vec![false; function.blocks.len()];
     let mut worklist = Vec::new();
     if !function.blocks.is_empty() {

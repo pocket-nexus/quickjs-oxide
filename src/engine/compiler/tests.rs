@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::api::core::{
-    CompleteOrdinaryPropertyDescriptor, Context, Runtime, RuntimeError, Value,
+    CompleteOrdinaryPropertyDescriptor, Context, Runtime, RuntimeConfig, RuntimeError, Value,
 };
 use crate::engine::api::error::ErrorKind;
 use crate::engine::compiler::hir::{
@@ -29,6 +29,13 @@ use super::{
 
 fn test_context() -> (Runtime, Context) {
     let runtime = Runtime::new();
+    let context = runtime.new_context().expect("create context");
+    (runtime, context)
+}
+
+fn streaming_test_context() -> (Runtime, Context) {
+    let runtime =
+        Runtime::try_with_config(RuntimeConfig::low_memory()).expect("low-memory runtime");
     let context = runtime.new_context().expect("create context");
     (runtime, context)
 }
@@ -175,5 +182,6 @@ mod raw_source;
 mod resolution_reuse;
 mod scopes;
 mod semantics_and_diagnostics;
+mod single_pass_budget;
 mod statements;
 mod syntax;

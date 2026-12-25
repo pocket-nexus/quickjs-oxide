@@ -261,7 +261,7 @@ fn streaming_hir_lifecycle_bounds_peak_across_scaling_siblings() {
             sibling_count - 1
         ));
 
-        let (_, context) = test_context();
+        let (_, context) = streaming_test_context();
         let (compile_res, snap) = lifecycle::track(|| context.compile(&source));
         let script =
             compile_res.unwrap_or_else(|e| panic!("compile {sibling_count} failed: {e:?}"));
@@ -342,7 +342,7 @@ fn streaming_hir_lifecycle_nested_closures_classes_modules_eval_and_function_cto
             return b.read() + fromEval + fromCtor;
         })(4)
     "#;
-    let (_, context) = test_context();
+    let (_, context) = streaming_test_context();
     let (eval_res, snap) = lifecycle::track(|| context.eval(nested_source));
     // shared=5, #secret()=9, dyn=10, count=10 -> read()=29; +123 +42 = 194
     assert_eq!(eval_res.unwrap(), Value::number(194.0));
@@ -404,7 +404,7 @@ fn streaming_hir_lifecycle_releases_cleanly_on_error_and_early_exit_paths() {
         1
     };
     for source in cases {
-        let (_, context) = test_context();
+        let (_, context) = streaming_test_context();
         let (res, snap) = lifecycle::track(|| context.compile(source));
         assert!(res.is_err(), "expected error for {source:.60}");
         assert!(snap.peak_live_functions <= max_error_peak);
@@ -464,7 +464,7 @@ fn streaming_hir_lifecycle_wide_parent_bounds_sibling_children() {
         .join(",");
     let source = format!("function wide({params}) {{\n{body}}}\nwide({args});");
 
-    let (_, context) = test_context();
+    let (_, context) = streaming_test_context();
     let (res, snap) = lifecycle::track(|| context.eval(&source));
     // c0() = 10+32+59+0 = 101, c19() = 10+32+59+19 = 120 -> 221
     assert_eq!(res.unwrap(), Value::number(221.0));
@@ -865,7 +865,7 @@ fn streaming_regexp_early_errors_and_cache_cap_fallback() {
         total - 1
     ));
 
-    let (_, context) = test_context();
+    let (_, context) = streaming_test_context();
     let (compile_res, compile_calls) = regexp_compile_probe::count(|| context.compile(&source));
     let script = compile_res.expect("overflow regexp script should compile");
     // Pass 1 compiles all `total`, caches first MAX_CACHED_REGEXPS; Pass 2 recompiles only `overflow`.

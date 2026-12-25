@@ -11,6 +11,7 @@ mod options;
 pub use options::{CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext};
 
 pub(crate) mod backend;
+mod budget;
 pub(crate) mod hir;
 mod model;
 pub(crate) mod module;
@@ -43,10 +44,13 @@ use crate::source::text::SourceText;
 pub use hir::DebugInfoMode;
 pub use module::{ModuleImportAttribute, ModuleImportAttributes};
 
-use backend::{LowerError, LoweredScript, lower_streaming_module_into, lower_streaming_tree_into};
+use backend::{
+    LowerError, LoweredScript, lower_full_tree_into, lower_streaming_module_into,
+    lower_streaming_tree_into,
+};
 use hir::HirTree;
 use parser::context::Parser;
-use resolution::resolve_outline_tree;
+use resolution::{resolve_hir_tree_for_lowering, resolve_outline_tree};
 
 #[cfg(test)]
 use hir::HirOp;
@@ -179,8 +183,46 @@ pub(crate) fn compile_script_bytes_into(
     compile_script_source_into(compiler, &source, filename, debug_info)
 }
 
-/// Compile a script [`SourceText`] directly through streaming per-function Register HIR into `compiler`.
+/// Compile a script [`SourceText`] via budgeted single-pass Full Register HIR
+/// when the pre-parse size/density/memory budget passes, else via streaming
+/// two-pass per-function Register HIR.
 pub(crate) fn compile_script_source_into(
+    compiler: &mut Compiler<'_>,
+    source: &SourceText,
+    filename: &str,
+    debug_info: DebugInfoMode,
+) -> Result<LoweredScript, CompileTreeError> {
+    let decision = budget::decide_script_compile_path(source, compiler.heap());
+    #[cfg(test)]
+    budget::path_probe::record_decision(decision);
+    if decision.use_single_pass {
+        compile_script_full_source_into(compiler, source, filename, debug_info)
+    } else {
+        compile_script_streaming_source_into(compiler, source, filename, debug_info)
+    }
+}
+
+/// Compile a script [`SourceText`] through single-pass Full Register HIR into `compiler`.
+pub(crate) fn compile_script_full_source_into(
+    compiler: &mut Compiler<'_>,
+    source: &SourceText,
+    filename: &str,
+    debug_info: DebugInfoMode,
+) -> Result<LoweredScript, CompileTreeError> {
+    let mut tree = Parser::parse_script_source(
+        source,
+        JsString::try_from_utf8(filename).map_err(|e| CompileTreeError::Front(Error::from(e)))?,
+    )
+    .map_err(CompileTreeError::Front)?;
+    resolve_hir_tree_for_lowering(&mut tree).map_err(CompileTreeError::Front)?;
+    if let Some(error) = tree.pending_unsupported.take() {
+        return Err(CompileTreeError::Front(error));
+    }
+    lower_full_tree_into(compiler, tree, debug_info)
+}
+
+/// Compile a script [`SourceText`] through two-pass streaming per-function Register HIR into `compiler`.
+pub(crate) fn compile_script_streaming_source_into(
     compiler: &mut Compiler<'_>,
     source: &SourceText,
     filename: &str,

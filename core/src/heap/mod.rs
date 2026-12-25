@@ -313,6 +313,12 @@ impl Heap {
         &mut self.gc
     }
 
+    /// Whether the runtime was configured for compact / low-memory growth.
+    #[inline]
+    pub fn compact_growth(&self) -> bool {
+        self.gc.room.compact_growth
+    }
+
     /// Bytes reserved by every arena, the value heap and the tables beside
     /// them (the ropes' halves, the atom table, the inline caches): what the
     /// cap limits and the budget bounds.

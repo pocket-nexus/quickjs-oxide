@@ -2,8 +2,7 @@ use super::*;
 use crate::engine::compiler::resolution::reuse_stats;
 
 fn compile_streaming_script_checked(source: &str) -> reuse_stats::ReuseStats {
-    let runtime = Runtime::new();
-    let context = runtime.new_context().expect("create context");
+    let (_, context) = streaming_test_context();
     let (res, stats) = reuse_stats::track(true, || {
         context.compile_with_filename(source, "reuse_test.js")
     });
@@ -394,8 +393,8 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
 #[test]
 fn reuse_releases_cache_on_compile_error() {
     let compile_raw = |source: &str, filename: &str| {
-        let mut runtime =
-            oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+        let mut runtime = oxide_core::Runtime::with_config(oxide_core::RuntimeConfig::low_memory())
+            .expect("core low-memory runtime");
         reuse_stats::track(false, || {
             compile_script_bytes_into(
                 &mut runtime.compiler(),
@@ -513,8 +512,7 @@ fn reuse_preserves_streaming_peak_one_hir_function() {
             "function f{i}(a, b) {{ let s = a + b; for (let k = 0; k < 3; k++) s += a + b + k; return () => s + a + b; }}\n"
         ));
     }
-    let runtime = Runtime::new();
-    let context = runtime.new_context().expect("create context");
+    let (_, context) = streaming_test_context();
     let ((res, reuse), life) = lifecycle::track(|| {
         reuse_stats::track(true, || {
             context.compile_with_filename(&source, "streaming_peak.js")

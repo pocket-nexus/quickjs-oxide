@@ -663,6 +663,8 @@ impl<'a> Lexer<'a> {
         goal: LexicalGoal,
         token: &mut Token<'a>,
     ) -> Result<(), LexError> {
+        #[cfg(test)]
+        crate::engine::compiler::budget::path_probe::record_token_lexed();
         if goal == LexicalGoal::TemplateContinuation {
             *token = self.scan_template(false, false)?;
             return Ok(());

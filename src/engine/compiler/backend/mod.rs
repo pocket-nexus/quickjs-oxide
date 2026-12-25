@@ -37,12 +37,10 @@ use oxide_core::{
 
 use self::alloc::{Allocation, FrameLayout, FrameSpec, NO_LOC, SCRATCH, SPILLED};
 use self::defer_cell::DeferredCells;
-#[cfg(test)]
-use self::opt::inferred_child_names;
 use self::opt::{
     DirectStoreTarget, LoweringPlan, MAX_MAP_SCRATCH_CAP, MAX_SCRATCH_CAP, MAX_SMALL_SCRATCH_CAP,
-    PlanScratch, PureDef, fill_named_children, recycle_vec, shrink_map_if_oversized,
-    shrink_set_if_oversized, shrink_vec_if_oversized,
+    PlanScratch, PureDef, fill_named_children, inferred_child_names, recycle_vec,
+    shrink_map_if_oversized, shrink_set_if_oversized, shrink_vec_if_oversized,
 };
 use crate::engine::compiler::CompileTreeError;
 use crate::engine::compiler::hir::{
@@ -56,7 +54,9 @@ use crate::engine::compiler::module::{
     ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue, ModuleTables,
 };
 use crate::engine::compiler::parser::context::Parser;
-use crate::engine::compiler::resolution::resolve_single_function_hir;
+use crate::engine::compiler::resolution::{
+    resolve_single_function_hir, validate_compat_stack_limit,
+};
 use crate::engine::value::{JsString, PrimitiveValue};
 use crate::source::coordinates::QuickJsSourceIndex;
 use crate::source::{QuickJsSourceLocator, SourceOffset};
@@ -272,6 +272,18 @@ fn lower_streaming_tree_inner(
     result
 }
 
+/// Lowers a resolved single-pass [`HirTree`] directly into `runtime`,
+/// validating each function's compatibility stack bound child-first (matching
+/// streaming error priority) and dropping each [`HirFunction`] as soon as its
+/// [`CodeUnit`] is published.
+pub(crate) fn lower_full_tree_into(
+    runtime: &mut Compiler<'_>,
+    mut tree: HirTree<'_>,
+    debug_info: DebugInfoMode,
+) -> Result<LoweredScript, CompileTreeError> {
+    lower_full_tree_inner(runtime, &mut tree, debug_info, true)
+}
+
 /// Lowers a resolved [`HirTree`] (script or eval) directly into `runtime`,
 /// dropping each [`HirFunction`] as soon as its [`CodeUnit`] is published.
 #[cfg(test)]
@@ -280,6 +292,18 @@ pub(crate) fn lower_hir_tree_into(
     mut tree: HirTree<'_>,
     debug_info: DebugInfoMode,
 ) -> Result<LoweredScript, LowerError> {
+    lower_full_tree_inner(runtime, &mut tree, debug_info, false).map_err(|e| match e {
+        CompileTreeError::Lower(err) => err,
+        CompileTreeError::Front(err) => LowerError::Internal(err.to_string()),
+    })
+}
+
+fn lower_full_tree_inner(
+    runtime: &mut Compiler<'_>,
+    tree: &mut HirTree<'_>,
+    debug_info: DebugInfoMode,
+    validate_compat_stack: bool,
+) -> Result<LoweredScript, CompileTreeError> {
     let source = std::mem::replace(
         &mut tree.source,
         std::borrow::Cow::Owned(crate::source::text::SourceText::from_utf8("")),
@@ -290,7 +314,7 @@ pub(crate) fn lower_hir_tree_into(
         Some(
             QuickJsSourceLocator::from_bytes(source.raw_bytes())
                 .index()
-                .map_err(|e| LowerError::Internal(e.to_string()))?,
+                .map_err(|e| CompileTreeError::Lower(LowerError::Internal(e.to_string())))?,
         )
     };
     let filename = if debug_info == DebugInfoMode::StripDebug {
@@ -309,7 +333,7 @@ pub(crate) fn lower_hir_tree_into(
         let mut constants = FxHashMap::default();
         let root = lower_tree_node(
             runtime,
-            &mut tree,
+            tree,
             0,
             None,
             None,
@@ -317,10 +341,13 @@ pub(crate) fn lower_hir_tree_into(
             source_index.as_ref(),
             &mut cache,
             &mut constants,
+            validate_compat_stack,
         )?;
         let order = runtime.units().tree(root);
         let tables: Vec<&[CoreValue]> = order.iter().map(|id| constants[id].as_slice()).collect();
-        let function = runtime.instantiate(root, &tables)?;
+        let function = runtime
+            .instantiate(root, &tables)
+            .map_err(|e| CompileTreeError::Lower(LowerError::from(e)))?;
         Ok(LoweredScript { root, function })
     })();
     runtime.heap_mut().roots().truncate(mark);
@@ -1035,8 +1062,8 @@ fn lower_streaming_node(
 
 /// Lower `func_id` child-first: extract compact parent capture summary & child
 /// inferred names, lower & drop every child, then take ownership of `func_id`,
-/// lower it to `CodeUnit`, publish, and immediately drop `HirFunction`.
-#[cfg(test)]
+/// validate compatibility stack (when requested), lower to `CodeUnit`, drop
+/// `HirFunction`, and publish.
 #[allow(clippy::too_many_arguments)]
 fn lower_tree_node(
     runtime: &mut Compiler<'_>,
@@ -1048,7 +1075,8 @@ fn lower_tree_node(
     source_index: Option<&QuickJsSourceIndex<'_>>,
     cache: &mut TreeCache,
     constants: &mut FxHashMap<CodeUnitId, Vec<CoreValue>>,
-) -> Result<CodeUnitId, LowerError> {
+    validate_compat_stack: bool,
+) -> Result<CodeUnitId, CompileTreeError> {
     // 1. Inspect this function and its direct children while both are still in `tree`.
     let (
         spec,
@@ -1064,12 +1092,14 @@ fn lower_tree_node(
     ) = {
         let func = tree.func(func_id);
         if func.has_with_statement {
-            return Err(LowerError::Syntax(
+            return Err(CompileTreeError::Lower(LowerError::Syntax(
                 "with statements are not supported".into(),
-            ));
+            )));
         }
         if matches!(func.kind, FunctionKind::Eval(EvalKind::Direct)) {
-            return Err(LowerError::unsupported("direct eval code"));
+            return Err(CompileTreeError::Lower(LowerError::unsupported(
+                "direct eval code",
+            )));
         }
         let flags_scan = scan_func_op_flags(func);
         let spec = FrameSpec {
@@ -1081,14 +1111,22 @@ fn lower_tree_node(
         };
         let fast_prefix = FrameLayout::fast_prefix(spec);
 
-        let mut captured_arguments = vec![false; func.parameters.len()];
-        let mut captured_locals = vec![false; func.locals.len()];
+        let nparams = func.parameters.len();
+        let nlocals = func.locals.len();
         let has_children = func
             .constants
             .iter()
             .any(|c| matches!(c, HirConstant::Child(_)));
 
-        let (child_parent_locals, child_jobs, named_children) = if has_children {
+        let (
+            mut captured_arguments,
+            captured_locals,
+            child_parent_locals,
+            child_jobs,
+            named_children,
+        ) = if has_children {
+            let mut captured_arguments = vec![false; nparams];
+            let mut captured_locals = vec![false; nlocals];
             let mut child_parent_locals: Vec<Vec<u16>> = vec![Vec::new(); func.constants.len()];
             let mut child_is_anonymous = vec![false; func.constants.len()];
             let mut child_list: Vec<(usize, FunctionId)> = Vec::new();
@@ -1103,16 +1141,23 @@ fn lower_tree_node(
                         match variable.source {
                             ClosureSource::ParentLocal(local) => {
                                 let slot = captured_locals.get_mut(usize::from(local)).ok_or_else(
-                                    || LowerError::Internal("capture local out of range".into()),
+                                    || {
+                                        CompileTreeError::Lower(LowerError::Internal(
+                                            "capture local out of range".into(),
+                                        ))
+                                    },
                                 )?;
                                 *slot = true;
                                 child_parent_locals[ci].push(local);
                             }
                             ClosureSource::ParentArgument(arg) => {
-                                let slot =
-                                    captured_arguments.get_mut(usize::from(arg)).ok_or_else(
-                                        || LowerError::Internal("capture arg out of range".into()),
-                                    )?;
+                                let slot = captured_arguments
+                                    .get_mut(usize::from(arg))
+                                    .ok_or_else(|| {
+                                        CompileTreeError::Lower(LowerError::Internal(
+                                            "capture arg out of range".into(),
+                                        ))
+                                    })?;
                                 *slot = true;
                             }
                             _ => {}
@@ -1128,9 +1173,28 @@ fn lower_tree_node(
                 .into_iter()
                 .map(|(ci, child_id)| (child_id, inferred.get(ci).copied().flatten().cloned()))
                 .collect();
-            (child_parent_locals, child_jobs, named_children)
+            (
+                captured_arguments,
+                captured_locals,
+                child_parent_locals,
+                child_jobs,
+                named_children,
+            )
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            // Leaf function: reuse `LowerScratch` buffers just like `lower_streaming_node`.
+            let mut captured_arguments = std::mem::take(&mut cache.scratch.captured_arguments);
+            captured_arguments.clear();
+            captured_arguments.resize(nparams, false);
+            let mut captured_locals = std::mem::take(&mut cache.scratch.captured_locals);
+            captured_locals.clear();
+            captured_locals.resize(nlocals, false);
+            (
+                captured_arguments,
+                captured_locals,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         };
         // Mapped `arguments` aliases all formal parameters via cells.
         if flags_scan.has_mapped_arguments {
@@ -1139,13 +1203,15 @@ fn lower_tree_node(
 
         // For fast-path functions, `window_locals == total_locals` is already final.
         // For boundary functions (`>= 247` params+locals or `register-stress`) with
-        // child closures, resolve the exact 3-tier layout now so `ParentCaptureSummary`
-        // matches the parent's final `window_locals`.
+        // child closures capturing a `ParentLocal`, resolve the exact 3-tier layout
+        // now so `ParentCaptureSummary` matches the parent's final `window_locals`.
+        let child_captures_parent_local = captured_locals.iter().any(|&c| c);
         let (precomputed, my_summary) = if let Some(prefix) = fast_prefix {
             (None, Some(prefix.to_capture_summary()))
-        } else if !child_jobs.is_empty() {
-            let rpo = func.reachable_rpo();
-            let plan = LoweringPlan::build(
+        } else if !child_jobs.is_empty() && child_captures_parent_local {
+            let rpo = compute_reachable_rpo(func, &mut cache.scratch);
+            let mut plan = std::mem::take(&mut cache.scratch.plan);
+            plan.rebuild(
                 func,
                 &rpo,
                 &captured_arguments,
@@ -1153,11 +1219,21 @@ fn lower_tree_node(
                 &named_children,
                 spec.has_new_target,
                 false,
+                &mut cache.scratch.plan_scratch,
             );
-            let alloc =
-                alloc::allocate(func, &rpo, &plan, spec, None).map_err(LowerError::unsupported)?;
+            cache.scratch.plan_scratch.recycle_after_build();
+            let alloc = alloc::allocate(func, &rpo, &plan, spec, None)
+                .map_err(|e| CompileTreeError::Lower(LowerError::unsupported(e)))?;
             let summary = alloc.layout.to_capture_summary();
             (Some((rpo, plan, alloc)), Some(summary))
+        } else if !child_jobs.is_empty() {
+            (
+                None,
+                Some(ParentCaptureSummary {
+                    first_local: 0,
+                    window_locals: 0,
+                }),
+            )
         } else {
             (None, None)
         };
@@ -1176,24 +1252,70 @@ fn lower_tree_node(
         )
     };
 
-    // 2. Lower all direct children, passing ONLY the compact `ParentCaptureSummary`.
+    // 2. Lower all direct children in ascending `FunctionId` order (matching
+    //    `lower_streaming_node`'s `direct_children` order so unit & atom
+    //    numbering matches streaming even when class field initializers are
+    //    emitted after methods), then assemble `children` in `HirConstant::Child`
+    //    constant order.
     let mut children = Vec::with_capacity(child_jobs.len());
-    for (child_id, child_inferred) in child_jobs {
-        children.push(lower_tree_node(
-            runtime,
-            tree,
-            child_id,
-            my_summary.as_ref(),
-            child_inferred,
-            source,
-            source_index,
-            cache,
-            constants,
-        )?);
+    if !child_jobs.is_empty() {
+        let already_sorted = child_jobs.windows(2).all(|w| w[0].0 <= w[1].0);
+        if already_sorted {
+            for (child_id, child_inferred) in child_jobs {
+                children.push(lower_tree_node(
+                    runtime,
+                    tree,
+                    child_id,
+                    my_summary.as_ref(),
+                    child_inferred,
+                    source,
+                    source_index,
+                    cache,
+                    constants,
+                    validate_compat_stack,
+                )?);
+            }
+        } else {
+            let mut order: Vec<usize> = (0..child_jobs.len()).collect();
+            order.sort_unstable_by_key(|&idx| child_jobs[idx].0);
+            let mut lowered_by_pos: Vec<Option<CodeUnitId>> = vec![None; child_jobs.len()];
+            let mut jobs_opt: Vec<Option<(FunctionId, Option<JsString>)>> =
+                child_jobs.into_iter().map(Some).collect();
+            for pos in order {
+                let (child_id, child_inferred) = jobs_opt[pos].take().expect("unique child slot");
+                lowered_by_pos[pos] = Some(lower_tree_node(
+                    runtime,
+                    tree,
+                    child_id,
+                    my_summary.as_ref(),
+                    child_inferred,
+                    source,
+                    source_index,
+                    cache,
+                    constants,
+                    validate_compat_stack,
+                )?);
+            }
+            for unit in lowered_by_pos {
+                children.push(unit.expect("every child lowered"));
+            }
+        }
     }
 
-    // 3. Take ownership of this `HirFunction`, lower to `CodeUnit`, publish, and DROP it!
-    let function = tree.take_func(func_id);
+    // 3. Take ownership of this `HirFunction`, validate stack limit, lower to
+    //    `CodeUnit`, DROP `HirFunction`, and publish!
+    let mut function = tree.take_func(func_id);
+    if validate_compat_stack {
+        validate_compat_stack_limit(&mut function).map_err(CompileTreeError::Front)?;
+        #[cfg(test)]
+        if let Err(err) = crate::engine::compiler::hir::verify::verify_function(&function) {
+            return Err(CompileTreeError::Front(
+                crate::engine::api::error::Error::internal(format!(
+                    "HIR verification failed: {err}"
+                )),
+            ));
+        }
+    }
     let is_script = parent_summary.is_none() && !matches!(function.kind, FunctionKind::Module);
     let (unit, pool) = lower_single_function(
         runtime,
@@ -1214,13 +1336,13 @@ fn lower_tree_node(
         inferred_name,
         named_children,
         is_script,
-    )?;
-    // Explicitly drop `function` BEFORE `publish`? Wait: `lower_single_function` already
-    // consumed everything it needed from `&function`, so dropping `function` right now frees
-    // the HIR before publishing!
+    )
+    .map_err(CompileTreeError::Lower)?;
     drop(function);
 
-    let id = runtime.publish(unit)?;
+    let id = runtime
+        .publish(unit)
+        .map_err(|e| CompileTreeError::Lower(LowerError::from(e)))?;
     constants.insert(id, pool);
     Ok(id)
 }

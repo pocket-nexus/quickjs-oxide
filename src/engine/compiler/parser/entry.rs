@@ -49,16 +49,16 @@ impl<'source> Parser<'source> {
         )
     }
 
-    #[cfg(test)]
     pub(in crate::engine::compiler) fn parse_script_source(
         source: &'source SourceText,
         filename: JsString,
     ) -> Result<HirTree<'source>, Error> {
-        Self::parse_root(
+        Self::parse_root_with_mode(
             source.carrier(),
             Some(source),
             filename,
             RootCompileContext::Script,
+            ParseMode::Full,
         )
     }
 
@@ -133,6 +133,10 @@ impl<'source> Parser<'source> {
         context: RootCompileContext,
         parse_mode: ParseMode,
     ) -> Result<HirTree<'source>, Error> {
+        #[cfg(test)]
+        crate::engine::compiler::budget::path_probe::record_root_parse(
+            parse_mode == ParseMode::Summary,
+        );
         validate_source_length(source.len())?;
         let is_module = matches!(&context, RootCompileContext::Module);
         let (root_kind, inherited_strict) = match context {
@@ -314,6 +318,8 @@ impl<'source> Parser<'source> {
         skeleton: &HirFunction,
         direct_children: Vec<(FunctionId, Option<LexerCheckpoint>)>,
     ) -> Result<(Box<HirFunction>, Option<module::IrModule>), Error> {
+        #[cfg(test)]
+        crate::engine::compiler::budget::path_probe::record_materialize();
         let outline = skeleton.outline.as_deref().ok_or_else(|| {
             Error::internal("streaming materialize called without FunctionOutline")
         })?;

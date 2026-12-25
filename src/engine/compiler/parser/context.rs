@@ -19,11 +19,11 @@ use crate::engine::compiler::parser::lookahead::LookaheadCache;
 use crate::engine::value::JsString;
 use crate::source::SourceOffset;
 
-/// Parser execution mode for eager (test) vs streaming per-function HIR.
+/// Parser execution mode for single-pass Full vs streaming per-function HIR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum ParseMode {
-    /// Eagerly parse all functions into full HIR blocks (test helpers).
-    #[cfg(test)]
+    /// Parse all functions into full HIR blocks in a single pass (used for
+    /// budget-eligible ordinary scripts and test helpers).
     Full,
     /// Pass 1: parse full source for syntax/early errors, scopes/bindings,
     /// cross-function summaries, and checkpoints with zero `HirBlock`/`HirInsn`.

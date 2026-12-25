@@ -47,7 +47,6 @@ impl PseudoBinding {
 /// Prepend hidden pseudo-local initializations to the entry block of each
 /// function that lazily allocated them. Derived `this` stays in TDZ until
 /// `super()` initializes it.
-#[cfg(test)]
 pub(super) fn install_pseudo_binding_prologues(tree: &mut HirTree) -> Result<(), Error> {
     for slot in &mut tree.functions {
         let Some(function) = slot.as_deref_mut() else {
