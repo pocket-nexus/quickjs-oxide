@@ -573,3 +573,193 @@ fn call_plans_and_slot_reuse_stay_compact() {
         seq_unit.spill_register
     );
 }
+
+#[test]
+fn reused_lowering_plan_rpo_and_named_children_match_fresh_builds() {
+    use super::opt::{LoweringPlan, PlanScratch, fill_named_children, inferred_child_names};
+    use super::{LowerScratch, compute_reachable_rpo};
+    use crate::engine::compiler::compile_script_hir;
+    use crate::engine::compiler::hir::HirConstant;
+    use crate::source::text::SourceText;
+
+    // Diverse functions exercising object literals (<=16 and >16 fields),
+    // ConcatN chains (2-op and 4-op), IncGetElem, ToNumeric+Inc, fused
+    // compare/nullish branches, direct-store retargeting, try/catch, and
+    // inferred/conflicting child names.
+    let source = r#"
+        function bigObj(a, b) {
+            let o1 = { a: 1, b: a, c: b, d: 4 };
+            let o2 = {
+                k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7,
+                k8: 8, k9: 9, k10: 10, k11: 11, k12: 12, k13: 13, k14: 14, k15: 15, k16: 16
+            };
+            let s2 = "hi" + a;
+            let s4 = "a" + a + "b" + b + 1;
+            let k = 0;
+            let arr = [10, 20, 30];
+            let v = arr[++k];
+            k++;
+            let fn1 = function() { return a; };
+            let obj = { m() { return b; } };
+            let dup = a ? function() { return 1; } : function() { return 2; };
+            try {
+                if (a > b) return o1.b + o2.k16 + s2.length + s4.length + v + fn1() + obj.m() + dup();
+            } catch (e) {
+                return e ? 1 : 0;
+            }
+            return k;
+        }
+        function small1(x) { return x + 1; }
+        function small2(x, y) { let z = x * 2; if (z == null) return y; return z; }
+        function empty() {}
+    "#;
+    let text = SourceText::from_utf8(source);
+    let tree = compile_script_hir(&text, "<test>").unwrap();
+
+    let mut scratch = LowerScratch::default();
+    let mut reused_plan = LoweringPlan::default();
+    let mut plan_scratch = PlanScratch::default();
+    let mut name_scratch = Vec::new();
+    let mut named_out = Vec::new();
+
+    // Run twice in forward & reverse order to verify zero stale state across
+    // large -> small -> empty -> large transitions.
+    let order: Vec<usize> = (0..tree.functions.len())
+        .chain((0..tree.functions.len()).rev())
+        .collect();
+    for fid in order {
+        let func = tree.func(fid);
+        let fresh_rpo = func.reachable_rpo();
+        let reused_rpo = compute_reachable_rpo(func, &mut scratch);
+        assert_eq!(reused_rpo, fresh_rpo, "RPO mismatch on function {fid}");
+
+        let child_is_anon: Vec<bool> = func
+            .constants
+            .iter()
+            .map(|c| {
+                if let HirConstant::Child(cid) = *c {
+                    tree.func(cid)
+                        .function_name
+                        .is_none_or(|id| tree.names.name(id).is_empty())
+                } else {
+                    false
+                }
+            })
+            .collect();
+        let expected_named: Vec<bool> = inferred_child_names(func, &child_is_anon)
+            .into_iter()
+            .map(|n| n.is_some())
+            .collect();
+        fill_named_children(func, &child_is_anon, &mut name_scratch, &mut named_out);
+        assert_eq!(
+            named_out, expected_named,
+            "fill_named_children mismatch on function {fid}"
+        );
+
+        let cap_args = vec![false; func.parameters.len()];
+        let cap_locals = vec![false; func.locals.len()];
+        let fresh_plan = LoweringPlan::build(
+            func,
+            &fresh_rpo,
+            &cap_args,
+            &cap_locals,
+            &expected_named,
+            false,
+            true,
+        );
+        reused_plan.rebuild(
+            func,
+            &reused_rpo,
+            &cap_args,
+            &cap_locals,
+            &named_out,
+            false,
+            true,
+            &mut plan_scratch,
+        );
+        plan_scratch.recycle_after_build();
+        assert_eq!(
+            reused_plan, fresh_plan,
+            "reused LoweringPlan diverged from fresh build on function {fid}"
+        );
+
+        reused_plan = reused_plan.recycle();
+        scratch.rpo = reused_rpo;
+    }
+    scratch.plan = reused_plan;
+    scratch.plan_scratch = plan_scratch;
+    scratch.assert_capacities_bounded();
+}
+
+#[test]
+fn large_function_followed_by_small_functions_caps_scratch_and_runs_correctly() {
+    use super::{TreeCache, lower_streaming_node};
+    use crate::engine::compiler::hir::DebugInfoMode;
+    use crate::engine::compiler::parser::context::Parser;
+    use crate::engine::compiler::resolution::resolve_outline_tree;
+    use crate::engine::value::JsString;
+    use crate::source::coordinates::QuickJsSourceLocator;
+    use crate::source::text::SourceText;
+    use oxide_core::FxHashMap;
+    use std::rc::Rc;
+
+    // Build a huge function (> 5,000 VRegs/ops/blocks and > 400 branches/stores)
+    // followed by small functions and verify every scratch buffer stays bounded
+    // while execution results and error positions remain exact.
+    let mut source = String::from("function huge(seed) {\n  let acc = seed;\n");
+    for i in 0..1600 {
+        source.push_str(&format!(
+            "  let v{i} = (acc + {i}) ^ ({m});\n  if ((v{i} & 3) === 0) {{ acc = acc + v{i}; }} else {{ acc = acc - (v{i} & 7); }}\n",
+            m = i % 31
+        ));
+    }
+    source.push_str("  return acc;\n}\n");
+    for i in 0..64 {
+        source.push_str(&format!(
+            "function small{i}(a, b) {{ let r = a + b + {i}; return r > 10 ? r : -r; }}\n"
+        ));
+    }
+    source.push_str("function boom() {\n  throw new Error('pos-check');\n}\n");
+    source.push_str("print(typeof huge(1), small0(5, 6), small63(1, 2));\n");
+    source.push_str("try { boom(); } catch (e) { print(e.message, /:\\d+/.test(e.stack)); }\n");
+
+    // 1. Inspect `TreeCache::scratch` capacities directly after streaming lowering.
+    let text = SourceText::from_utf8(&source);
+    let mut tree =
+        Parser::parse_script_outline(&text, JsString::try_from_utf8("large_small.js").unwrap())
+            .unwrap();
+    resolve_outline_tree(&mut tree).unwrap();
+    let mut rt = runtime();
+    let source_index = QuickJsSourceLocator::from_bytes(text.raw_bytes())
+        .index()
+        .unwrap();
+    let mut cache = TreeCache {
+        debug_info: DebugInfoMode::Full,
+        filename: Some(Rc::<str>::from("large_small.js")),
+        ..TreeCache::default()
+    };
+    let mut constants = FxHashMap::default();
+    let mut compiler = rt.compiler();
+    let root = lower_streaming_node(
+        &mut compiler,
+        &mut tree,
+        0,
+        false,
+        None,
+        None,
+        &text,
+        Some(&source_index),
+        &mut cache,
+        &mut constants,
+        None,
+    )
+    .expect("streaming lower huge+small");
+    cache.scratch.assert_capacities_bounded();
+
+    // Verify all child units + root were published and validated.
+    assert_eq!(compiler.units().tree(root).len(), 67);
+
+    // 2. Execute end-to-end on the core VM and verify outputs + error stack position.
+    let out = super::run_tests::run_on_core(&source);
+    assert_eq!(out, "number 11 66\npos-check true\n");
+}
