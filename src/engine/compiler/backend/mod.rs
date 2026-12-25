@@ -37,7 +37,13 @@ use oxide_core::{
 
 use self::alloc::{Allocation, FrameLayout, FrameSpec, NO_LOC, SCRATCH, SPILLED};
 use self::defer_cell::DeferredCells;
-use self::opt::{DirectStoreTarget, LoweringPlan, PureDef, inferred_child_names};
+#[cfg(test)]
+use self::opt::inferred_child_names;
+use self::opt::{
+    DirectStoreTarget, LoweringPlan, MAX_MAP_SCRATCH_CAP, MAX_SCRATCH_CAP, MAX_SMALL_SCRATCH_CAP,
+    PlanScratch, PureDef, fill_named_children, recycle_vec, shrink_map_if_oversized,
+    shrink_set_if_oversized, shrink_vec_if_oversized,
+};
 use crate::engine::compiler::CompileTreeError;
 use crate::engine::compiler::hir::{
     BinaryOp, BlockId, ClosureSource, ClosureVariableKind, ClosureVariableName, CmpOp,
@@ -459,8 +465,18 @@ pub(crate) fn tree_has_import_call(units: oxide_core::Units<'_>, root: CodeUnitI
 
 /// Reusable scratch vectors across functions in one compilation tree to avoid
 /// per-function heap churn on multi-thousand-function scripts.
+///
+/// Every buffer is strictly scoped to one compilation tree (no global state,
+/// no cross-function references) and capped on recycle so a single large
+/// function never pins oversized allocations across subsequent small functions.
 #[derive(Default)]
 struct LowerScratch {
+    plan: LoweringPlan,
+    plan_scratch: PlanScratch,
+    rpo: Vec<BlockId>,
+    rpo_seen: Vec<bool>,
+    rpo_succ_buf: Vec<BlockId>,
+    rpo_stack: Vec<(BlockId, usize, usize)>,
     block_pc: Vec<Option<u32>>,
     fixups: Vec<(u32, BlockId)>,
     block_head_exit: Vec<BlockId>,
@@ -474,6 +490,168 @@ struct LowerScratch {
     child_ordinal: Vec<u32>,
     this_keys: FxHashSet<u32>,
     store_stubs: Vec<(u32, u8, u32, BlockId)>,
+    moves: Vec<(u32, u32)>,
+    pure_loads: Vec<(u32, PureDef)>,
+    const_vals: Vec<CoreValue>,
+    positions: Vec<SourcePosition>,
+    region_dest: Vec<Option<(u32, u16)>>,
+    region_used: Vec<bool>,
+    handler_entries: Vec<(usize, Handler)>,
+    handler_open: Vec<(RegionId, u32)>,
+    handler_chain: Vec<RegionId>,
+    captured_arguments: Vec<bool>,
+    captured_locals: Vec<bool>,
+    child_is_anon: Vec<bool>,
+    named_children: Vec<bool>,
+    inferred_name_scratch: Vec<u32>,
+}
+
+#[cfg(test)]
+impl LowerScratch {
+    fn assert_capacities_bounded(&self) {
+        assert!(self.plan.max_retained_vec_capacity() <= MAX_SCRATCH_CAP);
+        assert!(self.plan.max_retained_map_capacity() <= MAX_MAP_SCRATCH_CAP);
+        assert!(self.plan_scratch.max_retained_capacity() <= MAX_SCRATCH_CAP);
+        for (name, cap) in [
+            ("rpo", self.rpo.capacity()),
+            ("rpo_seen", self.rpo_seen.capacity()),
+            ("rpo_succ_buf", self.rpo_succ_buf.capacity()),
+            ("block_pc", self.block_pc.capacity()),
+            ("fixups", self.fixups.capacity()),
+            ("block_head_exit", self.block_head_exit.capacity()),
+            ("origin_sites", self.origin_sites.capacity()),
+            ("origin_regions", self.origin_regions.capacity()),
+            ("pool_index", self.pool_index.capacity()),
+            ("name_keys", self.name_keys.capacity()),
+            ("local_keys", self.local_keys.capacity()),
+            ("child_ordinal", self.child_ordinal.capacity()),
+            ("positions", self.positions.capacity()),
+            ("child_is_anon", self.child_is_anon.capacity()),
+            ("named_children", self.named_children.capacity()),
+            (
+                "inferred_name_scratch",
+                self.inferred_name_scratch.capacity(),
+            ),
+        ] {
+            assert!(
+                cap <= MAX_SCRATCH_CAP,
+                "LowerScratch.{name} retained capacity {cap} > {MAX_SCRATCH_CAP}"
+            );
+        }
+        for (name, cap) in [
+            ("rpo_stack", self.rpo_stack.capacity()),
+            ("store_stubs", self.store_stubs.capacity()),
+            ("moves", self.moves.capacity()),
+            ("pure_loads", self.pure_loads.capacity()),
+            ("const_vals", self.const_vals.capacity()),
+            ("region_dest", self.region_dest.capacity()),
+            ("region_used", self.region_used.capacity()),
+            ("handler_entries", self.handler_entries.capacity()),
+            ("handler_open", self.handler_open.capacity()),
+            ("handler_chain", self.handler_chain.capacity()),
+            ("captured_arguments", self.captured_arguments.capacity()),
+            ("captured_locals", self.captured_locals.capacity()),
+        ] {
+            assert!(
+                cap <= MAX_SMALL_SCRATCH_CAP,
+                "LowerScratch.{name} retained capacity {cap} > {MAX_SMALL_SCRATCH_CAP}"
+            );
+        }
+        for (name, cap) in [
+            ("checked", self.checked.capacity()),
+            ("literal_creator_pc", self.literal_creator_pc.capacity()),
+            ("this_keys", self.this_keys.capacity()),
+        ] {
+            assert!(
+                cap <= MAX_MAP_SCRATCH_CAP,
+                "LowerScratch.{name} retained capacity {cap} > {MAX_MAP_SCRATCH_CAP}"
+            );
+        }
+    }
+}
+
+/// Compute reverse-postorder of blocks reachable from `BlockId::ENTRY`,
+/// matching [`HirFunction::reachable_rpo`] while reusing `LowerScratch`
+/// buffers and releasing oversized working storage immediately after traversal.
+fn compute_reachable_rpo(function: &HirFunction, scratch: &mut LowerScratch) -> Vec<BlockId> {
+    let mut order = std::mem::take(&mut scratch.rpo);
+    order.clear();
+    let n = function.blocks.len();
+    if n == 0 {
+        return order;
+    }
+    if n == 1 {
+        order.push(BlockId::ENTRY);
+        return order;
+    }
+
+    order.reserve(n);
+    scratch.rpo_seen.clear();
+    scratch.rpo_seen.resize(n, false);
+    scratch.rpo_succ_buf.clear();
+    scratch.rpo_succ_buf.reserve(n * 2);
+    scratch.rpo_stack.clear();
+    scratch.rpo_stack.reserve(16);
+
+    let seen = &mut scratch.rpo_seen;
+    let succ_buf = &mut scratch.rpo_succ_buf;
+    let stack = &mut scratch.rpo_stack;
+
+    let push_succs = |bb: BlockId, succ_buf: &mut Vec<BlockId>| -> (usize, usize) {
+        let start = succ_buf.len();
+        let block = &function.blocks[bb.index()];
+        block.term.for_each_succ(|s| succ_buf.push(s));
+        let mut r = block.region;
+        while !r.is_none() {
+            let reg = function.regions[r.index()];
+            if let HirRegionKind::Catch { handler } = reg.kind {
+                succ_buf.push(handler);
+            }
+            r = reg.parent;
+        }
+        let end = succ_buf.len();
+        let slice = &mut succ_buf[start..end];
+        if slice.len() == 2 {
+            if slice[0].0 < slice[1].0 {
+                slice.swap(0, 1);
+            }
+        } else if slice.len() > 2 {
+            slice.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        (start, end)
+    };
+
+    seen[BlockId::ENTRY.index()] = true;
+    let (s, e) = push_succs(BlockId::ENTRY, succ_buf);
+    stack.push((BlockId::ENTRY, s, e));
+    while let Some((bb, idx, end)) = stack.last_mut() {
+        if *idx < *end {
+            let next = succ_buf[*idx];
+            *idx += 1;
+            if !seen[next.index()] {
+                seen[next.index()] = true;
+                let (ns, ne) = push_succs(next, succ_buf);
+                stack.push((next, ns, ne));
+            }
+        } else {
+            let bb = *bb;
+            stack.pop();
+            order.push(bb);
+        }
+    }
+    order.reverse();
+
+    shrink_vec_if_oversized(&mut scratch.rpo_seen, MAX_SCRATCH_CAP);
+    shrink_vec_if_oversized(&mut scratch.rpo_succ_buf, MAX_SCRATCH_CAP);
+    shrink_vec_if_oversized(&mut scratch.rpo_stack, MAX_SMALL_SCRATCH_CAP);
+    order
+}
+
+struct DirectChildState {
+    id: FunctionId,
+    captured_locals: Vec<u16>,
+    unit: Option<CodeUnitId>,
+    is_anonymous: bool,
 }
 
 /// Shared string/key cache and reusable scratch buffers across one tree.
@@ -511,9 +689,7 @@ fn lower_streaming_node(
         mut captured_arguments,
         captured_locals,
         child_skip_pairs,
-        child_jobs,
-        child_captured_locals,
-        child_is_anonymous_map,
+        mut direct_children,
     ) = {
         let func = tree.func(func_id);
         if func.has_with_statement {
@@ -540,96 +716,134 @@ fn lower_streaming_node(
         };
         let fast_prefix = FrameLayout::fast_prefix(spec);
 
-        let mut captured_arguments = vec![false; func.parameters.len()];
-        let mut captured_locals = vec![false; func.locals.len()];
-        let mut child_skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)> =
-            Vec::with_capacity(outline.direct_children.len());
-        let mut child_jobs: Vec<(FunctionId, Option<JsString>)> =
-            Vec::with_capacity(outline.direct_children.len());
-        let mut child_captured_locals: Vec<(FunctionId, Vec<u16>)> =
-            Vec::with_capacity(outline.direct_children.len());
-        let mut child_is_anonymous_map: Vec<(FunctionId, bool)> =
-            Vec::with_capacity(outline.direct_children.len());
+        let nparams = func.parameters.len();
+        let nlocals = func.locals.len();
+        if outline.direct_children.is_empty() {
+            // Leaf function (the common case): no recursive child calls will
+            // run before `lower_single_function`, so reuse `LowerScratch`.
+            let mut captured_arguments = std::mem::take(&mut cache.scratch.captured_arguments);
+            captured_arguments.clear();
+            captured_arguments.resize(nparams, false);
+            let mut captured_locals = std::mem::take(&mut cache.scratch.captured_locals);
+            captured_locals.clear();
+            captured_locals.resize(nlocals, false);
+            (
+                spec,
+                fast_prefix,
+                captured_arguments,
+                captured_locals,
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let mut captured_arguments = vec![false; nparams];
+            let mut captured_locals = vec![false; nlocals];
+            let mut child_skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)> =
+                Vec::with_capacity(outline.direct_children.len());
+            let mut direct_children: Vec<DirectChildState> =
+                Vec::with_capacity(outline.direct_children.len());
 
-        for &child_id in &outline.direct_children {
-            debug_assert!(
-                child_skip_pairs
-                    .last()
-                    .is_none_or(|&(prev, _)| prev < child_id),
-                "direct_children must be strictly ascending by FunctionId"
-            );
-            let child = tree.func(child_id);
-            let child_outline = child.outline.as_deref().ok_or_else(|| {
-                CompileTreeError::Lower(LowerError::Internal(
-                    "child missing FunctionOutline".into(),
-                ))
-            })?;
-            let is_anon = child
-                .function_name
-                .is_none_or(|name_id| tree.names.name(name_id).is_empty());
-            let mut my_locals = Vec::new();
-            for variable in &child.closure_variables {
-                match variable.source {
-                    ClosureSource::ParentLocal(local) => {
-                        let slot =
-                            captured_locals.get_mut(usize::from(local)).ok_or_else(|| {
-                                CompileTreeError::Lower(LowerError::Internal(
-                                    "capture local out of range".into(),
-                                ))
-                            })?;
-                        *slot = true;
-                        my_locals.push(local);
-                    }
-                    ClosureSource::ParentArgument(arg) => {
-                        let slot =
-                            captured_arguments
-                                .get_mut(usize::from(arg))
-                                .ok_or_else(|| {
+            for &child_id in &outline.direct_children {
+                debug_assert!(
+                    child_skip_pairs
+                        .last()
+                        .is_none_or(|&(prev, _)| prev < child_id),
+                    "direct_children must be strictly ascending by FunctionId"
+                );
+                let child = tree.func(child_id);
+                let child_outline = child.outline.as_deref().ok_or_else(|| {
+                    CompileTreeError::Lower(LowerError::Internal(
+                        "child missing FunctionOutline".into(),
+                    ))
+                })?;
+                let is_anon = child
+                    .function_name
+                    .is_none_or(|name_id| tree.names.name(name_id).is_empty());
+                let mut my_locals = Vec::new();
+                for variable in &child.closure_variables {
+                    match variable.source {
+                        ClosureSource::ParentLocal(local) => {
+                            let slot =
+                                captured_locals.get_mut(usize::from(local)).ok_or_else(|| {
                                     CompileTreeError::Lower(LowerError::Internal(
-                                        "capture arg out of range".into(),
+                                        "capture local out of range".into(),
                                     ))
                                 })?;
-                        *slot = true;
+                            *slot = true;
+                            my_locals.push(local);
+                        }
+                        ClosureSource::ParentArgument(arg) => {
+                            let slot =
+                                captured_arguments
+                                    .get_mut(usize::from(arg))
+                                    .ok_or_else(|| {
+                                        CompileTreeError::Lower(LowerError::Internal(
+                                            "capture arg out of range".into(),
+                                        ))
+                                    })?;
+                            *slot = true;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                child_skip_pairs.push((child_id, child_outline.resume_checkpoint));
+                direct_children.push(DirectChildState {
+                    id: child_id,
+                    captured_locals: my_locals,
+                    unit: None,
+                    is_anonymous: is_anon,
+                });
             }
-            child_skip_pairs.push((child_id, child_outline.resume_checkpoint));
-            child_jobs.push((child_id, child_outline.inferred_name.clone()));
-            child_captured_locals.push((child_id, my_locals));
-            child_is_anonymous_map.push((child_id, is_anon));
+            (
+                spec,
+                fast_prefix,
+                captured_arguments,
+                captured_locals,
+                child_skip_pairs,
+                direct_children,
+            )
         }
-        (
-            spec,
-            fast_prefix,
-            captured_arguments,
-            captured_locals,
-            child_skip_pairs,
-            child_jobs,
-            child_captured_locals,
-            child_is_anonymous_map,
-        )
     };
 
-    // Helper: map per-constant `child_parent_locals`, `named_children`, and
-    // ordered `CodeUnitId`s from a materialized `HirFunction`.
+    // Helper: map per-constant `child_parent_locals` and `named_children`
+    // from a materialized `HirFunction`, moving `captured_locals` out of
+    // `direct_children` without cloning and reusing `LowerScratch` for
+    // anonymous-name inference.
     // `direct_children` is strictly ascending by `FunctionId`, so binary search is O(log N).
-    let build_constant_child_tables = |function: &HirFunction| -> (Vec<Vec<u16>>, Vec<bool>) {
-        if child_captured_locals.is_empty() {
+    let build_constant_child_tables = |function: &HirFunction,
+                                       direct_children: &mut [DirectChildState],
+                                       need_cpl: bool,
+                                       scratch: &mut LowerScratch|
+     -> (Vec<Vec<u16>>, Vec<bool>) {
+        if direct_children.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let mut cpl: Vec<Vec<u16>> = vec![Vec::new(); function.constants.len()];
-        let mut child_is_anon = vec![false; function.constants.len()];
+        let nconsts = function.constants.len();
+        let mut cpl: Vec<Vec<u16>> = if need_cpl {
+            vec![Vec::new(); nconsts]
+        } else {
+            Vec::new()
+        };
+        scratch.child_is_anon.clear();
+        scratch.child_is_anon.resize(nconsts, false);
         for (ci, constant) in function.constants.iter().enumerate() {
             if let HirConstant::Child(cid) = *constant
-                && let Ok(idx) = child_captured_locals.binary_search_by_key(&cid, |(id, _)| *id)
+                && let Ok(idx) = direct_children.binary_search_by_key(&cid, |c| c.id)
             {
-                cpl[ci] = child_captured_locals[idx].1.clone();
-                child_is_anon[ci] = child_is_anonymous_map[idx].1;
+                if need_cpl {
+                    cpl[ci] = std::mem::take(&mut direct_children[idx].captured_locals);
+                }
+                scratch.child_is_anon[ci] = direct_children[idx].is_anonymous;
             }
         }
-        let inferred = inferred_child_names(function, &child_is_anon);
-        let named: Vec<bool> = inferred.iter().map(Option::is_some).collect();
+        let mut named = std::mem::take(&mut scratch.named_children);
+        fill_named_children(
+            function,
+            &scratch.child_is_anon,
+            &mut scratch.inferred_name_scratch,
+            &mut named,
+        );
+        shrink_vec_if_oversized(&mut scratch.child_is_anon, MAX_SCRATCH_CAP);
         (cpl, named)
     };
 
@@ -661,108 +875,126 @@ fn lower_streaming_node(
     //    any `ParentLocal`): lower ALL children FIRST so peak simultaneous live
     //    full `HirFunction`s stays 1!
     let child_captures_parent_local = captured_locals.iter().any(|&c| c);
-    let (function, flags_scan, precomputed, child_parent_locals, named_children, lowered_children) =
-        if fast_prefix.is_some() || child_jobs.is_empty() || !child_captures_parent_local {
-            let my_summary = Some(fast_prefix.map_or(
-                ParentCaptureSummary {
-                    first_local: 0,
-                    window_locals: 0,
-                },
-                FrameLayout::to_capture_summary,
-            ));
-            let mut lowered_map: Vec<(FunctionId, CodeUnitId)> =
-                Vec::with_capacity(child_jobs.len());
-            for (child_id, child_inferred) in child_jobs {
-                let uid = lower_streaming_node(
-                    runtime,
-                    tree,
-                    child_id,
-                    in_module,
-                    my_summary.as_ref(),
-                    child_inferred,
-                    source,
-                    source_index,
-                    cache,
-                    constants,
-                    None,
-                )?;
-                lowered_map.push((child_id, uid));
-            }
-            let function = materialize_and_resolve(tree, child_skip_pairs)?;
-            let flags_scan = scan_func_op_flags(&function);
-            if flags_scan.has_mapped_arguments {
-                captured_arguments.fill(true);
-            }
-            let (cpl, named) = build_constant_child_tables(&function);
-            (function, flags_scan, None, cpl, named, lowered_map)
-        } else {
-            // Rare slow path (`>= 247` params+locals or `register-stress` parent
-            // with children): compute exact 3-tier layout so `ParentCaptureSummary`
-            // matches `window_locals`, then lower & drop children before lowering parent.
-            let function = materialize_and_resolve(tree, child_skip_pairs)?;
-            let flags_scan = scan_func_op_flags(&function);
-            if flags_scan.has_mapped_arguments {
-                captured_arguments.fill(true);
-            }
-            let (cpl, named) = build_constant_child_tables(&function);
-            let rpo = function.reachable_rpo();
-            let plan = LoweringPlan::build(
-                &function,
-                &rpo,
-                &captured_arguments,
-                &captured_locals,
-                &named,
-                spec.has_new_target,
-                false,
-            );
-            let alloc = alloc::allocate(&function, &rpo, &plan, spec, None)
-                .map_err(|e| CompileTreeError::Lower(LowerError::unsupported(e)))?;
-            let my_summary = alloc.layout.to_capture_summary();
-            let mut lowered_map: Vec<(FunctionId, CodeUnitId)> =
-                Vec::with_capacity(child_jobs.len());
-            for (child_id, child_inferred) in child_jobs {
-                let uid = lower_streaming_node(
-                    runtime,
-                    tree,
-                    child_id,
-                    in_module,
-                    Some(&my_summary),
-                    child_inferred,
-                    source,
-                    source_index,
-                    cache,
-                    constants,
-                    None,
-                )?;
-                lowered_map.push((child_id, uid));
-            }
-            (
-                function,
-                flags_scan,
-                Some((rpo, plan, alloc)),
-                cpl,
-                named,
-                lowered_map,
-            )
-        };
+    let (function, flags_scan, precomputed, child_parent_locals, named_children) = if fast_prefix
+        .is_some()
+        || direct_children.is_empty()
+        || !child_captures_parent_local
+    {
+        let my_summary = Some(fast_prefix.map_or(
+            ParentCaptureSummary {
+                first_local: 0,
+                window_locals: 0,
+            },
+            FrameLayout::to_capture_summary,
+        ));
+        for child in &mut direct_children {
+            let child_inferred = tree.functions[child.id]
+                .as_mut()
+                .and_then(|f| f.outline.as_deref_mut())
+                .and_then(|o| o.inferred_name.take());
+            let uid = lower_streaming_node(
+                runtime,
+                tree,
+                child.id,
+                in_module,
+                my_summary.as_ref(),
+                child_inferred,
+                source,
+                source_index,
+                cache,
+                constants,
+                None,
+            )?;
+            child.unit = Some(uid);
+        }
+        let function = materialize_and_resolve(tree, child_skip_pairs)?;
+        let flags_scan = scan_func_op_flags(&function);
+        if flags_scan.has_mapped_arguments {
+            captured_arguments.fill(true);
+        }
+        let need_cpl = child_captures_parent_local || flags_scan.has_close_local;
+        let (cpl, named) = build_constant_child_tables(
+            &function,
+            &mut direct_children,
+            need_cpl,
+            &mut cache.scratch,
+        );
+        (function, flags_scan, None, cpl, named)
+    } else {
+        // Rare slow path (`>= 247` params+locals or `register-stress` parent
+        // with children): compute exact 3-tier layout so `ParentCaptureSummary`
+        // matches `window_locals`, then lower & drop children before lowering parent.
+        let function = materialize_and_resolve(tree, child_skip_pairs)?;
+        let flags_scan = scan_func_op_flags(&function);
+        if flags_scan.has_mapped_arguments {
+            captured_arguments.fill(true);
+        }
+        let (cpl, named) =
+            build_constant_child_tables(&function, &mut direct_children, true, &mut cache.scratch);
+        let rpo = compute_reachable_rpo(&function, &mut cache.scratch);
+        let mut plan = std::mem::take(&mut cache.scratch.plan);
+        plan.rebuild(
+            &function,
+            &rpo,
+            &captured_arguments,
+            &captured_locals,
+            &named,
+            spec.has_new_target,
+            false,
+            &mut cache.scratch.plan_scratch,
+        );
+        cache.scratch.plan_scratch.recycle_after_build();
+        let alloc = alloc::allocate(&function, &rpo, &plan, spec, None)
+            .map_err(|e| CompileTreeError::Lower(LowerError::unsupported(e)))?;
+        let my_summary = alloc.layout.to_capture_summary();
+        for child in &mut direct_children {
+            let child_inferred = tree.functions[child.id]
+                .as_mut()
+                .and_then(|f| f.outline.as_deref_mut())
+                .and_then(|o| o.inferred_name.take());
+            let uid = lower_streaming_node(
+                runtime,
+                tree,
+                child.id,
+                in_module,
+                Some(&my_summary),
+                child_inferred,
+                source,
+                source_index,
+                cache,
+                constants,
+                None,
+            )?;
+            child.unit = Some(uid);
+        }
+        (function, flags_scan, Some((rpo, plan, alloc)), cpl, named)
+    };
 
     // Order `children` to match `function.constants`'s `HirConstant::Child` order.
-    let mut children = Vec::with_capacity(lowered_children.len());
-    for constant in &function.constants {
-        if let HirConstant::Child(cid) = *constant {
-            let idx = lowered_children
-                .binary_search_by_key(&cid, |&(id, _)| id)
-                .map_err(|_| {
+    let mut children = Vec::with_capacity(direct_children.len());
+    if !direct_children.is_empty() {
+        for constant in &function.constants {
+            if let HirConstant::Child(cid) = *constant {
+                let idx = direct_children
+                    .binary_search_by_key(&cid, |c| c.id)
+                    .map_err(|_| {
+                        CompileTreeError::Lower(LowerError::Internal(
+                            "lowered child CodeUnit missing".into(),
+                        ))
+                    })?;
+                let uid = direct_children[idx].unit.ok_or_else(|| {
                     CompileTreeError::Lower(LowerError::Internal(
                         "lowered child CodeUnit missing".into(),
                     ))
                 })?;
-            children.push(lowered_children[idx].1);
-            if let Some(ids) = out_child_ids.as_deref_mut() {
-                ids.push(cid);
+                children.push(uid);
+                if let Some(ids) = out_child_ids.as_deref_mut() {
+                    ids.push(cid);
+                }
             }
         }
     }
+    drop(direct_children);
 
     // 3. Lower this single `HirFunction`, immediately DROP it and its skeleton,
     //    and publish the `CodeUnit`.
@@ -1063,9 +1295,10 @@ fn lower_single_function(
     let (rpo, plan, alloc) = if let Some(pre) = precomputed {
         pre
     } else {
-        let rpo = function.reachable_rpo();
+        let rpo = compute_reachable_rpo(function, &mut cache.scratch);
         let allow_concat = fast_prefix.is_some();
-        let plan = LoweringPlan::build(
+        let mut plan = std::mem::take(&mut cache.scratch.plan);
+        plan.rebuild(
             function,
             &rpo,
             &captured_arguments,
@@ -1073,11 +1306,16 @@ fn lower_single_function(
             &named_children,
             spec.has_new_target,
             allow_concat,
+            &mut cache.scratch.plan_scratch,
         );
+        cache.scratch.plan_scratch.recycle_after_build();
         let alloc = alloc::allocate(function, &rpo, &plan, spec, fast_prefix)
             .map_err(LowerError::unsupported)?;
         (rpo, plan, alloc)
     };
+    if cache.scratch.named_children.capacity() == 0 {
+        cache.scratch.named_children = recycle_vec(named_children, MAX_SCRATCH_CAP);
+    }
     let deferred_cells =
         DeferredCells::plan(function, &rpo, &captured_locals, &child_parent_locals);
     let dead_closes = if flags_scan.has_close_local {
@@ -1085,6 +1323,7 @@ fn lower_single_function(
     } else {
         FxHashSet::default()
     };
+    drop(child_parent_locals);
 
     let mut lowerer = HirLowerer::new(
         runtime,
@@ -1102,6 +1341,7 @@ fn lower_single_function(
         dead_closes,
         is_script,
         inferred_name,
+        !children.is_empty(),
     );
     lowerer.prologue()?;
     lowerer.emit_blocks()?;
@@ -1162,6 +1402,16 @@ struct HirLowerer<'a, 'c> {
     max_temp_used: u32,
     /// Pending `ForInNext` store stubs when key_param is spilled: `(jump_pc, src_reg, dest_loc, target_block)`.
     store_stubs: Vec<(u32, u8, u32, BlockId)>,
+    /// Reusable move/constant/array/position/handler scratch buffers moved out of `TreeCache::scratch`.
+    moves: Vec<(u32, u32)>,
+    pure_loads: Vec<(u32, PureDef)>,
+    const_vals: Vec<CoreValue>,
+    positions: Vec<SourcePosition>,
+    region_dest: Vec<Option<(u32, u16)>>,
+    region_used: Vec<bool>,
+    handler_entries: Vec<(usize, Handler)>,
+    handler_open: Vec<(RegionId, u32)>,
+    handler_chain: Vec<RegionId>,
 }
 
 impl<'a, 'c> HirLowerer<'a, 'c> {
@@ -1182,43 +1432,71 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         dead_closes: FxHashSet<(BlockId, usize)>,
         is_script: bool,
         inferred_name: Option<JsString>,
+        has_children: bool,
     ) -> Self {
         let mut scratch = std::mem::take(&mut cache.scratch);
+        // Keep `plan_scratch`, `rpo_*`, and child-name scratch inside `cache.scratch`
+        // while moving per-lowerer buffers into `self`.
+        cache.scratch.plan_scratch = scratch.plan_scratch;
+        cache.scratch.rpo_seen = scratch.rpo_seen;
+        cache.scratch.rpo_succ_buf = scratch.rpo_succ_buf;
+        cache.scratch.rpo_stack = scratch.rpo_stack;
+        cache.scratch.child_is_anon = scratch.child_is_anon;
+        cache.scratch.named_children = scratch.named_children;
+        cache.scratch.inferred_name_scratch = scratch.inferred_name_scratch;
+        cache.scratch.captured_arguments = scratch.captured_arguments;
+        cache.scratch.captured_locals = scratch.captured_locals;
+
         scratch.child_ordinal.clear();
-        scratch
-            .child_ordinal
-            .resize(function.constants.len(), NO_SLOT);
-        let mut next_child = 0u32;
-        for (ci, c) in function.constants.iter().enumerate() {
-            if matches!(c, HirConstant::Child(_)) {
-                scratch.child_ordinal[ci] = next_child;
-                next_child += 1;
+        if has_children {
+            scratch
+                .child_ordinal
+                .resize(function.constants.len(), NO_SLOT);
+            let mut next_child = 0u32;
+            for (ci, c) in function.constants.iter().enumerate() {
+                if matches!(c, HirConstant::Child(_)) {
+                    scratch.child_ordinal[ci] = next_child;
+                    next_child += 1;
+                }
             }
         }
-        let est_insns: usize = rpo
-            .iter()
-            .map(|&bb| function.blocks[bb.index()].ops.len() + 1)
-            .sum();
+        let est_insns = (plan.total_ops + rpo.len()).max(8);
+        // Reserve up to `MAX_SCRATCH_CAP` for reusable emission buffers so
+        // normal functions avoid growth reallocs without over-reserving on
+        // huge root scripts where pure/skipped ops deflate emitted PC count.
+        let origin_reserve = est_insns.min(MAX_SCRATCH_CAP);
         let max_temp_used = alloc.num_temps;
         scratch.block_pc.clear();
         scratch.block_pc.resize(function.blocks.len(), None);
         scratch.fixups.clear();
+        if rpo.len() > 1 {
+            scratch.fixups.reserve(rpo.len().min(MAX_SCRATCH_CAP));
+        }
         scratch.block_head_exit.clear();
         scratch
             .block_head_exit
             .resize(function.blocks.len(), BlockId::NONE);
         scratch.origin_sites.clear();
+        scratch.origin_sites.reserve(origin_reserve);
         scratch.origin_regions.clear();
+        scratch.origin_regions.reserve(origin_reserve);
         scratch.checked.clear();
         scratch.literal_creator_pc.clear();
+        // Lazily resized on first use in `pool_slot` / `name_key` / `local_key`.
         scratch.pool_index.clear();
-        scratch.pool_index.resize(function.constants.len(), NO_SLOT);
         scratch.name_keys.clear();
-        scratch.name_keys.resize(function.constants.len(), None);
         scratch.local_keys.clear();
-        scratch.local_keys.resize(function.locals.len(), None);
         scratch.this_keys.clear();
         scratch.store_stubs.clear();
+        scratch.moves.clear();
+        scratch.pure_loads.clear();
+        scratch.const_vals.clear();
+        scratch.positions.clear();
+        scratch.region_dest.clear();
+        scratch.region_used.clear();
+        scratch.handler_entries.clear();
+        scratch.handler_open.clear();
+        scratch.handler_chain.clear();
         Self {
             runtime,
             function,
@@ -1235,7 +1513,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             dead_closes,
             is_script,
             inferred_name,
-            builder: CodeBuilder::with_capacity(est_insns.max(8)),
+            builder: CodeBuilder::with_capacity(est_insns),
             block_pc: scratch.block_pc,
             fixups: scratch.fixups,
             block_head_exit: scratch.block_head_exit,
@@ -1256,6 +1534,15 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             current_scratch_base: 0,
             max_temp_used,
             store_stubs: scratch.store_stubs,
+            moves: scratch.moves,
+            pure_loads: scratch.pure_loads,
+            const_vals: scratch.const_vals,
+            positions: scratch.positions,
+            region_dest: scratch.region_dest,
+            region_used: scratch.region_used,
+            handler_entries: scratch.handler_entries,
+            handler_open: scratch.handler_open,
+            handler_chain: scratch.handler_chain,
         }
     }
 
@@ -1392,29 +1679,40 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         self.mov(b, u32::from(rb))
     }
 
-    /// Parallel move `dst <- src` for distinct destinations; breaks cycles with `Swap`.
-    fn parallel_move(&mut self, mut moves: Vec<(u32, u32)>) -> Result<(), LowerError> {
-        moves.retain(|&(dst, src)| dst != src);
-        while !moves.is_empty() {
-            let free = moves
+    /// Parallel move `dst <- src` for distinct destinations in `self.moves`;
+    /// breaks cycles with `Swap`.
+    fn parallel_move_scratch(&mut self) -> Result<(), LowerError> {
+        self.moves.retain(|&(dst, src)| dst != src);
+        while !self.moves.is_empty() {
+            let free = self
+                .moves
                 .iter()
-                .position(|&(dst, _)| moves.iter().all(|&(_, src)| src != dst));
+                .position(|&(dst, _)| self.moves.iter().all(|&(_, src)| src != dst));
             if let Some(index) = free {
-                let (dst, src) = moves.remove(index);
+                let (dst, src) = self.moves.remove(index);
                 self.mov(dst, src)?;
                 continue;
             }
-            let (dst, src) = moves.remove(0);
+            let (dst, src) = self.moves.remove(0);
             self.swap(dst, src)?;
-            for pending in &mut moves {
+            for pending in &mut self.moves {
                 if pending.1 == dst {
                     pending.1 = src;
                 } else if pending.1 == src {
                     pending.1 = dst;
                 }
             }
-            moves.retain(|&(dst, src)| dst != src);
+            self.moves.retain(|&(dst, src)| dst != src);
         }
+        Ok(())
+    }
+
+    fn emit_pure_loads_scratch(&mut self) -> Result<(), LowerError> {
+        for i in 0..self.pure_loads.len() {
+            let (dst, pure) = self.pure_loads[i];
+            self.load_pure_into(dst, pure)?;
+        }
+        self.pure_loads.clear();
         Ok(())
     }
 
@@ -1612,16 +1910,26 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
     /// Copy `operands` into consecutive registers `base .. base + operands.len()` safely.
     fn populate_consecutive(&mut self, base: u8, operands: &[VReg]) -> Result<(), LowerError> {
+        self.populate_consecutive_with_prefix(base, None, operands)
+    }
+
+    /// Copy `prefix` (if any) followed by `rest` into consecutive registers safely.
+    fn populate_consecutive_with_prefix(
+        &mut self,
+        base: u8,
+        prefix: Option<VReg>,
+        rest: &[VReg],
+    ) -> Result<(), LowerError> {
         let base_u32 = u32::from(base);
         // Step 1: parallel-move all operands that live in registers/slots.
-        let mut moves = Vec::new();
-        let mut constants: Vec<(u32, PureDef)> = Vec::new();
-        for (idx, &v) in operands.iter().enumerate() {
+        self.moves.clear();
+        self.pure_loads.clear();
+        for (idx, v) in prefix.into_iter().chain(rest.iter().copied()).enumerate() {
             let dst = base_u32 + idx as u32;
             if let Some(src) = self.vreg_direct_loc(v) {
-                moves.push((dst, src));
+                self.moves.push((dst, src));
             } else if let Some(pure) = self.plan.pure_def[v.index()] {
-                constants.push((dst, pure));
+                self.pure_loads.push((dst, pure));
             } else {
                 return Err(LowerError::Internal(format!(
                     "operand VReg {:?} has no location",
@@ -1629,12 +1937,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 )));
             }
         }
-        self.parallel_move(moves)?;
+        self.parallel_move_scratch()?;
         // Step 2: load pure constants directly into their target slots (no conflict with moves!).
-        for (dst, pure) in constants {
-            self.load_pure_into(dst, pure)?;
-        }
-        Ok(())
+        self.emit_pure_loads_scratch()
     }
 
     /// Whether edge moves for `args` into `target`'s block parameters are a no-op
@@ -1667,8 +1972,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         let params = &self.function.blocks[target.index()].params;
         let arg_slice =
             &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
-        let mut moves = Vec::new();
-        let mut constants = Vec::new();
+        self.moves.clear();
+        self.pure_loads.clear();
         for (&param, &arg) in params.iter().zip(arg_slice.iter()) {
             let slot = self.alloc.vreg_slot[param.index()];
             if slot == NO_LOC {
@@ -1676,9 +1981,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             }
             let dst = self.alloc.layout.temp(slot);
             if let Some(src) = self.vreg_direct_loc(arg) {
-                moves.push((dst, src));
+                self.moves.push((dst, src));
             } else if let Some(pure) = self.plan.pure_def[arg.index()] {
-                constants.push((dst, pure));
+                self.pure_loads.push((dst, pure));
             } else {
                 return Err(LowerError::Internal(format!(
                     "edge arg VReg {:?} has no location",
@@ -1686,11 +1991,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 )));
             }
         }
-        self.parallel_move(moves)?;
-        for (dst, pure) in constants {
-            self.load_pure_into(dst, pure)?;
-        }
-        Ok(())
+        self.parallel_move_scratch()?;
+        self.emit_pure_loads_scratch()
     }
 
     // ---- keys, atoms, constants ----
@@ -1715,7 +2017,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn name_key(&mut self, const_idx: u32) -> Result<PropertyKey, LowerError> {
-        if let Some(&Some(k)) = self.name_keys.get(const_idx as usize) {
+        if self.name_keys.is_empty() {
+            self.name_keys.resize(self.function.constants.len(), None);
+        } else if let Some(&Some(k)) = self.name_keys.get(const_idx as usize) {
             return Ok(k);
         }
         let s = match self.function.constants.get(const_idx as usize) {
@@ -1747,7 +2051,9 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn local_key(&mut self, local: u16) -> Result<PropertyKey, LowerError> {
-        if let Some(&Some(k)) = self.local_keys.get(usize::from(local)) {
+        if self.local_keys.is_empty() {
+            self.local_keys.resize(self.function.locals.len(), None);
+        } else if let Some(&Some(k)) = self.local_keys.get(usize::from(local)) {
             return Ok(k);
         }
         let info = self
@@ -1794,7 +2100,10 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn pool_slot(&mut self, idx: u32) -> Result<u32, LowerError> {
-        if let Some(&slot) = self.pool_index.get(idx as usize)
+        if self.pool_index.is_empty() {
+            self.pool_index
+                .resize(self.function.constants.len(), NO_SLOT);
+        } else if let Some(&slot) = self.pool_index.get(idx as usize)
             && slot != NO_SLOT
         {
             return Ok(slot);
@@ -2149,9 +2458,12 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
         // ConcatN chain root?
         if !self.plan.concat_chains.is_empty()
-            && let Some(operands) = self.plan.concat_chains.get(&(bb, ii)).cloned()
+            && let Some(chain) = self.plan.concat_chains.get(&(bb, ii))
         {
-            return self.emit_concat_n(bb, ii, insn.dst, &operands);
+            let mut buf = [VReg::NONE; opt::CONCAT_OPERANDS];
+            let len = chain.len();
+            buf[..len].copy_from_slice(chain);
+            return self.emit_concat_n(bb, ii, insn.dst, &buf[..len]);
         }
 
         match insn.op {
@@ -2630,47 +2942,70 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
             // ---- calls & spread ----
             HirOp::Call { callee, args } => {
-                let mut ops = Vec::with_capacity(1 + args.len as usize);
-                ops.push(callee);
-                ops.extend_from_slice(
-                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
-                );
-                self.emit_call(bb, ii, insn.dst, Opcode::Call, &ops, 1, false)?;
+                let arg_slice =
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+                self.emit_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::Call,
+                    Some(callee),
+                    arg_slice,
+                    1,
+                    false,
+                )?;
             }
             HirOp::EvalCall { callee, args } => {
-                let mut ops = Vec::with_capacity(1 + args.len as usize);
-                ops.push(callee);
-                ops.extend_from_slice(
-                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
-                );
-                self.emit_call(bb, ii, insn.dst, Opcode::Call, &ops, 1, true)?;
+                let arg_slice =
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+                self.emit_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::Call,
+                    Some(callee),
+                    arg_slice,
+                    1,
+                    true,
+                )?;
             }
             HirOp::CallMethod { recv, args } => {
-                let mut ops = Vec::with_capacity(1 + args.len as usize);
-                ops.push(recv);
-                ops.extend_from_slice(
-                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
-                );
-                self.emit_call(bb, ii, insn.dst, Opcode::CallMethod, &ops, 2, false)?;
+                let arg_slice =
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+                self.emit_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::CallMethod,
+                    Some(recv),
+                    arg_slice,
+                    2,
+                    false,
+                )?;
             }
             HirOp::Construct { callee, args } => {
-                let mut ops = Vec::with_capacity(1 + args.len as usize);
-                ops.push(callee);
-                ops.extend_from_slice(
-                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize],
-                );
-                self.emit_call(bb, ii, insn.dst, Opcode::New, &ops, 2, false)?;
+                let arg_slice =
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
+                self.emit_call(
+                    bb,
+                    ii,
+                    insn.dst,
+                    Opcode::New,
+                    Some(callee),
+                    arg_slice,
+                    2,
+                    false,
+                )?;
             }
             HirOp::TemplateCall { args, method } => {
-                let slice = self.function.arg_pool
-                    [args.start as usize..(args.start + args.len) as usize]
-                    .to_vec();
+                let slice =
+                    &self.function.arg_pool[args.start as usize..(args.start + args.len) as usize];
                 let (op, fixed) = if method {
                     (Opcode::CallMethod, 2)
                 } else {
                     (Opcode::Call, 1)
                 };
-                self.emit_call(bb, ii, insn.dst, op, &slice, fixed, false)?;
+                self.emit_call(bb, ii, insn.dst, op, None, slice, fixed, false)?;
             }
             HirOp::CallSpread {
                 callee,
@@ -2941,22 +3276,22 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                         key.raw(),
                     ))
                 });
-                let mut out_moves = Vec::new();
+                self.moves.clear();
                 if insn.dst.is_some() && self.alloc.vreg_slot[insn.dst.index()] != NO_LOC {
                     let dst_loc = self
                         .alloc
                         .layout
                         .temp(self.alloc.vreg_slot[insn.dst.index()]);
-                    out_moves.push((dst_loc, u32::from(ra)));
+                    self.moves.push((dst_loc, u32::from(ra)));
                 }
                 if c.proto_dst.is_some() && self.alloc.vreg_slot[c.proto_dst.index()] != NO_LOC {
                     let proto_loc = self
                         .alloc
                         .layout
                         .temp(self.alloc.vreg_slot[c.proto_dst.index()]);
-                    out_moves.push((proto_loc, u32::from(rb)));
+                    self.moves.push((proto_loc, u32::from(rb)));
                 }
-                self.parallel_move(out_moves)?;
+                self.parallel_move_scratch()?;
             }
             HirOp::InstallFields { ctor, proto, init } => {
                 let c = self.read_vreg(ctor)?;
@@ -3159,18 +3494,18 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         dst: VReg,
         range: VRegRange,
     ) -> Result<(), LowerError> {
-        let elems = self.function.arg_pool
-            [range.start as usize..(range.start + range.len) as usize]
-            .to_vec();
+        let elems =
+            &self.function.arg_pool[range.start as usize..(range.start + range.len) as usize];
         let count = elems.len();
 
         // Constant array literal fast path (`NewArrayK`).
         if count >= 2 {
-            let mut const_vals = Vec::with_capacity(count);
+            self.const_vals.clear();
+            self.const_vals.reserve(count);
             let mut all_const = true;
-            for &v in &elems {
+            for &v in elems {
                 match self.constant_core_value(v)? {
-                    Some(cv) => const_vals.push(cv),
+                    Some(cv) => self.const_vals.push(cv),
                     None => {
                         all_const = false;
                         break;
@@ -3179,11 +3514,13 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             }
             if all_const {
                 let first = self.pool.len() as u32;
-                self.pool.extend(const_vals);
+                self.pool.extend_from_slice(&self.const_vals);
+                self.const_vals.clear();
                 let (d, wide) = self.dest_for(bb, ii, dst)?;
                 self.emit(|b| b.a_const_range(Opcode::NewArrayK, d, first, count as u16));
                 return self.finish_dest(bb, ii, d, wide);
             }
+            self.const_vals.clear();
         }
 
         if count == 0 {
@@ -3193,7 +3530,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         }
 
         if let Some(base) = self.call_window_base(bb, ii, count as u32) {
-            self.populate_consecutive(base, &elems)?;
+            self.populate_consecutive(base, elems)?;
             let (d, wide) = self.dest_for(bb, ii, dst)?;
             self.emit(|b| b.ab_range(Opcode::NewArray, d, base, count as u32));
             return self.finish_dest(bb, ii, d, wide);
@@ -3203,13 +3540,13 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         let (d, wide) = self.dest_for(bb, ii, dst)?;
         if (count as u32) < SCRATCH {
             let run = self.scratch_run(count as u32)?;
-            self.populate_consecutive(run, &elems)?;
+            self.populate_consecutive(run, elems)?;
             self.emit(|b| b.ab_range(Opcode::NewArray, d, run, count as u32));
         } else {
             // Use a fresh scratch register so `NewArray` never clobbers an operand
             // whose live interval ended at this instruction and shared register `d`.
             let arr = self.rotating()?;
-            self.build_array_in(arr, &elems)?;
+            self.build_array_in(arr, elems)?;
             self.mov(u32::from(d), u32::from(arr))?;
         }
         self.finish_dest(bb, ii, d, wide)
@@ -3241,11 +3578,13 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         ii: usize,
         dst: VReg,
         op: Opcode,
-        operands: &[VReg],
+        prefix: Option<VReg>,
+        rest: &[VReg],
         fixed: usize,
         is_direct_eval: bool,
     ) -> Result<(), LowerError> {
-        let count = operands.len();
+        let prefix_len = usize::from(prefix.is_some());
+        let count = prefix_len + rest.len();
         let argc = count
             .checked_sub(fixed)
             .ok_or_else(|| LowerError::Internal("call missing fixed operands".into()))?;
@@ -3254,7 +3593,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         if argc <= 255
             && let Some(base) = self.call_window_base(bb, ii, count as u32)
         {
-            self.populate_consecutive(base, operands)?;
+            self.populate_consecutive_with_prefix(base, prefix, rest)?;
             let at = self.emit(|b| b.call(op, d, base, argc as u8));
             if is_direct_eval {
                 self.direct_eval_sites.push(at);
@@ -3266,7 +3605,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         // otherwise pack args into a dense array and emit CallSpread / NewSpread.
         if argc <= 255 && (count as u32) < SCRATCH {
             let run = self.scratch_run(count as u32)?;
-            self.populate_consecutive(run, operands)?;
+            self.populate_consecutive_with_prefix(run, prefix, rest)?;
             let at = self.emit(|b| b.call(op, d, run, argc as u8));
             if is_direct_eval {
                 self.direct_eval_sites.push(at);
@@ -3274,10 +3613,17 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             return self.finish_dest(bb, ii, d, wide);
         }
 
+        let operand_at = |i: usize| -> VReg {
+            if let Some(p) = prefix {
+                if i == 0 { p } else { rest[i - 1] }
+            } else {
+                rest[i]
+            }
+        };
         let (spread_op, callee_v, recv_v) = match op {
-            Opcode::Call => (Opcode::CallSpread, operands[0], None),
-            Opcode::CallMethod => (Opcode::CallSpread, operands[1], Some(operands[0])),
-            Opcode::New => (Opcode::NewSpread, operands[0], Some(operands[1])),
+            Opcode::Call => (Opcode::CallSpread, operand_at(0), None),
+            Opcode::CallMethod => (Opcode::CallSpread, operand_at(1), Some(operand_at(0))),
+            Opcode::New => (Opcode::NewSpread, operand_at(0), Some(operand_at(1))),
             _ => {
                 return Err(LowerError::Internal(format!(
                     "unexpected spilled call op {}",
@@ -3290,7 +3636,8 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         } else {
             self.scratch_run(3)?
         };
-        self.build_array_in(run + 2, &operands[fixed..])?;
+        let rest_args = &rest[fixed - prefix_len..];
+        self.build_array_in(run + 2, rest_args)?;
         self.copy_vreg_into(u32::from(run), callee_v)?;
         match recv_v {
             Some(rv) => self.copy_vreg_into(u32::from(run + 1), rv)?,
@@ -3324,20 +3671,18 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             self.populate_consecutive(run, &[callee, rv, args_arr])?;
         } else {
             // Copy callee and args_arr, load undefined into run + 1.
-            let mut moves = Vec::new();
-            let mut consts = Vec::new();
+            self.moves.clear();
+            self.pure_loads.clear();
             for (off, v) in [(0u32, callee), (2u32, args_arr)] {
                 let slot = u32::from(run) + off;
                 if let Some(src) = self.vreg_direct_loc(v) {
-                    moves.push((slot, src));
+                    self.moves.push((slot, src));
                 } else if let Some(p) = self.plan.pure_def[v.index()] {
-                    consts.push((slot, p));
+                    self.pure_loads.push((slot, p));
                 }
             }
-            self.parallel_move(moves)?;
-            for (slot, p) in consts {
-                self.load_pure_into(slot, p)?;
-            }
+            self.parallel_move_scratch()?;
+            self.emit_pure_loads_scratch()?;
             self.load_pure_into(u32::from(run + 1), PureDef::Undefined)?;
         }
         let (d, wide) = self.dest_for(bb, ii, dst)?;
@@ -3370,22 +3715,22 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         if spilled {
             self.store_iter_slots(iter, rec, 2..3)?;
         }
-        let mut moves = Vec::new();
+        self.moves.clear();
         if dst.is_some() && self.alloc.vreg_slot[dst.index()] != NO_LOC {
-            moves.push((
+            self.moves.push((
                 self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]),
                 u32::from(run),
             ));
         }
         if missing_dst.is_some() && self.alloc.vreg_slot[missing_dst.index()] != NO_LOC {
-            moves.push((
+            self.moves.push((
                 self.alloc
                     .layout
                     .temp(self.alloc.vreg_slot[missing_dst.index()]),
                 u32::from(run + 1),
             ));
         }
-        self.parallel_move(moves)
+        self.parallel_move_scratch()
     }
 
     fn emit_yield(
@@ -3404,22 +3749,22 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         };
         self.copy_vreg_into(u32::from(run), val)?;
         self.emit(|b| b.a(op, run));
-        let mut moves = Vec::new();
+        self.moves.clear();
         if dst.is_some() && self.alloc.vreg_slot[dst.index()] != NO_LOC {
-            moves.push((
+            self.moves.push((
                 self.alloc.layout.temp(self.alloc.vreg_slot[dst.index()]),
                 u32::from(run),
             ));
         }
         if kind_dst.is_some() && self.alloc.vreg_slot[kind_dst.index()] != NO_LOC {
-            moves.push((
+            self.moves.push((
                 self.alloc
                     .layout
                     .temp(self.alloc.vreg_slot[kind_dst.index()]),
                 u32::from(run + 1),
             ));
         }
-        self.parallel_move(moves)
+        self.parallel_move_scratch()
     }
 
     fn private_kind(&self, source: PrivateSource) -> Result<ClosureVariableKind, LowerError> {
@@ -3854,96 +4199,101 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
 
         // 3. Emit iterator-close-on-throw stubs and spilled catch-param stubs.
         let nregions = self.function.regions.len();
-        let mut region_dest: Vec<Option<(u32, u16)>> = vec![None; nregions];
-        let mut region_used = vec![false; nregions];
-        for &r in &self.origin_regions {
-            let mut cur = r;
-            while !cur.is_none() {
-                if region_used[cur.index()] {
-                    break;
-                }
-                region_used[cur.index()] = true;
-                cur = self.function.regions[cur.index()].parent;
-            }
-        }
-
-        for ri in 0..nregions {
-            if !region_used[ri] {
-                continue;
-            }
-            let reg_info = self.function.regions[ri];
-            match reg_info.kind {
-                HirRegionKind::Iterator { iter } => {
-                    self.current_region = reg_info.parent;
-                    self.current_site = if reg_info.opened_site != HirInsn::NO_SITE {
-                        reg_info.opened_site
-                    } else {
-                        self.function.source.definition.get()
-                    };
-                    self.next_scratch = 0;
-                    let start = self.builder.pc();
-                    let (rec, _) = self.iter_window(iter, true)?;
-                    let thrown = self.rotating()?;
-                    self.emit(|b| b.ab(Opcode::IterCloseThrow, rec, thrown));
-                    self.emit(|b| b.a(Opcode::Throw, thrown));
-                    region_dest[ri] = Some((start, u16::from(thrown)));
-                }
-                HirRegionKind::Catch { handler } => {
-                    // Elide pure pass-through catch handlers (e.g. `try..catch` without
-                    // `finally` whose catch-body cleanup block only forwards via empty
-                    // `Goto`s to `Throw(exc_param)`).
-                    if self.is_passthrough_rethrow(handler) {
-                        continue;
+        if nregions > 0 {
+            self.region_dest.clear();
+            self.region_dest.resize(nregions, None);
+            self.region_used.clear();
+            self.region_used.resize(nregions, false);
+            for &r in &self.origin_regions {
+                let mut cur = r;
+                while !cur.is_none() {
+                    if self.region_used[cur.index()] {
+                        break;
                     }
-                    let target_pc = self.block_pc[handler.index()].ok_or_else(|| {
-                        LowerError::Internal(format!("catch handler {:?} has no label", handler))
-                    })?;
-                    let exc_loc = self.function.blocks[handler.index()]
-                        .params
-                        .first()
-                        .and_then(|&p| {
-                            let s = self.alloc.vreg_slot[p.index()];
-                            (s != NO_LOC).then(|| self.alloc.layout.temp(s))
-                        });
-                    match exc_loc {
-                        Some(loc) if Self::is_wide(loc) => {
-                            self.current_region = self.function.blocks[handler.index()].region;
-                            self.current_site = self.function.source.definition.get();
-                            self.next_scratch = 0;
-                            self.current_scratch_base = self.alloc.num_temps;
-                            let reg = self.rotating()?;
-                            let (spill, slot) = self.spill_slot(loc)?;
-                            let start = self.builder.pc();
-                            self.emit(|b| b.ab_int(Opcode::StoreSlot, reg, spill, slot));
-                            self.emit(|b| b.jump(Opcode::Jmp, target_pc));
-                            region_dest[ri] = Some((start, u16::from(reg)));
+                    self.region_used[cur.index()] = true;
+                    cur = self.function.regions[cur.index()].parent;
+                }
+            }
+
+            for ri in 0..nregions {
+                if !self.region_used[ri] {
+                    continue;
+                }
+                let reg_info = self.function.regions[ri];
+                match reg_info.kind {
+                    HirRegionKind::Iterator { iter } => {
+                        self.current_region = reg_info.parent;
+                        self.current_site = if reg_info.opened_site != HirInsn::NO_SITE {
+                            reg_info.opened_site
+                        } else {
+                            self.function.source.definition.get()
+                        };
+                        self.next_scratch = 0;
+                        let start = self.builder.pc();
+                        let (rec, _) = self.iter_window(iter, true)?;
+                        let thrown = self.rotating()?;
+                        self.emit(|b| b.ab(Opcode::IterCloseThrow, rec, thrown));
+                        self.emit(|b| b.a(Opcode::Throw, thrown));
+                        self.region_dest[ri] = Some((start, u16::from(thrown)));
+                    }
+                    HirRegionKind::Catch { handler } => {
+                        // Elide pure pass-through catch handlers (e.g. `try..catch` without
+                        // `finally` whose catch-body cleanup block only forwards via empty
+                        // `Goto`s to `Throw(exc_param)`).
+                        if self.is_passthrough_rethrow(handler) {
+                            continue;
                         }
-                        Some(loc) => {
-                            region_dest[ri] = Some((target_pc, Self::r8(loc)? as u16));
-                        }
-                        None => {
-                            // Catch block does not use the exception value: receive in top/scratch reg.
-                            let r = if self.alloc.layout.temps_spilled() {
-                                Self::r8(
-                                    self.alloc.layout.temp_base
-                                        + self.alloc.layout.temp_registers
-                                        + 1,
-                                )?
-                            } else {
-                                let slot = self.alloc.num_temps;
-                                self.max_temp_used = self.max_temp_used.max(slot + 1);
-                                Self::r8(self.alloc.layout.temp_base + slot)?
-                            };
-                            region_dest[ri] = Some((target_pc, u16::from(r)));
+                        let target_pc = self.block_pc[handler.index()].ok_or_else(|| {
+                            LowerError::Internal(format!(
+                                "catch handler {:?} has no label",
+                                handler
+                            ))
+                        })?;
+                        let exc_loc = self.function.blocks[handler.index()]
+                            .params
+                            .first()
+                            .and_then(|&p| {
+                                let s = self.alloc.vreg_slot[p.index()];
+                                (s != NO_LOC).then(|| self.alloc.layout.temp(s))
+                            });
+                        match exc_loc {
+                            Some(loc) if Self::is_wide(loc) => {
+                                self.current_region = self.function.blocks[handler.index()].region;
+                                self.current_site = self.function.source.definition.get();
+                                self.next_scratch = 0;
+                                self.current_scratch_base = self.alloc.num_temps;
+                                let reg = self.rotating()?;
+                                let (spill, slot) = self.spill_slot(loc)?;
+                                let start = self.builder.pc();
+                                self.emit(|b| b.ab_int(Opcode::StoreSlot, reg, spill, slot));
+                                self.emit(|b| b.jump(Opcode::Jmp, target_pc));
+                                self.region_dest[ri] = Some((start, u16::from(reg)));
+                            }
+                            Some(loc) => {
+                                self.region_dest[ri] = Some((target_pc, Self::r8(loc)? as u16));
+                            }
+                            None => {
+                                // Catch block does not use the exception value: receive in top/scratch reg.
+                                let r = if self.alloc.layout.temps_spilled() {
+                                    Self::r8(
+                                        self.alloc.layout.temp_base
+                                            + self.alloc.layout.temp_registers
+                                            + 1,
+                                    )?
+                                } else {
+                                    let slot = self.alloc.num_temps;
+                                    self.max_temp_used = self.max_temp_used.max(slot + 1);
+                                    Self::r8(self.alloc.layout.temp_base + slot)?
+                                };
+                                self.region_dest[ri] = Some((target_pc, u16::from(r)));
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // 4. Build handler table (innermost regions first).
-        for handler in self.build_handlers(&region_dest) {
-            self.builder.handler(handler);
+            // 4. Build handler table (innermost regions first).
+            self.emit_handlers();
         }
 
         // 5. Compute register_count & unit flags.
@@ -4107,45 +4457,42 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         }
         // Return reusable scratch buffers to `TreeCache` (drop oversized buffers
         // so one huge function does not pin memory across the rest of the tree).
-        const MAX_SCRATCH_CAP: usize = 4096;
-        fn reuse<T>(mut v: Vec<T>) -> Vec<T> {
-            if v.capacity() > MAX_SCRATCH_CAP {
-                Vec::new()
-            } else {
-                v.clear();
-                v
-            }
+        shrink_set_if_oversized(&mut self.checked, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.literal_creator_pc, MAX_MAP_SCRATCH_CAP);
+        shrink_set_if_oversized(&mut self.this_keys, MAX_MAP_SCRATCH_CAP);
+
+        let scratch = &mut self.cache.scratch;
+        scratch.plan = self.plan.recycle();
+        scratch.rpo = recycle_vec(self.rpo, MAX_SCRATCH_CAP);
+        scratch.block_pc = recycle_vec(self.block_pc, MAX_SCRATCH_CAP);
+        scratch.fixups = recycle_vec(self.fixups, MAX_SCRATCH_CAP);
+        scratch.block_head_exit = recycle_vec(self.block_head_exit, MAX_SCRATCH_CAP);
+        scratch.origin_sites = recycle_vec(self.origin_sites, MAX_SCRATCH_CAP);
+        scratch.origin_regions = recycle_vec(self.origin_regions, MAX_SCRATCH_CAP);
+        scratch.checked = self.checked;
+        scratch.literal_creator_pc = self.literal_creator_pc;
+        scratch.pool_index = recycle_vec(self.pool_index, MAX_SCRATCH_CAP);
+        scratch.name_keys = recycle_vec(self.name_keys, MAX_SCRATCH_CAP);
+        scratch.local_keys = recycle_vec(self.local_keys, MAX_SCRATCH_CAP);
+        scratch.child_ordinal = recycle_vec(self.child_ordinal, MAX_SCRATCH_CAP);
+        scratch.this_keys = self.this_keys;
+        scratch.store_stubs = recycle_vec(self.store_stubs, MAX_SMALL_SCRATCH_CAP);
+        scratch.moves = recycle_vec(self.moves, MAX_SMALL_SCRATCH_CAP);
+        scratch.pure_loads = recycle_vec(self.pure_loads, MAX_SMALL_SCRATCH_CAP);
+        scratch.const_vals = recycle_vec(self.const_vals, MAX_SMALL_SCRATCH_CAP);
+        scratch.positions = recycle_vec(self.positions, MAX_SCRATCH_CAP);
+        scratch.region_dest = recycle_vec(self.region_dest, MAX_SMALL_SCRATCH_CAP);
+        scratch.region_used = recycle_vec(self.region_used, MAX_SMALL_SCRATCH_CAP);
+        scratch.handler_entries = recycle_vec(self.handler_entries, MAX_SMALL_SCRATCH_CAP);
+        scratch.handler_open = recycle_vec(self.handler_open, MAX_SMALL_SCRATCH_CAP);
+        scratch.handler_chain = recycle_vec(self.handler_chain, MAX_SMALL_SCRATCH_CAP);
+        if scratch.captured_arguments.capacity() == 0 {
+            scratch.captured_arguments =
+                recycle_vec(self.captured_arguments, MAX_SMALL_SCRATCH_CAP);
         }
-        self.cache.scratch = LowerScratch {
-            block_pc: reuse(self.block_pc),
-            fixups: reuse(self.fixups),
-            block_head_exit: reuse(self.block_head_exit),
-            origin_sites: reuse(self.origin_sites),
-            origin_regions: reuse(self.origin_regions),
-            checked: if self.checked.capacity() > MAX_SCRATCH_CAP {
-                FxHashSet::default()
-            } else {
-                self.checked.clear();
-                self.checked
-            },
-            literal_creator_pc: if self.literal_creator_pc.capacity() > MAX_SCRATCH_CAP {
-                FxHashMap::default()
-            } else {
-                self.literal_creator_pc.clear();
-                self.literal_creator_pc
-            },
-            pool_index: reuse(self.pool_index),
-            name_keys: reuse(self.name_keys),
-            local_keys: reuse(self.local_keys),
-            child_ordinal: reuse(self.child_ordinal),
-            this_keys: if self.this_keys.capacity() > MAX_SCRATCH_CAP {
-                FxHashSet::default()
-            } else {
-                self.this_keys.clear();
-                self.this_keys
-            },
-            store_stubs: reuse(self.store_stubs),
-        };
+        if scratch.captured_locals.capacity() == 0 {
+            scratch.captured_locals = recycle_vec(self.captured_locals, MAX_SMALL_SCRATCH_CAP);
+        }
         Ok((unit, self.pool))
     }
 
@@ -4176,50 +4523,47 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         &self,
         parent: Option<&ParentCaptureSummary>,
     ) -> Result<Vec<Capture>, LowerError> {
-        self.function
-            .closure_variables
-            .iter()
-            .map(|var| {
-                let r16 = |idx: u32| {
-                    u16::try_from(idx).map_err(|_| {
-                        LowerError::unsupported("functions with more than 65535 registers")
-                    })
-                };
-                Ok(match var.source {
-                    ClosureSource::ParentLocal(local) => {
-                        let parent = parent
-                            .ok_or_else(|| LowerError::Internal("script local captured".into()))?;
-                        let loc = parent.local_location(local);
-                        if loc >= SPILLED {
-                            Capture::Slot(r16(loc - SPILLED)?)
-                        } else {
-                            Capture::Register(r16(loc)?)
-                        }
+        let mut captures = Vec::with_capacity(self.function.closure_variables.len());
+        let r16 = |idx: u32| {
+            u16::try_from(idx)
+                .map_err(|_| LowerError::unsupported("functions with more than 65535 registers"))
+        };
+        for var in &self.function.closure_variables {
+            let capture = match var.source {
+                ClosureSource::ParentLocal(local) => {
+                    let parent = parent
+                        .ok_or_else(|| LowerError::Internal("script local captured".into()))?;
+                    let loc = parent.local_location(local);
+                    if loc >= SPILLED {
+                        Capture::Slot(r16(loc - SPILLED)?)
+                    } else {
+                        Capture::Register(r16(loc)?)
                     }
-                    ClosureSource::ParentArgument(arg) => {
-                        Capture::Register(r16(1 + u32::from(arg))?)
-                    }
-                    ClosureSource::ParentClosure(idx) => Capture::Outer(idx),
-                    ClosureSource::Global
-                    | ClosureSource::GlobalDeclaration
-                    | ClosureSource::ParentGlobal(_)
-                    | ClosureSource::ModuleDeclaration
-                    | ClosureSource::ModuleImport
-                    | ClosureSource::ModuleImportCollision
-                    | ClosureSource::ModuleImportMeta => Capture::None,
-                })
-            })
-            .collect()
+                }
+                ClosureSource::ParentArgument(arg) => Capture::Register(r16(1 + u32::from(arg))?),
+                ClosureSource::ParentClosure(idx) => Capture::Outer(idx),
+                ClosureSource::Global
+                | ClosureSource::GlobalDeclaration
+                | ClosureSource::ParentGlobal(_)
+                | ClosureSource::ModuleDeclaration
+                | ClosureSource::ModuleImport
+                | ClosureSource::ModuleImportCollision
+                | ClosureSource::ModuleImportMeta => Capture::None,
+            };
+            captures.push(capture);
+        }
+        Ok(captures)
     }
 
-    fn build_handlers(&self, region_dest: &[Option<(u32, u16)>]) -> Vec<Handler> {
-        let mut entries: Vec<(usize, Handler)> = Vec::new();
-        let mut open: Vec<(RegionId, u32)> = Vec::new();
-        let mut chain: Vec<RegionId> = Vec::new();
+    fn emit_handlers(&mut self) {
+        self.handler_entries.clear();
+        self.handler_open.clear();
+        self.handler_chain.clear();
 
         let close = |open: &mut Vec<(RegionId, u32)>,
                      keep: usize,
                      end: u32,
+                     region_dest: &[Option<(u32, u16)>],
                      entries: &mut Vec<(usize, Handler)>| {
             while open.len() > keep {
                 let (reg, start) = open.pop().expect("open region");
@@ -4238,34 +4582,54 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         };
 
         for (pc, &innermost) in self.origin_regions.iter().enumerate() {
-            if open.last().map(|&(r, _)| r) == Some(innermost)
-                || (open.is_empty() && innermost.is_none())
+            if self.handler_open.last().map(|&(r, _)| r) == Some(innermost)
+                || (self.handler_open.is_empty() && innermost.is_none())
             {
                 continue;
             }
-            chain.clear();
+            self.handler_chain.clear();
             let mut cur = innermost;
             while !cur.is_none() {
-                chain.push(cur);
+                self.handler_chain.push(cur);
                 cur = self.function.regions[cur.index()].parent;
             }
-            chain.reverse(); // outermost -> innermost
+            self.handler_chain.reverse(); // outermost -> innermost
             let mut keep = 0;
-            while keep < open.len() && keep < chain.len() && open[keep].0 == chain[keep] {
+            while keep < self.handler_open.len()
+                && keep < self.handler_chain.len()
+                && self.handler_open[keep].0 == self.handler_chain[keep]
+            {
                 keep += 1;
             }
-            close(&mut open, keep, pc as u32, &mut entries);
-            for &reg in &chain[keep..] {
-                open.push((reg, pc as u32));
+            close(
+                &mut self.handler_open,
+                keep,
+                pc as u32,
+                &self.region_dest,
+                &mut self.handler_entries,
+            );
+            for &reg in &self.handler_chain[keep..] {
+                self.handler_open.push((reg, pc as u32));
             }
         }
-        close(&mut open, 0, self.origin_regions.len() as u32, &mut entries);
-        entries.sort_by_key(|&(nesting, h)| (std::cmp::Reverse(nesting), h.start));
-        entries.into_iter().map(|(_, h)| h).collect()
+        close(
+            &mut self.handler_open,
+            0,
+            self.origin_regions.len() as u32,
+            &self.region_dest,
+            &mut self.handler_entries,
+        );
+        self.handler_entries
+            .sort_by_key(|&(nesting, h)| (std::cmp::Reverse(nesting), h.start));
+        for &(_, handler) in &self.handler_entries {
+            self.builder.handler(handler);
+        }
     }
 
     #[allow(clippy::type_complexity)]
-    fn build_positions(&self) -> Result<(Box<[SourcePosition]>, Option<(u32, u32)>), LowerError> {
+    fn build_positions(
+        &mut self,
+    ) -> Result<(Box<[SourcePosition]>, Option<(u32, u32)>), LowerError> {
         let Some(index) = self.source_index else {
             return Ok((Box::new([]), None));
         };
@@ -4274,7 +4638,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             .map_err(|e| LowerError::Internal(e.to_string()))?;
         let definition = def_lc.one_based();
 
-        let mut positions: Vec<SourcePosition> = Vec::new();
+        self.positions.clear();
         let mut cursor = index.cursor();
         let mut last_offset = u32::MAX;
         for (pc, &off) in self.origin_sites.iter().enumerate() {
@@ -4291,19 +4655,29 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             let Some((line, column)) = lc.one_based() else {
                 continue;
             };
-            if positions
+            if self
+                .positions
                 .last()
                 .is_some_and(|last| (last.line, last.column) == (line, column))
             {
                 continue;
             }
-            positions.push(SourcePosition {
+            self.positions.push(SourcePosition {
                 pc: pc as u32,
                 line,
                 column,
             });
         }
-        Ok((positions.into(), definition))
+        let boxed = if self.positions.is_empty() {
+            Box::new([])
+        } else if self.positions.capacity() > MAX_SCRATCH_CAP {
+            // Oversized buffer will be dropped on recycle anyway; convert
+            // in-place to avoid holding both the Vec and Box live at peak.
+            std::mem::take(&mut self.positions).into_boxed_slice()
+        } else {
+            Box::<[SourcePosition]>::from(self.positions.as_slice())
+        };
+        Ok((boxed, definition))
     }
 }
 

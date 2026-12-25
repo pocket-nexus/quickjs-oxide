@@ -31,12 +31,14 @@ pub(super) enum PureDef {
 
 /// Static object literal metadata for one `NewObject(0)` instruction.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) struct ObjectLitPlan {
     pub(super) field_count: u8,
 }
 
 /// Pre-lowering facts for one [`HirFunction`].
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) struct LoweringPlan {
     /// Total uses of each `VReg` across reachable blocks.
     pub(super) use_count: Vec<u32>,
@@ -74,9 +76,107 @@ pub(super) struct LoweringPlan {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) enum DirectStoreTarget {
     Local(u16),
     Arg(u16),
+}
+
+/// Maximum element capacity retained in large scratch `Vec` buffers between
+/// functions (prevents one huge function from pinning megabytes of capacity).
+pub(super) const MAX_SCRATCH_CAP: usize = 4096;
+/// Maximum element capacity retained in smaller auxiliary scratch `Vec` buffers.
+pub(super) const MAX_SMALL_SCRATCH_CAP: usize = 1024;
+/// Maximum bucket capacity retained in scratch `FxHashMap`/`FxHashSet` buffers
+/// (keeps `clear()` O(small) on subsequent small functions after a large one).
+pub(super) const MAX_MAP_SCRATCH_CAP: usize = 256;
+
+#[inline]
+pub(super) fn recycle_vec<T>(mut v: Vec<T>, max_cap: usize) -> Vec<T> {
+    if v.capacity() > max_cap {
+        Vec::new()
+    } else {
+        v.clear();
+        v
+    }
+}
+
+#[inline]
+pub(super) fn shrink_vec_if_oversized<T>(v: &mut Vec<T>, max_cap: usize) {
+    if v.capacity() > max_cap {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+#[inline]
+pub(super) fn shrink_map_if_oversized<K, V>(m: &mut FxHashMap<K, V>, max_cap: usize) {
+    if m.capacity() > max_cap {
+        *m = FxHashMap::default();
+    } else {
+        m.clear();
+    }
+}
+
+#[inline]
+pub(super) fn shrink_set_if_oversized<T>(s: &mut FxHashSet<T>, max_cap: usize) {
+    if s.capacity() > max_cap {
+        *s = FxHashSet::default();
+    } else {
+        s.clear();
+    }
+}
+
+/// Reusable working buffers used only during [`LoweringPlan::rebuild`].
+///
+/// Oversized buffers are released immediately after each function's plan is
+/// built so they never overlap with register allocation or bytecode emission
+/// peak memory.
+#[derive(Debug, Default)]
+pub(super) struct PlanScratch {
+    def_op: Vec<u32>,
+    last_use_in_block: Vec<u32>,
+    /// Invariant: every element in `0..last_local_write.len()` is `u32::MAX`
+    /// between calls to [`LoweringPlan::rebuild`].
+    last_local_write: Vec<u32>,
+    /// Invariant: every element in `0..last_arg_write.len()` is `u32::MAX`
+    /// between calls to [`LoweringPlan::rebuild`].
+    last_arg_write: Vec<u32>,
+    touched_locals: Vec<u16>,
+    touched_args: Vec<u16>,
+}
+
+impl PlanScratch {
+    /// Release any working buffers whose capacity exceeded the retention cap,
+    /// while keeping normal-sized buffers warm for the next function.
+    pub(super) fn recycle_after_build(&mut self) {
+        shrink_vec_if_oversized(&mut self.def_op, MAX_SCRATCH_CAP);
+        shrink_vec_if_oversized(&mut self.last_use_in_block, MAX_SCRATCH_CAP);
+        if self.last_local_write.capacity() > MAX_SMALL_SCRATCH_CAP {
+            self.last_local_write = Vec::new();
+        }
+        if self.last_arg_write.capacity() > MAX_SMALL_SCRATCH_CAP {
+            self.last_arg_write = Vec::new();
+        }
+        shrink_vec_if_oversized(&mut self.touched_locals, MAX_SMALL_SCRATCH_CAP);
+        shrink_vec_if_oversized(&mut self.touched_args, MAX_SMALL_SCRATCH_CAP);
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_retained_capacity(&self) -> usize {
+        [
+            self.def_op.capacity(),
+            self.last_use_in_block.capacity(),
+            self.last_local_write.capacity(),
+            self.last_arg_write.capacity(),
+            self.touched_locals.capacity(),
+            self.touched_args.capacity(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
 }
 
 impl LoweringPlan {
@@ -91,6 +191,62 @@ impl LoweringPlan {
         self.skipped[idx] = true;
     }
 
+    /// Clear all per-function state and drop any oversized allocations before
+    /// returning this plan to [`super::LowerScratch`].
+    pub(super) fn recycle(mut self) -> Self {
+        self.use_count = recycle_vec(self.use_count, MAX_SCRATCH_CAP);
+        self.def_block = recycle_vec(self.def_block, MAX_SCRATCH_CAP);
+        self.used_outside_def_block = recycle_vec(self.used_outside_def_block, MAX_SCRATCH_CAP);
+        self.block_op_base = recycle_vec(self.block_op_base, MAX_SCRATCH_CAP);
+        self.total_ops = 0;
+        self.pure_def = recycle_vec(self.pure_def, MAX_SCRATCH_CAP);
+        self.skipped = recycle_vec(self.skipped, MAX_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.plain_literals, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.literal_field_slots, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.literal_finishes, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.object_slot_hints, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.concat_chains, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.inc_dec_bypass, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.fused_branches, MAX_MAP_SCRATCH_CAP);
+        shrink_map_if_oversized(&mut self.direct_store_target, MAX_MAP_SCRATCH_CAP);
+        shrink_set_if_oversized(&mut self.inc_get_elem_sites, MAX_MAP_SCRATCH_CAP);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_retained_vec_capacity(&self) -> usize {
+        [
+            self.use_count.capacity(),
+            self.def_block.capacity(),
+            self.used_outside_def_block.capacity(),
+            self.block_op_base.capacity(),
+            self.pure_def.capacity(),
+            self.skipped.capacity(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn max_retained_map_capacity(&self) -> usize {
+        [
+            self.plain_literals.capacity(),
+            self.literal_field_slots.capacity(),
+            self.literal_finishes.capacity(),
+            self.object_slot_hints.capacity(),
+            self.concat_chains.capacity(),
+            self.inc_dec_bypass.capacity(),
+            self.fused_branches.capacity(),
+            self.direct_store_target.capacity(),
+            self.inc_get_elem_sites.capacity(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub(super) fn build(
         function: &HirFunction,
         rpo: &[BlockId],
@@ -100,37 +256,83 @@ impl LoweringPlan {
         has_new_target: bool,
         allow_concat: bool,
     ) -> Self {
+        let mut plan = Self::default();
+        let mut scratch = PlanScratch::default();
+        plan.rebuild(
+            function,
+            rpo,
+            captured_args,
+            captured_locals,
+            named_children,
+            has_new_target,
+            allow_concat,
+            &mut scratch,
+        );
+        plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebuild(
+        &mut self,
+        function: &HirFunction,
+        rpo: &[BlockId],
+        captured_args: &[bool],
+        captured_locals: &[bool],
+        named_children: &[bool],
+        has_new_target: bool,
+        allow_concat: bool,
+        scratch: &mut PlanScratch,
+    ) {
         let nv = function.next_vreg as usize;
-        let mut block_op_base = vec![0usize; function.blocks.len()];
+        let nblocks = function.blocks.len();
+
+        self.block_op_base.clear();
+        self.block_op_base.resize(nblocks, 0);
         let mut total_ops = 0usize;
         for &bb in rpo {
-            block_op_base[bb.index()] = total_ops;
+            self.block_op_base[bb.index()] = total_ops;
             total_ops += function.blocks[bb.index()].ops.len();
         }
-        let mut plan = Self {
-            use_count: vec![0; nv],
-            def_block: vec![BlockId::NONE; nv],
-            used_outside_def_block: vec![false; nv],
-            block_op_base,
-            total_ops,
-            pure_def: vec![None; nv],
-            skipped: vec![false; total_ops],
-            ..Self::default()
-        };
+        self.total_ops = total_ops;
+
+        self.use_count.clear();
+        self.use_count.resize(nv, 0);
+        self.def_block.clear();
+        self.def_block.resize(nv, BlockId::NONE);
+        self.used_outside_def_block.clear();
+        self.used_outside_def_block.resize(nv, false);
+        self.pure_def.clear();
+        self.pure_def.resize(nv, None);
+        self.skipped.clear();
+        self.skipped.resize(total_ops, false);
+
+        self.plain_literals.clear();
+        self.literal_field_slots.clear();
+        self.literal_finishes.clear();
+        self.object_slot_hints.clear();
+        self.concat_chains.clear();
+        self.inc_dec_bypass.clear();
+        self.fused_branches.clear();
+        self.direct_store_target.clear();
+        self.inc_get_elem_sites.clear();
 
         // 1. Single pass for defs + pure constant definitions (fused).
-        let mut def_op = vec![u32::MAX; nv];
-        let mut last_use_in_block = vec![u32::MAX; nv];
+        scratch.def_op.clear();
+        scratch.def_op.resize(nv, u32::MAX);
+        scratch.last_use_in_block.clear();
+        scratch.last_use_in_block.resize(nv, u32::MAX);
+        let def_op = &mut scratch.def_op;
+        let last_use_in_block = &mut scratch.last_use_in_block;
 
         for &bb in rpo {
             let block = &function.blocks[bb.index()];
             for &p in &block.params {
-                plan.def_block[p.index()] = bb;
+                self.def_block[p.index()] = bb;
             }
             for (ii, insn) in block.ops.iter().enumerate() {
                 if insn.dst.is_some() {
                     let di = insn.dst.index();
-                    plan.def_block[di] = bb;
+                    self.def_block[di] = bb;
                     def_op[di] = ii as u32;
                     let pure = match insn.op {
                         HirOp::ConstInt(n) => Some(PureDef::Int(n)),
@@ -144,12 +346,12 @@ impl LoweringPlan {
                         _ => None,
                     };
                     if pure.is_some() {
-                        plan.pure_def[di] = pure;
+                        self.pure_def[di] = pure;
                     }
                 }
                 if let Some(extra) = insn.op.extra_dst(&function.cold) {
                     let ei = extra.index();
-                    plan.def_block[ei] = bb;
+                    self.def_block[ei] = bb;
                     def_op[ei] = ii as u32;
                 }
             }
@@ -164,9 +366,9 @@ impl LoweringPlan {
                     .for_each_use(&function.arg_pool, &function.cold, |v| {
                         let vi = v.index();
                         if vi < nv {
-                            plan.use_count[vi] = plan.use_count[vi].saturating_add(1);
-                            if plan.def_block[vi] != bb {
-                                plan.used_outside_def_block[vi] = true;
+                            self.use_count[vi] = self.use_count[vi].saturating_add(1);
+                            if self.def_block[vi] != bb {
+                                self.used_outside_def_block[vi] = true;
                             } else {
                                 last_use_in_block[vi] = pos;
                             }
@@ -177,9 +379,9 @@ impl LoweringPlan {
             block.term.for_each_use(&function.arg_pool, |v| {
                 let vi = v.index();
                 if vi < nv {
-                    plan.use_count[vi] = plan.use_count[vi].saturating_add(1);
-                    if plan.def_block[vi] != bb {
-                        plan.used_outside_def_block[vi] = true;
+                    self.use_count[vi] = self.use_count[vi].saturating_add(1);
+                    if self.def_block[vi] != bb {
+                        self.used_outside_def_block[vi] = true;
                     } else {
                         last_use_in_block[vi] = term_pos;
                     }
@@ -196,10 +398,31 @@ impl LoweringPlan {
         //    - `ConcatN` chains.
         //    - Fused compare/nullish branches.
         //    - `IncGetElem` hint.
-        let mut last_local_write = vec![u32::MAX; function.locals.len()];
-        let mut last_arg_write = vec![u32::MAX; function.parameters.len()];
-        let mut touched_locals: Vec<u16> = Vec::new();
-        let mut touched_args: Vec<u16> = Vec::new();
+        let nlocals = function.locals.len();
+        let nargs = function.parameters.len();
+        if scratch.last_local_write.len() < nlocals {
+            scratch.last_local_write.resize(nlocals, u32::MAX);
+        }
+        if scratch.last_arg_write.len() < nargs {
+            scratch.last_arg_write.resize(nargs, u32::MAX);
+        }
+        debug_assert!(
+            scratch.last_local_write[..nlocals]
+                .iter()
+                .all(|&v| v == u32::MAX)
+        );
+        debug_assert!(
+            scratch.last_arg_write[..nargs]
+                .iter()
+                .all(|&v| v == u32::MAX)
+        );
+        let last_local_write = &mut scratch.last_local_write;
+        let last_arg_write = &mut scratch.last_arg_write;
+        let touched_locals = &mut scratch.touched_locals;
+        let touched_args = &mut scratch.touched_args;
+        touched_locals.clear();
+        touched_args.clear();
+        let has_named_children = !named_children.is_empty();
 
         for &bb in rpo {
             let block = &function.blocks[bb.index()];
@@ -234,23 +457,23 @@ impl LoweringPlan {
                         check: false,
                     } if insn.dst.is_some()
                         && !captured_locals[usize::from(local)]
-                        && !plan.used_outside_def_block[insn.dst.index()] =>
+                        && !self.used_outside_def_block[insn.dst.index()] =>
                     {
                         let last_use = last_use_in_block[insn.dst.index()];
                         let next_write = last_local_write[usize::from(local)];
                         if last_use == u32::MAX || next_write >= last_use {
-                            plan.pure_def[insn.dst.index()] = Some(PureDef::DirectLocal(local));
+                            self.pure_def[insn.dst.index()] = Some(PureDef::DirectLocal(local));
                         }
                     }
                     HirOp::GetArg(arg)
                         if insn.dst.is_some()
                             && !captured_args[usize::from(arg)]
-                            && !plan.used_outside_def_block[insn.dst.index()] =>
+                            && !self.used_outside_def_block[insn.dst.index()] =>
                     {
                         let last_use = last_use_in_block[insn.dst.index()];
                         let next_write = last_arg_write[usize::from(arg)];
                         if last_use == u32::MAX || next_write >= last_use {
-                            plan.pure_def[insn.dst.index()] = Some(PureDef::DirectArg(arg));
+                            self.pure_def[insn.dst.index()] = Some(PureDef::DirectArg(arg));
                         }
                     }
                     _ => {}
@@ -264,16 +487,18 @@ impl LoweringPlan {
             }
 
             // 3b. Elided `SetName` on named children.
-            for (ii, insn) in ops.iter().enumerate() {
-                if let HirOp::SetName { func, .. } = insn.op
-                    && plan.def_block[func.index()] == bb
-                {
-                    let def_i = def_op[func.index()];
-                    if (def_i as usize) < ii
-                        && let HirOp::MakeClosure(child_const) = ops[def_i as usize].op
-                        && named_children.get(child_const as usize) == Some(&true)
+            if has_named_children {
+                for (ii, insn) in ops.iter().enumerate() {
+                    if let HirOp::SetName { func, .. } = insn.op
+                        && self.def_block[func.index()] == bb
                     {
-                        plan.mark_skipped(bb, ii);
+                        let def_i = def_op[func.index()];
+                        if (def_i as usize) < ii
+                            && let HirOp::MakeClosure(child_const) = ops[def_i as usize].op
+                            && named_children.get(child_const as usize) == Some(&true)
+                        {
+                            self.mark_skipped(bb, ii);
+                        }
                     }
                 }
             }
@@ -284,8 +509,8 @@ impl LoweringPlan {
                     op: UnaryOp::Inc | UnaryOp::Dec,
                     src,
                 } = insn.op
-                    && plan.use_count[src.index()] == 1
-                    && plan.def_block[src.index()] == bb
+                    && self.use_count[src.index()] == 1
+                    && self.def_block[src.index()] == bb
                 {
                     let def_i = def_op[src.index()];
                     if def_i != u32::MAX
@@ -295,8 +520,8 @@ impl LoweringPlan {
                             src: orig,
                         } = ops[def_i as usize].op
                     {
-                        plan.mark_skipped(bb, def_i as usize);
-                        plan.inc_dec_bypass.insert((bb, ii), orig);
+                        self.mark_skipped(bb, def_i as usize);
+                        self.inc_dec_bypass.insert((bb, ii), orig);
                     }
                 }
             }
@@ -314,17 +539,20 @@ impl LoweringPlan {
                         continue;
                     }
                     let scan_end = ((last_use as usize) + 1).min(ops.len());
-                    let mut fields: Vec<(usize, u32)> = Vec::new();
+                    let mut fields = [(0usize, 0u32); 16];
+                    let mut field_count = 0usize;
                     let mut eligible = true;
                     for (jj, next) in ops[..scan_end].iter().enumerate().skip(ii + 1) {
                         match next.op {
                             HirOp::DefineField {
                                 obj: target, name, ..
                             } if target == obj => {
-                                fields.push((jj, name));
-                                if fields.len() > 16 {
+                                if field_count < fields.len() {
+                                    fields[field_count] = (jj, name);
+                                } else {
                                     eligible = false;
                                 }
+                                field_count += 1;
                             }
                             _ => {
                                 // Check if `next` uses `obj` at all.
@@ -353,21 +581,23 @@ impl LoweringPlan {
                         }
                     }
 
-                    if eligible && fields.len() >= 2 {
+                    if eligible && field_count >= 2 {
                         // Verify all keys are unique non-array-index string constants.
-                        let mut seen_keys: Vec<&JsString> = Vec::with_capacity(fields.len());
+                        let mut seen_keys: [Option<&JsString>; 16] = [None; 16];
+                        let mut seen_len = 0usize;
                         let mut all_unique_strings = true;
-                        for &(_, name_idx) in &fields {
+                        for &(_, name_idx) in &fields[..field_count] {
                             match function.constants.get(name_idx as usize) {
                                 Some(
                                     HirConstant::Primitive(PrimitiveValue::String(s))
                                     | HirConstant::AtomString(s),
                                 ) if !is_array_index_string(s) => {
-                                    if seen_keys.contains(&s) {
+                                    if seen_keys[..seen_len].contains(&Some(s)) {
                                         all_unique_strings = false;
                                         break;
                                     }
-                                    seen_keys.push(s);
+                                    seen_keys[seen_len] = Some(s);
+                                    seen_len += 1;
                                 }
                                 _ => {
                                     all_unique_strings = false;
@@ -376,33 +606,33 @@ impl LoweringPlan {
                             }
                         }
                         if all_unique_strings {
-                            let last_op = fields.last().unwrap().0;
-                            plan.plain_literals.insert(
+                            let last_op = fields[field_count - 1].0;
+                            self.plain_literals.insert(
                                 (bb, ii),
                                 ObjectLitPlan {
-                                    field_count: fields.len() as u8,
+                                    field_count: field_count as u8,
                                 },
                             );
-                            for (slot, &(op_i, _)) in fields.iter().enumerate() {
-                                plan.literal_field_slots.insert((bb, op_i), slot as u8);
+                            for (slot, &(op_i, _)) in fields[..field_count].iter().enumerate() {
+                                self.literal_field_slots.insert((bb, op_i), slot as u8);
                             }
-                            plan.literal_finishes.insert((bb, last_op), ii);
+                            self.literal_finishes.insert((bb, last_op), ii);
                             continue;
                         }
                     }
 
-                    if !fields.is_empty() {
-                        plan.object_slot_hints.insert((bb, ii), fields.len() as u32);
+                    if field_count > 0 {
+                        self.object_slot_hints.insert((bb, ii), field_count as u32);
                     }
                 }
             }
 
             // 3e. `ConcatN` chains.
             if allow_concat {
-                let bb_base = plan.block_op_base[bb.index()];
+                let bb_base = self.block_op_base[bb.index()];
                 let is_string_const = |v: VReg| -> bool {
                     matches!(
-                        plan.pure_def[v.index()],
+                        self.pure_def[v.index()],
                         Some(PureDef::Const(idx))
                             if matches!(
                                 function.constants.get(idx as usize),
@@ -414,7 +644,7 @@ impl LoweringPlan {
                     )
                 };
                 let is_plain_prim_const = |v: VReg| -> bool {
-                    match plan.pure_def[v.index()] {
+                    match self.pure_def[v.index()] {
                         Some(PureDef::Const(idx)) => matches!(
                             function.constants.get(idx as usize),
                             Some(HirConstant::Primitive(_) | HirConstant::AtomString(_))
@@ -439,21 +669,24 @@ impl LoweringPlan {
                         lhs,
                         rhs,
                     } = ops[ii].op
-                        && !plan.skipped[bb_base + ii]
+                        && !self.skipped[bb_base + ii]
                         && (is_string_const(lhs) || is_string_const(rhs))
                     {
-                        let mut operands = vec![lhs, rhs];
+                        let mut operands = [VReg::NONE; CONCAT_OPERANDS];
+                        operands[0] = lhs;
+                        operands[1] = rhs;
+                        let mut op_len = 2usize;
                         let mut cur_idx = ii;
                         let mut cur_dst = ops[ii].dst;
-                        while operands.len() < CONCAT_OPERANDS
+                        while op_len < CONCAT_OPERANDS
                             && cur_dst.is_some()
-                            && plan.use_count[cur_dst.index()] == 1
+                            && self.use_count[cur_dst.index()] == 1
                         {
                             // Next non-pure-constant op in block must be `Add(cur_dst, plain_const)`.
                             let mut next_idx = cur_idx + 1;
                             while next_idx < ops.len()
                                 && ops[next_idx].dst.is_some()
-                                && plan.pure_def[ops[next_idx].dst.index()].is_some()
+                                && self.pure_def[ops[next_idx].dst.index()].is_some()
                             {
                                 next_idx += 1;
                             }
@@ -468,16 +701,18 @@ impl LoweringPlan {
                                 && n_lhs == cur_dst
                                 && is_plain_prim_const(n_rhs)
                             {
-                                plan.skipped[bb_base + cur_idx] = true;
-                                operands.push(n_rhs);
+                                self.skipped[bb_base + cur_idx] = true;
+                                operands[op_len] = n_rhs;
+                                op_len += 1;
                                 cur_idx = next_idx;
                                 cur_dst = ops[next_idx].dst;
                             } else {
                                 break;
                             }
                         }
-                        if operands.len() >= 3 {
-                            plan.concat_chains.insert((bb, cur_idx), operands);
+                        if op_len >= 3 {
+                            self.concat_chains
+                                .insert((bb, cur_idx), operands[..op_len].to_vec());
                             ii = cur_idx + 1;
                             continue;
                         }
@@ -495,8 +730,8 @@ impl LoweringPlan {
             } = block.term
                 && then_args.is_empty()
                 && else_args.is_empty()
-                && plan.use_count[cond.index()] == 1
-                && plan.def_block[cond.index()] == bb
+                && self.use_count[cond.index()] == 1
+                && self.def_block[cond.index()] == bb
             {
                 let def_i = def_op[cond.index()];
                 if def_i == u32::MAX {
@@ -506,7 +741,7 @@ impl LoweringPlan {
                 // Ensure no side-effecting op sits between `def_i` and block end.
                 let trailing_pure = ops[def_i + 1..]
                     .iter()
-                    .all(|o| o.dst.is_some() && plan.pure_def[o.dst.index()].is_some());
+                    .all(|o| o.dst.is_some() && self.pure_def[o.dst.index()].is_some());
                 if trailing_pure
                     && matches!(
                         ops[def_i].op,
@@ -517,8 +752,8 @@ impl LoweringPlan {
                             }
                     )
                 {
-                    plan.fused_branches.insert(bb, def_i);
-                    plan.mark_skipped(bb, def_i);
+                    self.fused_branches.insert(bb, def_i);
+                    self.mark_skipped(bb, def_i);
                 }
             }
 
@@ -527,7 +762,7 @@ impl LoweringPlan {
             //     Also handles multi-use `v` (e.g. `a[++k]`) when `v` stays within `bb` and
             //     the target binding is not overwritten before `last_use_in_block[v]`.
             for ii in 1..ops.len() {
-                if plan.is_skipped(bb, ii) {
+                if self.is_skipped(bb, ii) {
                     continue;
                 }
                 let target_and_val = match ops[ii].op {
@@ -549,20 +784,20 @@ impl LoweringPlan {
                 let Some((target, val)) = target_and_val else {
                     continue;
                 };
-                if plan.def_block[val.index()] != bb || plan.pure_def[val.index()].is_some() {
+                if self.def_block[val.index()] != bb || self.pure_def[val.index()].is_some() {
                     continue;
                 }
                 let prod_i = def_op[val.index()];
                 if prod_i == u32::MAX
                     || (prod_i as usize) + 1 != ii
-                    || plan.is_skipped(bb, prod_i as usize)
+                    || self.is_skipped(bb, prod_i as usize)
                 {
                     continue;
                 }
                 let prod_i = prod_i as usize;
-                let multi_use = plan.use_count[val.index()] > 1;
+                let multi_use = self.use_count[val.index()] > 1;
                 if multi_use {
-                    if plan.used_outside_def_block[val.index()] {
+                    if self.used_outside_def_block[val.index()] {
                         continue;
                     }
                     let last_use = last_use_in_block[val.index()] as usize;
@@ -611,13 +846,13 @@ impl LoweringPlan {
                         | HirOp::ConstructSpread { .. }
                 );
                 if retargetable
-                    && !plan.plain_literals.contains_key(&(bb, prod_i))
-                    && !plan.direct_store_target.contains_key(&(bb, prod_i))
+                    && !self.plain_literals.contains_key(&(bb, prod_i))
+                    && !self.direct_store_target.contains_key(&(bb, prod_i))
                 {
-                    plan.direct_store_target.insert((bb, prod_i), target);
-                    plan.mark_skipped(bb, ii);
+                    self.direct_store_target.insert((bb, prod_i), target);
+                    self.mark_skipped(bb, ii);
                     if multi_use {
-                        plan.pure_def[val.index()] = Some(match target {
+                        self.pure_def[val.index()] = Some(match target {
                             DirectStoreTarget::Local(loc) => PureDef::DirectLocal(loc),
                             DirectStoreTarget::Arg(arg) => PureDef::DirectArg(arg),
                         });
@@ -627,7 +862,7 @@ impl LoweringPlan {
 
             // 3h. `IncGetElem` hint: `Inc` (direct into local or temp) immediately followed by `GetElem { key }`.
             for ii in 0..ops.len().saturating_sub(1) {
-                if plan.is_skipped(bb, ii) {
+                if self.is_skipped(bb, ii) {
                     continue;
                 }
                 if !matches!(
@@ -642,10 +877,10 @@ impl LoweringPlan {
                 // Find the next non-skipped, non-pure-deferred op.
                 let mut next = ii + 1;
                 while next < ops.len()
-                    && (plan.is_skipped(bb, next)
+                    && (self.is_skipped(bb, next)
                         || (ops[next].dst.is_some()
-                            && plan.pure_def[ops[next].dst.index()].is_some()
-                            && !plan.direct_store_target.contains_key(&(bb, next))))
+                            && self.pure_def[ops[next].dst.index()].is_some()
+                            && !self.direct_store_target.contains_key(&(bb, next))))
                 {
                     next += 1;
                 }
@@ -655,24 +890,22 @@ impl LoweringPlan {
                     let matches_key = if key == ops[ii].dst {
                         true
                     } else if let Some(DirectStoreTarget::Local(loc)) =
-                        plan.direct_store_target.get(&(bb, ii))
+                        self.direct_store_target.get(&(bb, ii))
                     {
-                        plan.pure_def[key.index()] == Some(PureDef::DirectLocal(*loc))
+                        self.pure_def[key.index()] == Some(PureDef::DirectLocal(*loc))
                     } else if let Some(DirectStoreTarget::Arg(arg)) =
-                        plan.direct_store_target.get(&(bb, ii))
+                        self.direct_store_target.get(&(bb, ii))
                     {
-                        plan.pure_def[key.index()] == Some(PureDef::DirectArg(*arg))
+                        self.pure_def[key.index()] == Some(PureDef::DirectArg(*arg))
                     } else {
                         false
                     };
                     if matches_key {
-                        plan.inc_get_elem_sites.insert((bb, ii));
+                        self.inc_get_elem_sites.insert((bb, ii));
                     }
                 }
             }
         }
-
-        plan
     }
 }
 
@@ -696,6 +929,7 @@ fn is_array_index_string(string: &JsString) -> bool {
 }
 
 /// Infer anonymous function names from parent `HirFunction` before children are dropped.
+#[cfg(test)]
 pub(super) fn inferred_child_names<'f>(
     parent: &'f HirFunction,
     child_is_anonymous: &[bool],
@@ -750,4 +984,86 @@ pub(super) fn inferred_child_names<'f>(
     }
 
     names.into_iter().map(Option::flatten).collect()
+}
+
+/// Fill `out[ci] = true` for each `HirConstant::Child` constant index in
+/// `parent` that has an unambiguous statically inferred anonymous name,
+/// reusing caller-owned scratch buffers with no cross-function references.
+pub(super) fn fill_named_children(
+    parent: &HirFunction,
+    child_is_anonymous: &[bool],
+    state_scratch: &mut Vec<u32>,
+    out: &mut Vec<bool>,
+) {
+    const UNSEEN: u32 = u32::MAX;
+    const NONE_OR_CONFLICT: u32 = u32::MAX - 1;
+
+    out.clear();
+    if !parent
+        .constants
+        .iter()
+        .any(|c| matches!(c, HirConstant::Child(_)))
+    {
+        return;
+    }
+
+    let string_of = |idx: u32| match parent.constants.get(idx as usize)? {
+        HirConstant::Primitive(PrimitiveValue::String(s)) => Some(s),
+        _ => None,
+    };
+
+    let nconsts = parent.constants.len();
+    state_scratch.clear();
+    state_scratch.resize(nconsts, UNSEEN);
+
+    for block in &parent.blocks {
+        for (ii, insn) in block.ops.iter().enumerate() {
+            let HirOp::MakeClosure(child_const) = insn.op else {
+                continue;
+            };
+            let anonymous = child_is_anonymous
+                .get(child_const as usize)
+                .copied()
+                .unwrap_or(false);
+            let func_vreg = insn.dst;
+            let name_idx = if !anonymous {
+                None
+            } else {
+                match block.ops.get(ii + 1).map(|n| n.op) {
+                    Some(HirOp::SetName { func, name })
+                        if func == func_vreg && string_of(name).is_some() =>
+                    {
+                        Some(name)
+                    }
+                    Some(HirOp::DefineMethod(idx)) => {
+                        let m = &parent.cold.method_defs[idx as usize];
+                        if m.func == func_vreg
+                            && m.kind == DefineMethodKind::Method
+                            && string_of(m.key).is_some()
+                        {
+                            Some(m.key)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(entry) = state_scratch.get_mut(child_const as usize) {
+                match (*entry, name_idx) {
+                    (UNSEEN, Some(idx)) => *entry = idx,
+                    (UNSEEN, None) => *entry = NONE_OR_CONFLICT,
+                    (NONE_OR_CONFLICT, _) => {}
+                    (prev, Some(idx)) if prev == idx || string_of(prev) == string_of(idx) => {}
+                    _ => *entry = NONE_OR_CONFLICT,
+                }
+            }
+        }
+    }
+
+    out.reserve(nconsts);
+    for &entry in state_scratch.iter() {
+        out.push(entry != UNSEEN && entry != NONE_OR_CONFLICT);
+    }
+    shrink_vec_if_oversized(state_scratch, MAX_SCRATCH_CAP);
 }
