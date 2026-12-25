@@ -1081,8 +1081,6 @@ fn lower_tree_node(
     let (
         spec,
         fast_prefix,
-        precomputed,
-        my_summary,
         flags_scan,
         captured_arguments,
         captured_locals,
@@ -1107,7 +1105,9 @@ fn lower_tree_node(
             authored_locals: func.locals.len() as u32,
             iter_vars: u32::from(func.iter_vars),
             ret_vars: u32::from(func.ret_vars),
-            has_new_target: flags_scan.has_new_target,
+            has_new_target: flags_scan.has_new_target
+                || func.new_target_local.is_some()
+                || func.class_constructor,
         };
         let fast_prefix = FrameLayout::fast_prefix(spec);
 
@@ -1201,48 +1201,9 @@ fn lower_tree_node(
             captured_arguments.fill(true);
         }
 
-        // For fast-path functions, `window_locals == total_locals` is already final.
-        // For boundary functions (`>= 247` params+locals or `register-stress`) with
-        // child closures capturing a `ParentLocal`, resolve the exact 3-tier layout
-        // now so `ParentCaptureSummary` matches the parent's final `window_locals`.
-        let child_captures_parent_local = captured_locals.iter().any(|&c| c);
-        let (precomputed, my_summary) = if let Some(prefix) = fast_prefix {
-            (None, Some(prefix.to_capture_summary()))
-        } else if !child_jobs.is_empty() && child_captures_parent_local {
-            let rpo = compute_reachable_rpo(func, &mut cache.scratch);
-            let mut plan = std::mem::take(&mut cache.scratch.plan);
-            plan.rebuild(
-                func,
-                &rpo,
-                &captured_arguments,
-                &captured_locals,
-                &named_children,
-                spec.has_new_target,
-                false,
-                &mut cache.scratch.plan_scratch,
-            );
-            cache.scratch.plan_scratch.recycle_after_build();
-            let alloc = alloc::allocate(func, &rpo, &plan, spec, None)
-                .map_err(|e| CompileTreeError::Lower(LowerError::unsupported(e)))?;
-            let summary = alloc.layout.to_capture_summary();
-            (Some((rpo, plan, alloc)), Some(summary))
-        } else if !child_jobs.is_empty() {
-            (
-                None,
-                Some(ParentCaptureSummary {
-                    first_local: 0,
-                    window_locals: 0,
-                }),
-            )
-        } else {
-            (None, None)
-        };
-
         (
             spec,
             fast_prefix,
-            precomputed,
-            my_summary,
             flags_scan,
             captured_arguments,
             captured_locals,
@@ -1250,6 +1211,61 @@ fn lower_tree_node(
             child_jobs,
             named_children,
         )
+    };
+
+    // Match `lower_streaming_node`'s fast vs slow branch ordering:
+    // - Fast branch (`fast_prefix.is_some()`, no children, or no child captures
+    //   a `ParentLocal`): lower children first, then validate parent stack depth.
+    // - Slow branch (`fast_prefix.is_none()` with a child capturing `ParentLocal`):
+    //   validate parent stack depth and pre-allocate parent 3-tier layout BEFORE
+    //   lowering children so both error ordering and `ParentCaptureSummary` match
+    //   `lower_streaming_node`.
+    let child_captures_parent_local = captured_locals.iter().any(|&c| c);
+    let mut parent_stack_validated = false;
+    let (precomputed, my_summary) = if let Some(prefix) = fast_prefix {
+        (None, Some(prefix.to_capture_summary()))
+    } else if !child_jobs.is_empty() && child_captures_parent_local {
+        if validate_compat_stack {
+            let func_mut = tree.func_mut(func_id);
+            validate_compat_stack_limit(func_mut).map_err(CompileTreeError::Front)?;
+            #[cfg(test)]
+            if let Err(err) = crate::engine::compiler::hir::verify::verify_function(func_mut) {
+                return Err(CompileTreeError::Front(
+                    crate::engine::api::error::Error::internal(format!(
+                        "HIR verification failed: {err}"
+                    )),
+                ));
+            }
+            parent_stack_validated = true;
+        }
+        let func = tree.func(func_id);
+        let rpo = compute_reachable_rpo(func, &mut cache.scratch);
+        let mut plan = std::mem::take(&mut cache.scratch.plan);
+        plan.rebuild(
+            func,
+            &rpo,
+            &captured_arguments,
+            &captured_locals,
+            &named_children,
+            spec.has_new_target,
+            false,
+            &mut cache.scratch.plan_scratch,
+        );
+        cache.scratch.plan_scratch.recycle_after_build();
+        let alloc = alloc::allocate(func, &rpo, &plan, spec, None)
+            .map_err(|e| CompileTreeError::Lower(LowerError::unsupported(e)))?;
+        let summary = alloc.layout.to_capture_summary();
+        (Some((rpo, plan, alloc)), Some(summary))
+    } else if !child_jobs.is_empty() {
+        (
+            None,
+            Some(ParentCaptureSummary {
+                first_local: 0,
+                window_locals: 0,
+            }),
+        )
+    } else {
+        (None, None)
     };
 
     // 2. Lower all direct children in ascending `FunctionId` order (matching
@@ -1302,10 +1318,11 @@ fn lower_tree_node(
         }
     }
 
-    // 3. Take ownership of this `HirFunction`, validate stack limit, lower to
-    //    `CodeUnit`, DROP `HirFunction`, and publish!
+    // 3. Take ownership of this `HirFunction`, validate stack limit if not
+    //    already validated on the slow branch above, lower to `CodeUnit`,
+    //    DROP `HirFunction`, and publish!
     let mut function = tree.take_func(func_id);
-    if validate_compat_stack {
+    if validate_compat_stack && !parent_stack_validated {
         validate_compat_stack_limit(&mut function).map_err(CompileTreeError::Front)?;
         #[cfg(test)]
         if let Err(err) = crate::engine::compiler::hir::verify::verify_function(&function) {

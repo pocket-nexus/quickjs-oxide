@@ -13,8 +13,52 @@ use crate::engine::api::core::{HeapLimits, RuntimeOptions};
 use crate::engine::compiler::budget::{
     BYTES_PER_ESTIMATED_FUNCTION, SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES,
     SINGLE_PASS_HIR_BUDGET_BYTES, SINGLE_PASS_MAX_ESTIMATED_FUNCTIONS,
-    SINGLE_PASS_MAX_SOURCE_BYTES, ScriptCompilePathReason, decide_script_compile_path, path_probe,
+    SINGLE_PASS_MAX_SOURCE_BYTES, ScriptCompilePathReason, SinglePassDecision,
+    decide_script_compile_path, estimate_hir_bytes, path_probe,
 };
+
+fn assert_single_pass_decision_invariants(
+    dec: SinglePassDecision,
+    actual_functions: usize,
+    label: &str,
+) {
+    assert!(dec.use_single_pass, "{label}: expected single-pass");
+    assert!(
+        actual_functions <= dec.max_functions,
+        "{label}: actual_functions ({actual_functions}) exceeded reported max_functions ({})",
+        dec.max_functions
+    );
+    assert!(
+        dec.max_functions <= SINGLE_PASS_MAX_ESTIMATED_FUNCTIONS,
+        "{label}: max_functions ({}) exceeded cap ({SINGLE_PASS_MAX_ESTIMATED_FUNCTIONS})",
+        dec.max_functions
+    );
+    let formula_bytes = estimate_hir_bytes(dec.max_functions, dec.non_ws_bytes, dec.operator_bytes);
+    assert_eq!(
+        dec.estimated_hir_bytes, formula_bytes,
+        "{label}: estimated_hir_bytes ({}) disagreed with formula ({formula_bytes})",
+        dec.estimated_hir_bytes
+    );
+    assert!(
+        dec.estimated_hir_bytes <= dec.budget_bytes,
+        "{label}: estimated_hir_bytes ({}) exceeded budget ({})",
+        dec.estimated_hir_bytes,
+        dec.budget_bytes
+    );
+    match dec.reason {
+        ScriptCompilePathReason::FastAcceptSmallSource => {
+            assert_eq!(dec.scanned_bytes, 0, "{label}: fast-accept must be O(1)");
+            assert!(dec.source_bytes <= SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES);
+            assert_eq!(dec.max_functions, 1 + dec.source_bytes, "{label}");
+            assert_eq!(dec.non_ws_bytes, dec.source_bytes, "{label}");
+            assert_eq!(dec.operator_bytes, dec.source_bytes, "{label}");
+        }
+        ScriptCompilePathReason::WithinBudget => {
+            assert_eq!(dec.scanned_bytes, dec.source_bytes, "{label}");
+        }
+        other => panic!("{label}: unexpected single-pass reason {other:?}"),
+    }
+}
 use crate::engine::compiler::hir::outline::lifecycle;
 use oxide_core::bytecode::image::ScriptImage;
 
@@ -102,13 +146,14 @@ fn single_pass_eligible_script_parses_once_and_halves_token_scans() {
     assert_eq!(p_stats.root_parses_summary, 0);
     assert_eq!(p_stats.materialize_calls, 0);
     let decision = p_stats.last_decision.expect("decision recorded");
-    assert!(decision.use_single_pass);
     assert_eq!(decision.reason, ScriptCompilePathReason::WithinBudget);
     assert_eq!(decision.source_bytes, source.len());
-    assert_eq!(decision.scanned_bytes, source.len());
-    assert!(decision.max_functions >= 41);
-    assert!(decision.estimated_hir_bytes <= decision.budget_bytes);
     assert_eq!(life.total_materialized_functions, 41);
+    assert_single_pass_decision_invariants(
+        decision,
+        life.total_materialized_functions,
+        "eligible_40_fns",
+    );
     assert_eq!(life.live_functions, 0);
     assert_eq!(life.live_blocks, 0);
     assert_eq!(life.live_insns, 0);
@@ -138,18 +183,81 @@ fn single_pass_eligible_script_parses_once_and_halves_token_scans() {
 
 #[test]
 fn single_pass_fast_accept_and_224kib_exact_boundaries() {
-    // 1. Fast-accept tiny script (<= 512 B): 0 scanned bytes, O(1) acceptance.
+    // 1. Fast-accept tiny scripts (0 B, 60 B, exact 512 B) and exact 513 B scan boundary.
     let (_, context) = test_context();
-    let (res, stats) =
-        path_probe::track(|| context.compile("function add(a, b) { return a + b; } add(20, 22);"));
+
+    let pad_small = |prefix: &str, suffix: &str, target_len: usize| -> String {
+        let pad = target_len
+            .checked_sub(prefix.len() + suffix.len())
+            .expect("target_len too small");
+        let s = format!("{prefix}{}{suffix}", " ".repeat(pad));
+        assert_eq!(s.len(), target_len);
+        s
+    };
+
+    // 1a. Empty script (0 B): 1 root function <= max_functions (1).
+    let ((res, stats), life) = lifecycle::track(|| path_probe::track(|| context.compile("")));
+    let empty_sc = res.unwrap();
+    assert_eq!(context.execute(&empty_sc).unwrap(), Value::Undefined);
+    assert_eq!(stats.root_parses_full, 1);
+    assert_eq!(stats.materialize_calls, 0);
+    assert_eq!(life.total_materialized_functions, 1);
+    let d_empty = stats.last_decision.unwrap();
+    assert_eq!(
+        d_empty.reason,
+        ScriptCompilePathReason::FastAcceptSmallSource
+    );
+    assert_single_pass_decision_invariants(d_empty, life.total_materialized_functions, "empty_0b");
+
+    // 1b. Tiny script with a child function (<= 512 B): actual_functions=2 <= max_functions=1+L.
+    let small_fn = "function add(a, b) { return a + b; } add(20, 22);";
+    let ((res, stats), life) = lifecycle::track(|| path_probe::track(|| context.compile(small_fn)));
     let script = res.unwrap();
     assert_eq!(context.execute(&script).unwrap(), Value::Int(42));
     assert_eq!(stats.root_parses_full, 1);
     assert_eq!(stats.materialize_calls, 0);
+    assert_eq!(life.total_materialized_functions, 2);
     let d = stats.last_decision.unwrap();
-    assert!(d.use_single_pass);
     assert_eq!(d.reason, ScriptCompilePathReason::FastAcceptSmallSource);
-    assert_eq!(d.scanned_bytes, 0);
+    assert_single_pass_decision_invariants(d, life.total_materialized_functions, "small_fn");
+
+    // 1c. Exact 512 B boundary -> FastAcceptSmallSource (O(1), 0 scanned bytes, max_functions=513).
+    let exact_512 = pad_small(
+        "function add(a, b) { return a + b; }",
+        "add(20, 22);",
+        SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES,
+    );
+    let ((res, stats), life) =
+        lifecycle::track(|| path_probe::track(|| context.compile(&exact_512)));
+    let sc_512 = res.unwrap();
+    assert_eq!(context.execute(&sc_512).unwrap(), Value::Int(42));
+    assert_eq!(stats.root_parses_full, 1);
+    assert_eq!(stats.materialize_calls, 0);
+    let d_512 = stats.last_decision.unwrap();
+    assert_eq!(d_512.reason, ScriptCompilePathReason::FastAcceptSmallSource);
+    assert_eq!(d_512.max_functions, 513);
+    assert_eq!(d_512.estimated_hir_bytes, 808_448);
+    assert_single_pass_decision_invariants(d_512, life.total_materialized_functions, "exact_512b");
+
+    // 1d. Exact 513 B boundary -> exits O(1) fast-accept and runs the O(N) byte scan.
+    let exact_513 = pad_small(
+        "function add(a, b) { return a + b; }",
+        "add(20, 22);",
+        SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES + 1,
+    );
+    let ((res, stats), life) =
+        lifecycle::track(|| path_probe::track(|| context.compile(&exact_513)));
+    let sc_513 = res.unwrap();
+    assert_eq!(context.execute(&sc_513).unwrap(), Value::Int(42));
+    assert_eq!(stats.root_parses_full, 1);
+    assert_eq!(stats.materialize_calls, 0);
+    let d_513 = stats.last_decision.unwrap();
+    assert_eq!(d_513.reason, ScriptCompilePathReason::WithinBudget);
+    assert_eq!(
+        d_513.scanned_bytes,
+        SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES + 1
+    );
+    assert_single_pass_decision_invariants(d_513, life.total_materialized_functions, "exact_513b");
 
     // Helper: construct a valid normal-density script of exact byte length `target_len`.
     let make_padded_script = |target_len: usize| -> String {
@@ -180,7 +288,7 @@ fn single_pass_fast_accept_and_224kib_exact_boundaries() {
         SINGLE_PASS_MAX_SOURCE_BYTES,
     ] {
         let src = make_padded_script(len);
-        let (res, st) = path_probe::track(|| context.compile(&src));
+        let ((res, st), life) = lifecycle::track(|| path_probe::track(|| context.compile(&src)));
         let sc = res.expect("script <= 224 KiB compiles");
         assert_eq!(context.execute(&sc).unwrap(), Value::Int(42));
         assert_eq!(st.single_pass_scripts, 1, "len={len}");
@@ -188,8 +296,12 @@ fn single_pass_fast_accept_and_224kib_exact_boundaries() {
         assert_eq!(st.root_parses_summary, 0, "len={len}");
         assert_eq!(st.materialize_calls, 0, "len={len}");
         let dec = st.last_decision.unwrap();
-        assert!(dec.use_single_pass);
         assert_eq!(dec.reason, ScriptCompilePathReason::WithinBudget);
+        assert_single_pass_decision_invariants(
+            dec,
+            life.total_materialized_functions,
+            &format!("boundary_{len}"),
+        );
     }
 
     // 3. 224 KiB + 1 -> Streaming in O(1) with 0 bytes scanned and 0 Full parses!
@@ -628,6 +740,35 @@ fn differential_full_vs_streaming_exact_parity_captures_defaults_classes_and_ima
             })()
             "#,
         ),
+        // 5. Valid private LHS writes (fields, setter-only accessors, destructuring,
+        //    for-of) checking exact capture-slot encounter order and OXBC parity.
+        (
+            "classes_private_writes_and_setters",
+            r#"
+            (function() {
+                let outer = 5;
+                class Boxed {
+                    #a = 1;
+                    #b = 2;
+                    #log = [];
+                    set #sink(v) { this.#log.push(v); }
+                    #calc(x) { return this.#b + x + outer; }
+                    run(other) {
+                        this.#a = this.#calc(3);
+                        this.#sink = other.#b + this.#a;
+                        ({ v: other.#a } = { v: this.#a + 1 });
+                        for (this.#a of [other.#a, this.#b]) {
+                            this.#sink = this.#a;
+                        }
+                        return [this.#a, other.#a, this.#log.join(",")].join("|");
+                    }
+                }
+                const x = new Boxed();
+                const y = new Boxed();
+                return x.run(y);
+            })()
+            "#,
+        ),
     ];
 
     for (name, src) in cases {
@@ -639,32 +780,10 @@ fn differential_full_vs_streaming_exact_parity_captures_defaults_classes_and_ima
             compile_to_image_with_path(src, "parity.js", true).expect("full image encode");
         let stream_img =
             compile_to_image_with_path(src, "parity.js", false).expect("stream image encode");
-        if name == "classes_full" {
-            // `this.#val = this.#add(vv)` pops the tentative LHS `Get` in Full
-            // before parsing the RHS, whereas Pass 1 keeps the tentative
-            // `SummaryRef::Private(#val, Get)` in `summary_refs`, swapping two
-            // capture slots in `constructor` (pure bijection, equal image length
-            // and identical runtime semantics).
-            assert_eq!(
-                full_img.len(),
-                stream_img.len(),
-                "image length diverged on `{name}`"
-            );
-            let payload_diffs = full_img[28..]
-                .iter()
-                .zip(&stream_img[28..])
-                .filter(|(a, b)| a != b)
-                .count();
-            assert!(
-                payload_diffs <= 4,
-                "expected at most the 2-slot capture permutation (4 bytes) on `{name}`, got {payload_diffs}"
-            );
-        } else {
-            assert_eq!(
-                full_img, stream_img,
-                "OXBC v6 image bytes diverged between Full and Streaming on `{name}`"
-            );
-        }
+        assert_eq!(
+            full_img, stream_img,
+            "OXBC v6 image bytes diverged between Full and Streaming on `{name}`"
+        );
 
         // Verify OXBC v6 round-trip decode & execute.
         let mut rt = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("rt");
@@ -709,9 +828,30 @@ fn differential_full_vs_streaming_error_order_and_positions() {
         }
     "#;
 
-    // 2. Syntax error positions & ordering (earlier syntax vs later bad RegExp and vice versa).
+    // 2. Syntax error positions & ordering (including LHS/RHS undefined private
+    //    fields on `o` and `this`, destructuring, for-of, earlier syntax vs RegExp).
     let err_cases = [
         ("private_cfg_order", private_order),
+        (
+            "private_lhs_rhs_both_undefined_obj",
+            "class C { m(o) { o.#first = o.#second; } }",
+        ),
+        (
+            "private_lhs_rhs_both_undefined_this",
+            "class C { m() { this.#first = this.#second; } }",
+        ),
+        (
+            "private_lhs_rhs_destructuring",
+            "class C { m(o) { ({ a: o.#first } = o.#second); } }",
+        ),
+        (
+            "private_lhs_rhs_for_of",
+            "class C { m(o) { for (o.#first of o.#second) {} } }",
+        ),
+        (
+            "private_lhs_valid_rhs_undefined",
+            "class C { #first = 1; m(o) { o.#first = o.#second; } }",
+        ),
         ("earlier_syntax", "const x = ;\nconst r = /(/;"),
         ("earlier_regexp", "const r = /(/;\nconst x = ;"),
         ("invalid_flags", "function f() {\n  return /abc/gg;\n}"),
@@ -725,27 +865,47 @@ fn differential_full_vs_streaming_error_order_and_positions() {
         ),
     ];
 
+    let describe_err = |e: CompileTreeError| match e {
+        CompileTreeError::Front(err) => (
+            "Front",
+            format!("{:?}", err.kind()),
+            err.message().to_owned(),
+            err.span()
+                .map(|s| (s.start.byte_offset, s.start.line, s.start.column)),
+        ),
+        CompileTreeError::Lower(err) => ("Lower", "Lower".to_owned(), err.to_string(), None),
+    };
+
     for (label, src) in err_cases {
-        let full_err = compile_to_image_with_path(src, "err.js", true).unwrap_err();
-        let stream_err = compile_to_image_with_path(src, "err.js", false).unwrap_err();
-        let describe = |e: CompileTreeError| match e {
-            CompileTreeError::Front(err) => (
-                "Front",
-                format!("{:?}", err.kind()),
-                err.message().to_owned(),
-                err.span()
-                    .map(|s| (s.start.byte_offset, s.start.line, s.start.column)),
-            ),
-            CompileTreeError::Lower(err) => ("Lower", "Lower".to_owned(), err.to_string(), None),
-        };
+        let (full_res, full_life) =
+            lifecycle::track(|| compile_to_image_with_path(src, "err.js", true));
+        let (stream_res, stream_life) =
+            lifecycle::track(|| compile_to_image_with_path(src, "err.js", false));
+        let full_desc = describe_err(full_res.unwrap_err());
+        let stream_desc = describe_err(stream_res.unwrap_err());
         assert_eq!(
-            describe(full_err),
-            describe(stream_err),
+            full_desc, stream_desc,
             "error mismatch between Full and Streaming on `{label}`"
+        );
+        if label.starts_with("private_lhs_rhs_") {
+            assert_eq!(
+                full_desc.2, "undefined private field '#first'",
+                "LHS private error must fire before RHS on `{label}`"
+            );
+        } else if label == "private_lhs_valid_rhs_undefined" {
+            assert_eq!(full_desc.2, "undefined private field '#second'");
+        }
+        assert_eq!(full_life.live_functions, 0, "{label} full leaked functions");
+        assert_eq!(full_life.live_blocks, 0, "{label} full leaked blocks");
+        assert_eq!(full_life.live_insns, 0, "{label} full leaked insns");
+        assert_eq!(
+            stream_life.live_functions, 0,
+            "{label} stream leaked functions"
         );
     }
 
-    // 3. Combined `with` + `MAX_BYTECODE_STACK` overflow (both orders).
+    // 3. Combined `with` + `MAX_BYTECODE_STACK` overflow (sibling order +
+    //    parent slow/fast branch × parent overflow/ok × child captures/no-capture).
     let overflow_body = format!("`{}`", "${0}".repeat(MAX_BYTECODE_STACK - 1));
     let with_first = format!(
         "function a(o) {{ with (o) {{ return x; }} }} function b() {{ return {overflow_body}; }}"
@@ -753,21 +913,103 @@ fn differential_full_vs_streaming_error_order_and_positions() {
     let overflow_first = format!(
         "function a() {{ return {overflow_body}; }} function b(o) {{ with (o) {{ return x; }} }}"
     );
+
+    let many_locals = (0..260)
+        .map(|i| format!("v{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let overflow_call = format!("g({});", vec!["0"; 65_535].join(","));
+    // Exact 132,320 B parent-slow-path regression case (<= 224 KiB, hits single-pass).
+    let slow_parent_overflow_child_captures_with = format!(
+        "function p(){{let {many_locals}; function inner(o){{with(o){{return v0}}}} {overflow_call}}}"
+    );
+    let slow_parent_overflow_child_no_capture_with = format!(
+        "function p(){{let {many_locals}; function inner(o){{with(o){{return 1}}}} {overflow_call}}}"
+    );
+    let slow_parent_ok_child_captures_with = format!(
+        "function p(){{let {many_locals}; function inner(o){{with(o){{return v0}}}} return v0;}}"
+    );
+    let fast_parent_overflow_child_captures_with = format!(
+        "function p(){{let v0; function inner(o){{with(o){{return v0}}}} {overflow_call}}}"
+    );
+    let fast_parent_overflow_child_no_capture_ok =
+        format!("function p(){{let v0; function inner(){{return 1;}} {overflow_call}}}");
+    let slow_parent_ok_child_captures_overflow = format!(
+        "function p(){{let {many_locals}; function inner(){{let t=v0; return {overflow_body};}} return inner;}}"
+    );
+
+    // Confirm the 132,320 B repro is genuinely routed to single-pass by default.
+    {
+        let mut rt =
+            oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+        let st = SourceText::from_utf8(&slow_parent_overflow_child_captures_with);
+        let dec = decide_script_compile_path(&st, rt.heap());
+        assert!(
+            dec.use_single_pass,
+            "132 KiB slow-parent repro must hit single-pass under default runtime"
+        );
+        let ((res, p_stats), life) = lifecycle::track(|| {
+            path_probe::track(|| {
+                compile_script_source_into(&mut rt.compiler(), &st, "repro.js", DebugInfoMode::Full)
+            })
+        });
+        assert_eq!(p_stats.root_parses_full, 1);
+        assert_eq!(p_stats.materialize_calls, 0);
+        let desc = describe_err(res.err().expect("expected stack overflow error"));
+        assert_eq!(desc.0, "Front");
+        assert_eq!(desc.1, "JsInternal");
+        assert_eq!(desc.2, "stack overflow");
+        assert_eq!(life.live_functions, 0);
+        assert_eq!(life.live_blocks, 0);
+        assert_eq!(life.live_insns, 0);
+    }
+
     for (label, src) in [
         ("with_before_overflow", with_first),
         ("overflow_before_with", overflow_first),
+        (
+            "slow_parent_overflow_child_captures_with",
+            slow_parent_overflow_child_captures_with,
+        ),
+        (
+            "slow_parent_overflow_child_no_capture_with",
+            slow_parent_overflow_child_no_capture_with,
+        ),
+        (
+            "slow_parent_ok_child_captures_with",
+            slow_parent_ok_child_captures_with,
+        ),
+        (
+            "fast_parent_overflow_child_captures_with",
+            fast_parent_overflow_child_captures_with,
+        ),
+        (
+            "fast_parent_overflow_child_no_capture_ok",
+            fast_parent_overflow_child_no_capture_ok,
+        ),
+        (
+            "slow_parent_ok_child_captures_overflow",
+            slow_parent_ok_child_captures_overflow,
+        ),
     ] {
-        let full_err = compile_to_image_with_path(&src, "combo.js", true).unwrap_err();
-        let stream_err = compile_to_image_with_path(&src, "combo.js", false).unwrap_err();
-        let fmt_err = |e: CompileTreeError| match e {
-            CompileTreeError::Front(err) => format!("Front:{:?}:{}", err.kind(), err.message()),
-            CompileTreeError::Lower(err) => format!("Lower:{err}"),
-        };
+        let (full_res, full_life) =
+            lifecycle::track(|| compile_to_image_with_path(&src, "combo.js", true));
+        let (stream_res, stream_life) =
+            lifecycle::track(|| compile_to_image_with_path(&src, "combo.js", false));
         assert_eq!(
-            fmt_err(full_err),
-            fmt_err(stream_err),
+            describe_err(full_res.unwrap_err()),
+            describe_err(stream_res.unwrap_err()),
             "combined error priority mismatch on `{label}`"
         );
+        assert_eq!(full_life.live_functions, 0, "{label} full leaked functions");
+        assert_eq!(full_life.live_blocks, 0, "{label} full leaked blocks");
+        assert_eq!(full_life.live_insns, 0, "{label} full leaked insns");
+        assert_eq!(
+            stream_life.live_functions, 0,
+            "{label} stream leaked functions"
+        );
+        assert_eq!(stream_life.live_blocks, 0, "{label} stream leaked blocks");
+        assert_eq!(stream_life.live_insns, 0, "{label} stream leaked insns");
     }
 }
 
@@ -828,6 +1070,9 @@ fn audit_external_scripts_path_and_parity() {
                 .expect("stream encode");
 
         let exact_image_match = auto_img == stream_img;
+        if dec.use_single_pass {
+            assert_single_pass_decision_invariants(dec, stream_st.materialize_calls, name);
+        }
         let _ = &mut rt_check;
         println!(
             "{{\"case\":\"{name}\",\"bytes\":{},\"path\":\"{}\",\"reason\":\"{:?}\",\"scanned_bytes\":{},\"max_functions\":{},\"actual_functions\":{},\"non_ws_bytes\":{},\"operator_bytes\":{},\"estimated_hir_bytes\":{},\"budget_bytes\":{},\"auto_full_parses\":{},\"auto_summary_parses\":{},\"auto_materializes\":{},\"auto_tokens\":{},\"stream_tokens\":{},\"exact_image_match\":{}}}",

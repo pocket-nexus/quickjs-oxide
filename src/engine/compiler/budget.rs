@@ -219,20 +219,27 @@ pub(in crate::engine::compiler) fn decide_script_compile_path(
     }
 
     // 4. O(1) mathematically equivalent fast-accept for tiny scripts under
-    //    unconstrained/generous budgets.
+    //    unconstrained/generous budgets. Report true O(1) conservative upper
+    //    bounds (`max_functions = 1 + L`, `non_ws_bytes = L`,
+    //    `operator_bytes = L`) plugged into `estimate_hir_bytes` so every
+    //    single-pass decision satisfies `actual_functions <= max_functions <= 2048`
+    //    and `estimated_hir_bytes == estimate_hir_bytes(...) <= budget_bytes`.
     if source_bytes <= SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES
         && budget_bytes >= SINGLE_PASS_FAST_ACCEPT_MIN_BUDGET_BYTES
     {
+        let max_functions = 1 + source_bytes;
+        let non_ws_bytes = source_bytes;
+        let operator_bytes = source_bytes;
+        let estimated_hir_bytes = estimate_hir_bytes(max_functions, non_ws_bytes, operator_bytes);
         return SinglePassDecision {
             use_single_pass: true,
             reason: ScriptCompilePathReason::FastAcceptSmallSource,
             source_bytes,
             scanned_bytes: 0,
-            max_functions: 1,
-            non_ws_bytes: source_bytes,
-            operator_bytes: 0,
-            estimated_hir_bytes: BYTES_PER_ESTIMATED_FUNCTION
-                + source_bytes * (BYTES_PER_NON_WS_BYTE + BYTES_PER_OPERATOR_BYTE),
+            max_functions,
+            non_ws_bytes,
+            operator_bytes,
+            estimated_hir_bytes,
             budget_bytes,
         };
     }
@@ -350,7 +357,7 @@ pub(in crate::engine::compiler) fn decide_script_compile_path(
 }
 
 #[inline]
-const fn estimate_hir_bytes(
+pub(in crate::engine::compiler) const fn estimate_hir_bytes(
     max_functions: usize,
     non_ws_bytes: usize,
     operator_bytes: usize,
@@ -360,6 +367,18 @@ const fn estimate_hir_bytes(
         .saturating_add(non_ws_bytes.saturating_mul(BYTES_PER_NON_WS_BYTE))
         .saturating_add(operator_bytes.saturating_mul(BYTES_PER_OPERATOR_BYTE))
 }
+
+const _: () = {
+    let worst_fns = 1 + SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES;
+    assert!(worst_fns <= SINGLE_PASS_MAX_ESTIMATED_FUNCTIONS);
+    assert!(
+        estimate_hir_bytes(
+            worst_fns,
+            SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES,
+            SINGLE_PASS_FAST_ACCEPT_SOURCE_BYTES,
+        ) <= SINGLE_PASS_FAST_ACCEPT_MIN_BUDGET_BYTES
+    );
+};
 
 /// Test-only instrumentation proving parse counts, lexer token counts, and
 /// path-selection decisions with zero overhead in release builds.

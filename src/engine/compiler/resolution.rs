@@ -617,6 +617,10 @@ fn resolve_hir_tree_inner(tree: &mut HirTree, validate_stack: bool) -> Result<()
         Ident(u32),
         ImportMeta,
         Private(u32),
+        /// Tentative LHS private read popped from `blocks` by
+        /// `take_tail_member_reference` (e.g. `o.#a = o.#b`), still recorded
+        /// in `cold.unresolved_privates` at its original parse-encounter span.
+        OrphanPrivate(u32),
     }
 
     #[derive(Clone, Copy)]
@@ -649,6 +653,8 @@ fn resolve_hir_tree_inner(tree: &mut HirTree, validate_stack: bool) -> Result<()
             let mut prev_key = (0_u32, 0_u8, 0_u32);
             let mut needs_sort = false;
             let cold = &function.cold;
+            let num_privates = cold.unresolved_privates.len();
+            let mut seen_privates_count = 0_usize;
             for (bi, block) in function.blocks.iter().enumerate() {
                 let bb = BlockId(bi as u32);
                 for (ii, insn) in block.ops.iter().enumerate() {
@@ -669,6 +675,7 @@ fn resolve_hir_tree_inner(tree: &mut HirTree, validate_stack: bool) -> Result<()
                             kind: UnresolvedKind::ImportMeta,
                         },
                         HirOp::UnresolvedPrivate(op_index) => {
+                            seen_privates_count += 1;
                             let span_id = cold.unresolved_privates[op_index as usize].span.0;
                             UnresolvedSlot {
                                 order_key: (span_id, 2, op_index),
@@ -684,6 +691,31 @@ fn resolve_hir_tree_inner(tree: &mut HirTree, validate_stack: bool) -> Result<()
                     }
                     prev_key = slot.order_key;
                     unresolved.push(slot);
+                }
+            }
+            if seen_privates_count < num_privates {
+                let mut seen = vec![false; num_privates];
+                for slot in &unresolved {
+                    if let UnresolvedKind::Private(op_index) = slot.kind {
+                        seen[op_index as usize] = true;
+                    }
+                }
+                for (idx, is_seen) in seen.into_iter().enumerate() {
+                    if !is_seen {
+                        let op_index = idx as u32;
+                        let span_id = cold.unresolved_privates[idx].span.0;
+                        let slot = UnresolvedSlot {
+                            order_key: (span_id, 2, op_index),
+                            block: BlockId(0),
+                            insn: 0,
+                            kind: UnresolvedKind::OrphanPrivate(op_index),
+                        };
+                        if slot.order_key < prev_key {
+                            needs_sort = true;
+                        }
+                        prev_key = slot.order_key;
+                        unresolved.push(slot);
+                    }
                 }
             }
             (function.parameter_scope.is_some(), needs_sort)
@@ -757,6 +789,15 @@ fn resolve_hir_tree_inner(tree: &mut HirTree, validate_stack: bool) -> Result<()
                         entry.val,
                     )?;
                     tree.func_mut(function_id).blocks[slot.block.index()].ops[slot.insn].op = op;
+                }
+                UnresolvedKind::OrphanPrivate(op_index) => {
+                    let entry = tree.func(function_id).cold.unresolved_privates[op_index as usize];
+                    private_reference::resolve_private_field_reference_only(
+                        tree,
+                        function_id,
+                        entry.scope,
+                        entry.name,
+                    )?;
                 }
             }
         }

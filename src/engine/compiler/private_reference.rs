@@ -213,6 +213,26 @@ fn private_readonly_op(
     Ok(HirOp::ThrowConstAssign(name_const))
 }
 
+/// Resolve a popped tentative LHS private field read (for example `o.#a = rhs`,
+/// `({ a: o.#a } = rhs)`, or `for (o.#a of rhs)`) for existence and
+/// capture-slot allocation order without emitting a HIR op or interning
+/// throw-message constants, matching `resolve_outline_tree`'s encounter order.
+pub(super) fn resolve_private_field_reference_only(
+    tree: &mut HirTree,
+    consuming_function: FunctionId,
+    use_scope: ScopeId,
+    name: NameId,
+) -> Result<(), Error> {
+    if resolve_private_binding(tree, consuming_function, use_scope, name)?.is_none() {
+        return Err(syntax_atom_error_without_span(
+            "undefined private field '",
+            tree.names.name(name),
+            "'",
+        )?);
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_private_field_operation(
     tree: &mut HirTree,
     consuming_function: FunctionId,
