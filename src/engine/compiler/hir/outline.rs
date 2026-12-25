@@ -20,7 +20,6 @@ use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::{ForIterationKind, InMode};
 use crate::engine::value::JsString;
 use std::cell::RefCell;
-use std::rc::Rc;
 
 /// Compilation-wide cap on Pass-1 compiled RegExp literals retained for Pass-2
 /// reuse. Beyond this cap Pass 1 still compiles every literal for early errors
@@ -29,9 +28,14 @@ pub(in crate::engine::compiler) const MAX_CACHED_REGEXPS: usize = 4096;
 /// Compilation-wide cap on retained RegExp pattern source bytes.
 pub(in crate::engine::compiler) const MAX_CACHED_REGEXP_PATTERN_BYTES: usize = 512 * 1024;
 
-/// Bounded Pass-1 compiled RegExp literal reused once when Pass 2 materializes
-/// the same function at the exact same source span, pattern length, and
-/// lexical context.
+/// Bounded Pass-1 validated RegExp literal reused once when Pass 2
+/// materializes the same function at the exact same source span, pattern
+/// length, and lexical context.
+///
+/// Pass 1 runs the full `oxide_regexp::compile` check and immediately drops
+/// the compiled bytecode/range tables, retaining only the decoded pattern and
+/// canonical 2-byte `RegExpFlags` so Unicode property escapes never retain
+/// megabytes of compiled range arrays across sibling functions.
 #[derive(Clone, Debug)]
 pub(in crate::engine::compiler) struct CachedRegExp {
     pub(in crate::engine::compiler) span_start: u32,
@@ -39,7 +43,7 @@ pub(in crate::engine::compiler) struct CachedRegExp {
     pub(in crate::engine::compiler) pattern_len: u32,
     pub(in crate::engine::compiler) lex_context: LexContext,
     pub(in crate::engine::compiler) pattern: JsString,
-    pub(in crate::engine::compiler) program: Rc<oxide_regexp::CompiledRegExp>,
+    pub(in crate::engine::compiler) flags: oxide_regexp::RegExpFlags,
 }
 
 /// Bounded Pass-1 parenthesis arrow-probe or assignment-pattern decision

@@ -22,7 +22,6 @@ use crate::engine::value::{JsString, PrimitiveValue as Value};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use std::borrow::Cow;
-use std::rc::Rc;
 
 impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_primary(
@@ -248,7 +247,7 @@ impl<'source> Parser<'source> {
         {
             let constant = self.add_constant(HirConstant::RegExp {
                 pattern: cached.pattern,
-                program: cached.program,
+                flags: cached.flags,
             })?;
             self.emit_push_at(HirOp::NewRegExp(constant), Some(source_offset(token.span)?));
             return Ok(());
@@ -267,8 +266,10 @@ impl<'source> Parser<'source> {
             .lexer
             .source_range_to_js_string(pattern_start..pattern_end)?
             .ok_or_else(|| Error::internal("regexp source range is invalid"))?;
-        let program = compile_regexp_units(&pattern, literal.flags, token.span)?;
-        let program = Rc::new(program);
+        // Compile to validate syntax/flags/capture/register limits identically
+        // in Pass 1 (or on Pass-2 cache miss), then extract only the validated
+        // 2-byte `RegExpFlags` and immediately drop the compiled program.
+        let flags = compile_regexp_units(&pattern, literal.flags, token.span)?.flags();
 
         if self.is_summary() {
             let cache_state = self.lookahead.get_mut();
@@ -287,7 +288,7 @@ impl<'source> Parser<'source> {
                         pattern_len,
                         lex_context,
                         pattern,
-                        program,
+                        flags,
                     });
                 }
             }
@@ -296,7 +297,7 @@ impl<'source> Parser<'source> {
             return Ok(());
         }
 
-        let constant = self.add_constant(HirConstant::RegExp { pattern, program })?;
+        let constant = self.add_constant(HirConstant::RegExp { pattern, flags })?;
         self.emit_push_at(HirOp::NewRegExp(constant), Some(source_offset(token.span)?));
         Ok(())
     }
@@ -309,8 +310,13 @@ impl<'source> Parser<'source> {
         lex_context: crate::engine::compiler::lexer::LexContext,
     ) -> Option<CachedRegExp> {
         let cached = &mut self.single_skip.as_mut()?.cached_regexps;
-        // Common path: Pass 2 visits this function's RegExp literals in the
-        // exact same order as Pass 1, so the reversed stack's top matches in O(1).
+        // `cached` is sorted descending by `span_start` (reversed from Pass-1
+        // ascending parse order). Discard any stale entries before `span_start`
+        // so both stack-top hits and repeated misses past the cache cap stay
+        // O(1) amortized with zero linear scans.
+        while cached.last().is_some_and(|top| top.span_start < span_start) {
+            cached.pop();
+        }
         if let Some(top) = cached.last()
             && top.span_start == span_start
             && top.span_end == span_end
@@ -319,13 +325,23 @@ impl<'source> Parser<'source> {
         {
             return cached.pop();
         }
-        let pos = cached.iter().rposition(|entry| {
-            entry.span_start == span_start
-                && entry.span_end == span_end
+        // Only inspect equal-`span_start` entries (at most one per lexical
+        // context at the exact same source offset).
+        let mut idx = cached.len();
+        while idx > 0 {
+            idx -= 1;
+            let entry = &cached[idx];
+            if entry.span_start != span_start {
+                break;
+            }
+            if entry.span_end == span_end
                 && entry.pattern_len == pattern_len
                 && entry.lex_context == lex_context
-        })?;
-        Some(cached.remove(pos))
+            {
+                return Some(cached.remove(idx));
+            }
+        }
+        None
     }
 
     pub(in crate::engine::compiler) fn reject_forbidden_identifier_reference(

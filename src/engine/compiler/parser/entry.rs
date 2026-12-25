@@ -558,6 +558,13 @@ impl<'source> Parser<'source> {
             ),
             None => (Vec::new(), Vec::new(), Vec::new(), None),
         };
+        if pass2_cached_regexps.len() > 1
+            && !pass2_cached_regexps
+                .windows(2)
+                .all(|w| w[0].span_start <= w[1].span_start)
+        {
+            pass2_cached_regexps.sort_by_key(|e| e.span_start);
+        }
         pass2_cached_regexps.reverse();
         if pass2_bool_hints.len() > 1 {
             pass2_bool_hints.sort_unstable_by_key(|h| h.start);
