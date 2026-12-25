@@ -552,6 +552,12 @@ fn lower_streaming_node(
             Vec::with_capacity(outline.direct_children.len());
 
         for &child_id in &outline.direct_children {
+            debug_assert!(
+                child_skip_pairs
+                    .last()
+                    .is_none_or(|&(prev, _)| prev < child_id),
+                "direct_children must be strictly ascending by FunctionId"
+            );
             let child = tree.func(child_id);
             let child_outline = child.outline.as_deref().ok_or_else(|| {
                 CompileTreeError::Lower(LowerError::Internal(
