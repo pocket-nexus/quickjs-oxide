@@ -969,10 +969,9 @@ fn property_list(cx: &mut Cx<'_>, replacer: ObjectId) -> Result<Vec<PropertyKey>
             }
             _ => continue,
         };
-        let units = ops::units(cx.heap, item.as_string().unwrap());
         let key = cx
             .heap
-            .property_key_units(&units)
+            .property_key_string(item.as_string().unwrap())
             .map_err(|error| error::heap_error(cx, error))?;
         if !keys.contains(&key) {
             // Rooted until the native returns, for the whole serialization.
