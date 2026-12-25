@@ -272,16 +272,10 @@ fn streaming_hir_lifecycle_bounds_peak_across_scaling_siblings() {
             sibling_count + 1,
             "expected root + {sibling_count} siblings materialized"
         );
-        // Peak simultaneous live full `HirFunction`s stays strictly 1 in default
-        // mode (or 2 under `register-stress`, where root takes the spilled
-        // parent-before-child path) — NEVER scaling with sibling width!
-        let expected_peak = if cfg!(feature = "register-stress") {
-            2
-        } else {
-            1
-        };
+        // Peak simultaneous live full `HirFunction`s stays strictly 1 in BOTH
+        // default and `register-stress` modes (NEVER scaling with sibling width).
         assert_eq!(
-            snap.peak_live_functions, expected_peak,
+            snap.peak_live_functions, 1,
             "sibling_count={sibling_count}: peak live functions grew to {}",
             snap.peak_live_functions
         );
@@ -353,12 +347,11 @@ fn streaming_hir_lifecycle_nested_closures_classes_modules_eval_and_function_cto
     // shared=5, #secret()=9, dyn=10, count=10 -> read()=29; +123 +42 = 194
     assert_eq!(eval_res.unwrap(), Value::number(194.0));
     assert!(snap.total_materialized_functions >= 8);
-    let expected_nested_peak = if cfg!(feature = "register-stress") {
-        4
+    if cfg!(feature = "register-stress") {
+        assert!(snap.peak_live_functions <= 4);
     } else {
-        1
-    };
-    assert_eq!(snap.peak_live_functions, expected_nested_peak);
+        assert_eq!(snap.peak_live_functions, 1);
+    }
     assert_eq!(snap.live_functions, 0);
     assert_eq!(snap.live_blocks, 0);
     assert_eq!(snap.live_insns, 0);
@@ -380,12 +373,7 @@ fn streaming_hir_lifecycle_nested_closures_classes_modules_eval_and_function_cto
     });
     mod_res.unwrap();
     assert_eq!(mod_snap.total_materialized_functions, 42);
-    let expected_mod_peak = if cfg!(feature = "register-stress") {
-        2
-    } else {
-        1
-    };
-    assert_eq!(mod_snap.peak_live_functions, expected_mod_peak);
+    assert_eq!(mod_snap.peak_live_functions, 1);
     assert_eq!(mod_snap.live_functions, 0);
     assert_eq!(mod_snap.live_blocks, 0);
     assert_eq!(mod_snap.live_insns, 0);

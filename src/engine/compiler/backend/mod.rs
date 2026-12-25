@@ -648,11 +648,19 @@ fn lower_streaming_node(
         .map_err(CompileTreeError::Front)
     };
 
-    // 2. Fast path (`fast_prefix.is_some()` or no children): lower ALL children
-    //    FIRST so peak simultaneous live full `HirFunction`s stays 1!
+    // 2. Fast path (`fast_prefix.is_some()`, no children, or no child captures
+    //    any `ParentLocal`): lower ALL children FIRST so peak simultaneous live
+    //    full `HirFunction`s stays 1!
+    let child_captures_parent_local = captured_locals.iter().any(|&c| c);
     let (function, flags_scan, precomputed, child_parent_locals, named_children, lowered_children) =
-        if fast_prefix.is_some() || child_jobs.is_empty() {
-            let my_summary = fast_prefix.map(FrameLayout::to_capture_summary);
+        if fast_prefix.is_some() || child_jobs.is_empty() || !child_captures_parent_local {
+            let my_summary = Some(fast_prefix.map_or(
+                ParentCaptureSummary {
+                    first_local: 0,
+                    window_locals: 0,
+                },
+                FrameLayout::to_capture_summary,
+            ));
             let mut lowered_map: Vec<(FunctionId, CodeUnitId)> =
                 Vec::with_capacity(child_jobs.len());
             for (child_id, child_inferred) in child_jobs {
