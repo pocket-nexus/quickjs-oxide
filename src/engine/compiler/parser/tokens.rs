@@ -326,6 +326,17 @@ impl<'source> Parser<'source> {
         if !self.is_punctuator(Punctuator::LeftParen) {
             return false;
         }
+        let paren_start = self.current().span.start.byte_offset;
+        let context = self.lexer.context();
+        if self.is_single_function()
+            && let Some(hint) = self.lookup_pass2_for_head_hint(paren_start, context)
+        {
+            if let Some(iter_kind) = hint.iteration_hint {
+                self.lookahead.borrow_mut().iteration_hint =
+                    Some((hint.inner_start as usize, context, Some(iter_kind)));
+            }
+            return hint.has_semicolon;
+        }
 
         let mut lexer = self.lexer.clone();
         lexer.seek(self.current().span.start);
@@ -445,8 +456,15 @@ impl<'source> Parser<'source> {
             // A failed/depth-limited scan has not ruled out a later delimiter.
             // Only positive hints can replace the unlimited iteration probe.
             self.lookahead.borrow_mut().iteration_hint =
-                iteration_hint.map(|hint| (start, self.lexer.context(), Some(hint)));
+                iteration_hint.map(|hint| (start, context, Some(hint)));
         }
+        self.record_summary_for_head_hint(
+            paren_start,
+            context,
+            has_semicolon,
+            inner_start,
+            iteration_hint,
+        );
         has_semicolon
     }
 
@@ -502,7 +520,7 @@ impl<'source> Parser<'source> {
         let TokenKind::Identifier(identifier) = &self.current().kind else {
             return None;
         };
-        if identifier.escaped_reserved_word {
+        if identifier.escaped_reserved_word || !self.colon_may_follow_current() {
             return None;
         }
         let mut lexer = self.lexer.clone();
@@ -512,6 +530,24 @@ impl<'source> Parser<'source> {
         };
         matches!(next.kind, TokenKind::Punctuator(Punctuator::Colon))
             .then(|| self.identifier_text(identifier).into_owned())
+    }
+
+    /// Reject ordinary ASCII non-label cases before cloning the lexer and
+    /// touching `LookaheadCache`. Comments (including Annex B HTML comments)
+    /// and non-ASCII whitespace/line terminators still fall back to full lexing.
+    fn colon_may_follow_current(&self) -> bool {
+        let bytes = self.lexer.source().as_bytes();
+        let mut offset = self.current().span.end.byte_offset;
+        while matches!(
+            bytes.get(offset),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+        ) {
+            offset += 1;
+        }
+        matches!(
+            bytes.get(offset),
+            Some(b':' | b'/' | b'<' | b'-' | 0x80..=0xff)
+        )
     }
 
     /// QuickJS gates generator and pseudo-keyword `async function` declarations

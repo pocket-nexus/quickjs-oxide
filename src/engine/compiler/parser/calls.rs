@@ -3,7 +3,7 @@
 use crate::engine::api::error::Error;
 use crate::engine::compiler::MAX_CALL_ARGUMENTS;
 use crate::engine::compiler::hir::{
-    EvalKind, FunctionKind, HirConstant, HirOp, IdentAccess, UnaryOp, VReg,
+    EvalKind, FunctionKind, HirConstant, HirOp, IdentAccess, UnaryOp, VReg, VRegRange,
 };
 use crate::engine::compiler::lexer::{Punctuator, Span, TokenKind};
 use crate::engine::compiler::parser::context::{MemberReference, Parser, PendingMemberRef};
@@ -15,102 +15,156 @@ use crate::engine::compiler::stack_guard::ParserStackFrame;
 use crate::engine::value::PrimitiveValue as Value;
 
 pub(in crate::engine::compiler) enum ParsedCallArgs {
-    Fixed(Vec<VReg>),
+    /// Fixed argument slice `start..` stored in `LookaheadCache::call_args_scratch`
+    /// (already prefixed with `callee`/`new_target` when requested).
+    Fixed {
+        start: usize,
+        arg_count: usize,
+    },
     Spread(VReg),
 }
 
 impl<'source> Parser<'source> {
-    /// Parse the contents of an already-consumed `(`.
-    pub(in crate::engine::compiler) fn parse_call_arguments(
+    /// Parse the contents of an already-consumed `(`, optionally prepending a
+    /// fixed-call prefix (`callee` for method/`new` calls, `new_target` for
+    /// `super()`). Callers MUST drain a `ParsedCallArgs::Fixed` result via
+    /// [`Self::finish_fixed_call_args`].
+    pub(in crate::engine::compiler) fn parse_call_arguments_with_prefix(
         &mut self,
+        prefix: Option<VReg>,
     ) -> Result<ParsedCallArgs, Error> {
-        self.parse_recursion(
-            ParserStackFrame::CallArguments,
-            Self::parse_call_arguments_inner,
-        )
+        self.parse_recursion(ParserStackFrame::CallArguments, |parser| {
+            parser.parse_call_arguments_inner(prefix)
+        })
     }
 
-    fn parse_call_arguments_inner(&mut self) -> Result<ParsedCallArgs, Error> {
-        let mut args: Vec<VReg> = Vec::new();
-        while !self.is_punctuator(Punctuator::RightParen) {
-            if args.len() >= MAX_CALL_ARGUMENTS {
-                return Err(self.syntax_here("Too many call arguments"));
-            }
-            if self.is_punctuator(Punctuator::Ellipsis) {
-                break;
-            }
-            self.parse_assignment_allow_in()?;
-            let v = self.pop_val()?;
-            self.add_compat_depth(1);
-            args.push(v);
-            if self.is_punctuator(Punctuator::RightParen) {
-                break;
-            }
-            self.expect_punctuator(Punctuator::Comma)?;
-        }
+    /// Push a `ParsedCallArgs::Fixed` slice into the current function's HIR
+    /// argument pool and release its scratch frame.
+    #[inline]
+    pub(in crate::engine::compiler) fn finish_fixed_call_args(
+        &mut self,
+        start: usize,
+    ) -> VRegRange {
+        let is_summary = self.is_summary();
+        let scratch = &mut self.lookahead.get_mut().call_args_scratch;
+        let range = if is_summary {
+            VRegRange::EMPTY
+        } else {
+            let args = &scratch[start..];
+            let f = &mut self.functions[self.current_function];
+            f.hir.push_args(args)
+        };
+        scratch.truncate(start);
+        range
+    }
 
-        if !self.is_punctuator(Punctuator::Ellipsis) {
+    fn parse_call_arguments_inner(
+        &mut self,
+        prefix: Option<VReg>,
+    ) -> Result<ParsedCallArgs, Error> {
+        let start = self.lookahead.get_mut().call_args_scratch.len();
+        if let Some(p) = prefix {
+            self.lookahead.get_mut().call_args_scratch.push(p);
+        }
+        let args_start = self.lookahead.get_mut().call_args_scratch.len();
+        let mut arg_count = 0usize;
+        let res: Result<ParsedCallArgs, Error> = (|| {
+            while !self.is_punctuator(Punctuator::RightParen) {
+                if arg_count >= MAX_CALL_ARGUMENTS {
+                    return Err(self.syntax_here("Too many call arguments"));
+                }
+                if self.is_punctuator(Punctuator::Ellipsis) {
+                    break;
+                }
+                self.parse_assignment_allow_in()?;
+                let v = self.pop_val()?;
+                self.add_compat_depth(1);
+                self.lookahead.get_mut().call_args_scratch.push(v);
+                arg_count += 1;
+                if self.is_punctuator(Punctuator::RightParen) {
+                    break;
+                }
+                self.expect_punctuator(Punctuator::Comma)?;
+            }
+
+            if !self.is_punctuator(Punctuator::Ellipsis) {
+                self.expect_punctuator(Punctuator::RightParen)?;
+                self.sub_compat_depth(arg_count);
+                return Ok(ParsedCallArgs::Fixed { start, arg_count });
+            }
+
+            // Convert fixed prefix into a dense array and append remaining elements/spreads.
+            let prefix_len = arg_count;
+            self.sub_compat_depth(prefix_len);
+            self.add_compat_depth(2);
+            let range = {
+                let is_summary = self.is_summary();
+                let scratch = &mut self.lookahead.get_mut().call_args_scratch;
+                let range = if is_summary {
+                    VRegRange::EMPTY
+                } else {
+                    let f = &mut self.functions[self.current_function];
+                    f.hir.push_args(&scratch[args_start..])
+                };
+                scratch.truncate(start);
+                range
+            };
+            let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
+            let (_, mut cur_idx) = self.emit_val_op_at(
+                HirOp::ConstInt(
+                    i32::try_from(prefix_len)
+                        .map_err(|_| Error::internal("spread argument index does not fit i32"))?,
+                ),
+                None,
+            );
+
+            while !self.is_punctuator(Punctuator::RightParen) {
+                if self.is_punctuator(Punctuator::Ellipsis) {
+                    self.advance_expression_start()?;
+                    self.parse_assignment_allow_in()?;
+                    let src = self.pop_val()?;
+                    let (_, next_idx) = self.emit_val_op_at(
+                        HirOp::AppendSpread {
+                            arr,
+                            idx: cur_idx,
+                            src,
+                        },
+                        None,
+                    );
+                    cur_idx = next_idx;
+                } else {
+                    self.parse_assignment_allow_in()?;
+                    let val = self.pop_val()?;
+                    self.emit_void_at(
+                        HirOp::DefineElem {
+                            obj: arr,
+                            key: cur_idx,
+                            val,
+                        },
+                        None,
+                    );
+                    let (_, next_idx) = self.emit_val_op_at(
+                        HirOp::Unary {
+                            op: UnaryOp::Inc,
+                            src: cur_idx,
+                        },
+                        None,
+                    );
+                    cur_idx = next_idx;
+                }
+                if self.is_punctuator(Punctuator::RightParen) {
+                    break;
+                }
+                self.expect_punctuator(Punctuator::Comma)?;
+            }
             self.expect_punctuator(Punctuator::RightParen)?;
-            self.sub_compat_depth(args.len());
-            return Ok(ParsedCallArgs::Fixed(args));
+            self.sub_compat_depth(2);
+            Ok(ParsedCallArgs::Spread(arr))
+        })();
+        if res.is_err() {
+            self.lookahead.get_mut().call_args_scratch.truncate(start);
         }
-
-        // Convert fixed prefix into a dense array and append remaining elements/spreads.
-        let prefix_len = args.len();
-        self.sub_compat_depth(prefix_len);
-        self.add_compat_depth(2);
-        let range = self.current_ir_mut().hir.push_args(&args);
-        let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
-        let (_, mut cur_idx) = self.emit_val_op_at(
-            HirOp::ConstInt(
-                i32::try_from(prefix_len)
-                    .map_err(|_| Error::internal("spread argument index does not fit i32"))?,
-            ),
-            None,
-        );
-
-        while !self.is_punctuator(Punctuator::RightParen) {
-            if self.is_punctuator(Punctuator::Ellipsis) {
-                self.advance_expression_start()?;
-                self.parse_assignment_allow_in()?;
-                let src = self.pop_val()?;
-                let (_, next_idx) = self.emit_val_op_at(
-                    HirOp::AppendSpread {
-                        arr,
-                        idx: cur_idx,
-                        src,
-                    },
-                    None,
-                );
-                cur_idx = next_idx;
-            } else {
-                self.parse_assignment_allow_in()?;
-                let val = self.pop_val()?;
-                self.emit_void_at(
-                    HirOp::DefineElem {
-                        obj: arr,
-                        key: cur_idx,
-                        val,
-                    },
-                    None,
-                );
-                let (_, next_idx) = self.emit_val_op_at(
-                    HirOp::Unary {
-                        op: UnaryOp::Inc,
-                        src: cur_idx,
-                    },
-                    None,
-                );
-                cur_idx = next_idx;
-            }
-            if self.is_punctuator(Punctuator::RightParen) {
-                break;
-            }
-            self.expect_punctuator(Punctuator::Comma)?;
-        }
-        self.expect_punctuator(Punctuator::RightParen)?;
-        self.sub_compat_depth(2);
-        Ok(ParsedCallArgs::Spread(arr))
+        res
     }
 
     pub(in crate::engine::compiler) fn parse_new_expression(&mut self) -> Result<(), Error> {
@@ -183,25 +237,29 @@ impl<'source> Parser<'source> {
             let call_span = self.current().span;
             self.advance()?;
             (
-                self.parse_recursion(
-                    ParserStackFrame::ConstructArguments,
-                    Self::parse_call_arguments_inner,
-                )?,
+                self.parse_recursion(ParserStackFrame::ConstructArguments, |parser| {
+                    parser.parse_call_arguments_inner(Some(callee))
+                })?,
                 call_span,
             )
         } else {
-            (ParsedCallArgs::Fixed(Vec::new()), no_arguments_span)
+            let start = self.lookahead.get_mut().call_args_scratch.len();
+            self.lookahead.get_mut().call_args_scratch.push(callee);
+            (
+                ParsedCallArgs::Fixed {
+                    start,
+                    arg_count: 0,
+                },
+                no_arguments_span,
+            )
         };
         let site = Some(source_offset(construct_span)?);
         match arguments {
-            ParsedCallArgs::Fixed(args) => {
+            ParsedCallArgs::Fixed { start, arg_count } => {
                 // QuickJS compat depth: callee + new_target + args
-                self.record_compat_extra(args.len());
+                self.record_compat_extra(arg_count);
                 self.sub_compat_depth(2);
-                let mut packed = Vec::with_capacity(1 + args.len());
-                packed.push(callee); // new.target == callee
-                packed.extend_from_slice(&args);
-                let range = self.current_ir_mut().hir.push_args(&packed);
+                let range = self.finish_fixed_call_args(start);
                 self.emit_push_at(
                     HirOp::Construct {
                         callee,
@@ -264,16 +322,13 @@ impl<'source> Parser<'source> {
             )?;
             self.advance()?;
             self.add_compat_depth(2);
-            let arguments = self.parse_call_arguments()?;
+            let arguments = self.parse_call_arguments_with_prefix(Some(new_target))?;
             let call_site = Some(source_offset(call_span)?);
             let (_, constructed) = match arguments {
-                ParsedCallArgs::Fixed(args) => {
-                    self.record_compat_extra(args.len());
+                ParsedCallArgs::Fixed { start, arg_count } => {
+                    self.record_compat_extra(arg_count);
                     self.sub_compat_depth(2);
-                    let mut packed = Vec::with_capacity(1 + args.len());
-                    packed.push(new_target);
-                    packed.extend_from_slice(&args);
-                    let range = self.current_ir_mut().hir.push_args(&packed);
+                    let range = self.finish_fixed_call_args(start);
                     self.emit_val_op_at(
                         HirOp::Construct {
                             callee: super_ctor,
@@ -366,21 +421,37 @@ impl<'source> Parser<'source> {
         let key = if self.is_punctuator(Punctuator::Dot) {
             self.advance()?;
             let token = *self.current();
-            let name = match token.kind {
-                TokenKind::PrivateIdentifier(_) => {
-                    return Err(Error::syntax(
-                        "private class field forbidden after super",
-                        token.span,
-                    ));
+            if self.is_summary() {
+                match token.kind {
+                    TokenKind::PrivateIdentifier(_) => {
+                        return Err(Error::syntax(
+                            "private class field forbidden after super",
+                            token.span,
+                        ));
+                    }
+                    TokenKind::Identifier(_) | TokenKind::Keyword(_) => {}
+                    _ => return Err(self.syntax_here("expecting field name")),
                 }
-                TokenKind::Identifier(identifier) => self.intern_identifier(&identifier),
-                TokenKind::Keyword(keyword) => self.intern_name(keyword.as_str()),
-                _ => return Err(self.syntax_here("expecting field name")),
-            };
-            self.advance()?;
-            let value = self.names.js_string(name)?;
-            let key_const = self.add_constant(HirConstant::Primitive(Value::String(value)))?;
-            self.emit_val_op_at(HirOp::Const(key_const), None).1
+                self.advance()?;
+                let key_const = self.reserve_summary_constant()?;
+                self.emit_val_op_at(HirOp::Const(key_const), None).1
+            } else {
+                let name = match token.kind {
+                    TokenKind::PrivateIdentifier(_) => {
+                        return Err(Error::syntax(
+                            "private class field forbidden after super",
+                            token.span,
+                        ));
+                    }
+                    TokenKind::Identifier(identifier) => self.intern_identifier(&identifier),
+                    TokenKind::Keyword(keyword) => self.intern_name(keyword.as_str()),
+                    _ => return Err(self.syntax_here("expecting field name")),
+                };
+                self.advance()?;
+                let value = self.names.js_string(name)?;
+                let key_const = self.add_constant(HirConstant::Primitive(Value::String(value)))?;
+                self.emit_val_op_at(HirOp::Const(key_const), None).1
+            }
         } else {
             self.advance_expression_start()?;
             self.add_compat_depth(2);

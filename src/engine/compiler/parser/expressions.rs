@@ -99,11 +99,36 @@ impl<'source> Parser<'source> {
     }
 
     fn parse_assignment_tail(&mut self) -> Result<(), Error> {
-        if self.object_assignment_pattern_ahead() {
-            return self.parse_object_assignment_expression();
-        }
-        if self.array_assignment_pattern_ahead() {
-            return self.parse_array_assignment_expression();
+        if self.is_punctuator(Punctuator::LeftBrace) {
+            let start = self.current().span.start.byte_offset;
+            let context = self.lexer.context();
+            let is_pattern = if self.is_single_function()
+                && let Some(cached) = self.lookup_pass2_bool_hint(start, context)
+            {
+                cached
+            } else {
+                let res = self.object_assignment_pattern_ahead();
+                self.record_summary_bool_hint(start, context, res);
+                res
+            };
+            if is_pattern {
+                return self.parse_object_assignment_expression();
+            }
+        } else if self.is_punctuator(Punctuator::LeftBracket) {
+            let start = self.current().span.start.byte_offset;
+            let context = self.lexer.context();
+            let is_pattern = if self.is_single_function()
+                && let Some(cached) = self.lookup_pass2_bool_hint(start, context)
+            {
+                cached
+            } else {
+                let res = self.array_assignment_pattern_ahead();
+                self.record_summary_bool_hint(start, context, res);
+                res
+            };
+            if is_pattern {
+                return self.parse_array_assignment_expression();
+            }
         }
         let direct_identifier_start = matches!(self.current().kind, TokenKind::Identifier(_))
             .then_some(self.current().span.start.byte_offset);
@@ -971,14 +996,15 @@ impl<'source> Parser<'source> {
                 self.advance()?;
                 let pinned = if recv.is_some() { 2 } else { 1 };
                 self.add_compat_depth(pinned);
-                let arguments = self.parse_call_arguments()?;
+                let prefix = (!direct_eval && recv.is_some()).then_some(callee);
+                let arguments = self.parse_call_arguments_with_prefix(prefix)?;
                 let site = Some(source_offset(call_span)?);
                 if direct_eval {
                     match arguments {
-                        ParsedCallArgs::Fixed(args) => {
-                            self.record_compat_extra(args.len());
+                        ParsedCallArgs::Fixed { start, arg_count } => {
+                            self.record_compat_extra(arg_count);
                             self.sub_compat_depth(pinned);
-                            let range = self.current_ir_mut().hir.push_args(&args);
+                            let range = self.finish_fixed_call_args(start);
                             self.emit_push_at(
                                 HirOp::EvalCall {
                                     callee,
@@ -995,19 +1021,16 @@ impl<'source> Parser<'source> {
                     }
                 } else {
                     match (recv, arguments) {
-                        (Some(recv), ParsedCallArgs::Fixed(args)) => {
-                            self.record_compat_extra(args.len());
+                        (Some(recv), ParsedCallArgs::Fixed { start, arg_count }) => {
+                            self.record_compat_extra(arg_count);
                             self.sub_compat_depth(pinned);
-                            let mut packed = Vec::with_capacity(1 + args.len());
-                            packed.push(callee);
-                            packed.extend_from_slice(&args);
-                            let range = self.current_ir_mut().hir.push_args(&packed);
+                            let range = self.finish_fixed_call_args(start);
                             self.emit_push_at(HirOp::CallMethod { recv, args: range }, site);
                         }
-                        (None, ParsedCallArgs::Fixed(args)) => {
-                            self.record_compat_extra(args.len());
+                        (None, ParsedCallArgs::Fixed { start, arg_count }) => {
+                            self.record_compat_extra(arg_count);
                             self.sub_compat_depth(pinned);
-                            let range = self.current_ir_mut().hir.push_args(&args);
+                            let range = self.finish_fixed_call_args(start);
                             self.emit_push_at(
                                 HirOp::Call {
                                     callee,
@@ -1137,7 +1160,7 @@ impl<'source> Parser<'source> {
             let token = *self.current();
             let obj = self.pop_val()?;
             let site = source_offset(member_span)?;
-            let name = match token.kind {
+            let key = match token.kind {
                 TokenKind::PrivateIdentifier(identifier) => {
                     let name = self.intern_private_identifier(&identifier);
                     self.advance()?;
@@ -1163,13 +1186,24 @@ impl<'source> Parser<'source> {
                     self.anonymous_function_definition = None;
                     return Ok(true);
                 }
-                TokenKind::Identifier(identifier) => self.intern_identifier(&identifier),
-                TokenKind::Keyword(keyword) => self.intern_name(keyword.as_str()),
+                TokenKind::Identifier(_) | TokenKind::Keyword(_) if self.is_summary() => {
+                    self.advance()?;
+                    self.reserve_summary_constant()?
+                }
+                TokenKind::Identifier(identifier) => {
+                    let name = self.intern_identifier(&identifier);
+                    self.advance()?;
+                    let value = self.names.js_string(name)?;
+                    self.add_constant(HirConstant::Primitive(Value::String(value)))?
+                }
+                TokenKind::Keyword(keyword) => {
+                    let name = self.intern_name(keyword.as_str());
+                    self.advance()?;
+                    let value = self.names.js_string(name)?;
+                    self.add_constant(HirConstant::Primitive(Value::String(value)))?
+                }
                 _ => return Err(self.syntax_here("expecting field name")),
             };
-            self.advance()?;
-            let value = self.names.js_string(name)?;
-            let key = self.add_constant(HirConstant::Primitive(Value::String(value)))?;
             let bb = self.current_block();
             let (insn_index, result) =
                 self.emit_push_at(HirOp::GetField { obj, name: key }, Some(site));
