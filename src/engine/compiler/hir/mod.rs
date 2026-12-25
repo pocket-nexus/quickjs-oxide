@@ -395,6 +395,11 @@ pub(in crate::engine::compiler) struct HirFunction {
     /// Compact streaming outline retained between Pass 1 summary parse and
     /// Pass 2 per-function HIR materialization (`None` in full eager parse).
     pub(in crate::engine::compiler) outline: Option<Box<FunctionOutline>>,
+    /// Compact Pass-1 name-resolution cache carried on the skeleton to Pass 2
+    /// (`resolve_single_function_hir`) and immediately released on consumption
+    /// or error.
+    pub(in crate::engine::compiler) resolved_refs:
+        crate::engine::compiler::resolution::ResolvedRefCache,
     #[cfg(test)]
     hir_live_tracked: bool,
     #[cfg(test)]
@@ -591,6 +596,7 @@ impl HirFunction {
             has_with_statement: false,
             local_info: Vec::new(),
             outline,
+            resolved_refs: crate::engine::compiler::resolution::ResolvedRefCache::default(),
             #[cfg(test)]
             hir_live_tracked,
             #[cfg(test)]
@@ -1003,6 +1009,7 @@ impl HirFunction {
         self.closure_index = None;
         self.parameter_pattern_bindings = Vec::new();
         self.synthetic_locals = Vec::new();
+        self.resolved_refs.clear();
     }
 
     /// Compute reverse-postorder of blocks reachable from `BlockId::ENTRY`,
