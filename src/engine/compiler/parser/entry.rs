@@ -3,6 +3,8 @@
 
 use crate::engine::api::error::Error;
 use crate::engine::compiler::EvalCompileContext;
+use crate::engine::compiler::arrow::ArrowHead;
+use crate::engine::compiler::destructuring::ParenthesizedParameterScan;
 use crate::engine::compiler::hir::{
     ClassInitItem, ClassInitializerKind, EvalKind, ExecutionKind, FunctionBodyKind,
     FunctionHirOptions, FunctionId, FunctionKind, FunctionSourceInfo, HirConstant, HirFunction,
@@ -261,6 +263,27 @@ impl<'source> Parser<'source> {
         } else {
             parser.parse_script_body()?;
         }
+        if parse_mode == ParseMode::Summary {
+            let lookahead = parser.lookahead.get_mut();
+            for (func_id, hint) in lookahead.summary_bool_hints.drain(..) {
+                if let Some(outline) = parser
+                    .functions
+                    .get(func_id)
+                    .and_then(|f| f.hir.outline.as_deref())
+                {
+                    outline.push_lookahead_bool_hint(hint);
+                }
+            }
+            for (func_id, hint) in lookahead.summary_for_head_hints.drain(..) {
+                if let Some(outline) = parser
+                    .functions
+                    .get(func_id)
+                    .and_then(|f| f.hir.outline.as_deref())
+                {
+                    outline.push_for_head_hint(hint);
+                }
+            }
+        }
         let functions = parser
             .functions
             .into_iter()
@@ -424,6 +447,78 @@ impl<'source> Parser<'source> {
             initial_options,
             names,
         )?;
+        // Pre-reserve Pass-2 containers from Pass-1 summary counts to avoid
+        // repeated Vec growth reallocations and post-parse shrink_to_fit churn.
+        let block_cap = (outline.summary_block_count as usize).max(1);
+        if block_cap > builder.hir.blocks.len() {
+            builder
+                .hir
+                .blocks
+                .reserve_exact(block_cap - builder.hir.blocks.len());
+        }
+        let entry_ops_cap = (outline.summary_entry_op_count as usize).saturating_add(1);
+        if let Some(entry_block) = builder.hir.blocks.first_mut()
+            && entry_ops_cap > entry_block.ops.len()
+        {
+            entry_block
+                .ops
+                .reserve_exact(entry_ops_cap - entry_block.ops.len());
+        }
+        let const_cap = skeleton
+            .constants
+            .len()
+            .saturating_add(outline.summary_const_count as usize);
+        if const_cap > builder.hir.constants.len() {
+            builder
+                .hir
+                .constants
+                .reserve_exact(const_cap - builder.hir.constants.len());
+        }
+        if skeleton.scopes.len() > builder.hir.scopes.len() {
+            builder
+                .hir
+                .scopes
+                .reserve_exact(skeleton.scopes.len() - builder.hir.scopes.len());
+        }
+        if skeleton.bindings.len() > builder.hir.bindings.len() {
+            builder
+                .hir
+                .bindings
+                .reserve_exact(skeleton.bindings.len() - builder.hir.bindings.len());
+        }
+        if skeleton.locals.len() > builder.hir.locals.len() {
+            builder
+                .hir
+                .locals
+                .reserve_exact(skeleton.locals.len() - builder.hir.locals.len());
+        }
+        if !skeleton.parameters.is_empty() {
+            builder
+                .hir
+                .parameters
+                .reserve_exact(skeleton.parameters.len());
+            builder
+                .hir
+                .parameter_argument_locals
+                .reserve_exact(skeleton.parameters.len());
+        }
+        if !skeleton.parameter_names.is_empty() {
+            builder
+                .hir
+                .parameter_names
+                .reserve_exact(skeleton.parameter_names.len());
+        }
+        if !skeleton.global_declarations.is_empty() {
+            builder
+                .hir
+                .global_declarations
+                .reserve_exact(skeleton.global_declarations.len());
+        }
+        let ident_refs = outline.summary_ident_ref_count as usize;
+        if ident_refs > 0 {
+            builder.hir.cold.unresolved_idents.reserve_exact(ident_refs);
+            builder.hir.cold.spans.reserve_exact(ident_refs);
+        }
         // Seed resolution string constants (0..resolution_constant_count) and
         // pre-resolved `closure_variables` BEFORE parsing so every
         // `ClosureVariableName::Constant(idx)` stays valid while literals and
@@ -449,6 +544,101 @@ impl<'source> Parser<'source> {
             }
         }
 
+        let (
+            mut pass2_cached_regexps,
+            mut pass2_bool_hints,
+            mut pass2_for_head_hints,
+            entry_param_scan,
+        ) = match outline.take_pass2_cache() {
+            Some(cache) => (
+                cache.compiled_regexps,
+                cache.lookahead_bool_hints,
+                cache.for_head_hints,
+                cache.entry_param_scan,
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), None),
+        };
+        if pass2_cached_regexps.len() > 1
+            && !pass2_cached_regexps
+                .windows(2)
+                .all(|w| w[0].span_start <= w[1].span_start)
+        {
+            pass2_cached_regexps.sort_by_key(|e| e.span_start);
+        }
+        pass2_cached_regexps.reverse();
+        if pass2_bool_hints.len() > 1 {
+            pass2_bool_hints.sort_unstable_by_key(|h| h.start);
+        }
+        if pass2_for_head_hints.len() > 1 {
+            pass2_for_head_hints.sort_unstable_by_key(|h| h.paren_start);
+        }
+        let preseeded_param_scan = if let Some((start, ctx, scan)) = entry_param_scan {
+            Some((start as usize, ctx, scan))
+        } else if skeleton.parameter_scope.is_none() {
+            match &outline.body_kind {
+                FunctionBodyKind::Function {
+                    entry,
+                    options,
+                    parent_context,
+                    parent_strict,
+                    ..
+                } => {
+                    let mut param_ctx = *parent_context;
+                    param_ctx.strict = *parent_strict;
+                    param_ctx.generator = matches!(
+                        options.execution_kind,
+                        ExecutionKind::Generator | ExecutionKind::AsyncGenerator
+                    );
+                    param_ctx.async_function = matches!(
+                        options.execution_kind,
+                        ExecutionKind::Async | ExecutionKind::AsyncGenerator
+                    );
+                    Some((
+                        entry.token_start.byte_offset,
+                        param_ctx,
+                        Some(ParenthesizedParameterScan {
+                            has_assignment: false,
+                            bound_name_count: None,
+                        }),
+                    ))
+                }
+                FunctionBodyKind::Arrow {
+                    entry,
+                    head: ArrowHead::Parenthesized,
+                    parent_context,
+                    parent_strict,
+                    parent_execution_kind,
+                    parent_is_class_static_block,
+                    execution_kind,
+                    ..
+                } => {
+                    let mut param_ctx = *parent_context;
+                    param_ctx.strict = *parent_strict;
+                    param_ctx.generator = matches!(
+                        parent_execution_kind,
+                        ExecutionKind::Generator | ExecutionKind::AsyncGenerator
+                    );
+                    param_ctx.async_function = *execution_kind == ExecutionKind::Async
+                        || matches!(
+                            parent_execution_kind,
+                            ExecutionKind::Async | ExecutionKind::AsyncGenerator
+                        )
+                        || *parent_is_class_static_block;
+                    Some((
+                        entry.token_start.byte_offset,
+                        param_ctx,
+                        Some(ParenthesizedParameterScan {
+                            has_assignment: false,
+                            bound_name_count: None,
+                        }),
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let taken_names = std::mem::replace(names, NameTable::new());
         let mut parser = Self {
             token_context: (lexer.context(), LexicalGoal::Div),
@@ -471,11 +661,18 @@ impl<'source> Parser<'source> {
                 skipped_class_inits: outline.skipped_class_inits.clone(),
                 next_class_init: 0,
                 new_target_allowed,
+                cached_regexps: pass2_cached_regexps,
             }),
             module_declaration_export: ModuleDeclarationExport::None,
             module_declaration_export_target: None,
             functions: vec![builder],
         };
+        {
+            let lookahead = parser.lookahead.get_mut();
+            lookahead.pass2_bool_hints = pass2_bool_hints;
+            lookahead.pass2_for_head_hints = pass2_for_head_hints;
+            lookahead.parameter_scan = preseeded_param_scan;
+        }
 
         let parse_res: Result<(), Error> = (|| match &outline.body_kind {
             FunctionBodyKind::Root {

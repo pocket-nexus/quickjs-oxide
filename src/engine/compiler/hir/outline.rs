@@ -9,6 +9,7 @@
 //! [`HirFunction`] at a time.
 
 use crate::engine::compiler::arrow::ArrowHead;
+use crate::engine::compiler::destructuring::ParenthesizedParameterScan;
 use crate::engine::compiler::function::FunctionDefinitionOptions;
 use crate::engine::compiler::hir::{
     ExecutionKind, FunctionId, IdentAccess, PrivateAccess, SuperCapabilities,
@@ -16,8 +17,68 @@ use crate::engine::compiler::hir::{
 use crate::engine::compiler::lexer::{LexContext, LexicalGoal, Position, Span};
 use crate::engine::compiler::model::scope::ScopeId;
 use crate::engine::compiler::names::NameId;
-use crate::engine::compiler::parser::context::InMode;
+use crate::engine::compiler::parser::context::{ForIterationKind, InMode};
 use crate::engine::value::JsString;
+use std::cell::RefCell;
+
+/// Compilation-wide cap on Pass-1 compiled RegExp literals retained for Pass-2
+/// reuse. Beyond this cap Pass 1 still compiles every literal for early errors
+/// and Pass 2 transparently recompiles on cache miss.
+pub(in crate::engine::compiler) const MAX_CACHED_REGEXPS: usize = 4096;
+/// Compilation-wide cap on retained RegExp pattern source bytes.
+pub(in crate::engine::compiler) const MAX_CACHED_REGEXP_PATTERN_BYTES: usize = 512 * 1024;
+
+/// Bounded Pass-1 validated RegExp literal reused once when Pass 2
+/// materializes the same function at the exact same source span, pattern
+/// length, and lexical context.
+///
+/// Pass 1 runs the full `oxide_regexp::compile` check and immediately drops
+/// the compiled bytecode/range tables, retaining only the decoded pattern and
+/// canonical 2-byte `RegExpFlags` so Unicode property escapes never retain
+/// megabytes of compiled range arrays across sibling functions.
+#[derive(Clone, Debug)]
+pub(in crate::engine::compiler) struct CachedRegExp {
+    pub(in crate::engine::compiler) span_start: u32,
+    pub(in crate::engine::compiler) span_end: u32,
+    pub(in crate::engine::compiler) pattern_len: u32,
+    pub(in crate::engine::compiler) lex_context: LexContext,
+    pub(in crate::engine::compiler) pattern: JsString,
+    pub(in crate::engine::compiler) flags: oxide_regexp::RegExpFlags,
+}
+
+/// Bounded Pass-1 parenthesis arrow-probe or assignment-pattern decision
+/// reused in Pass 2 when `(start, context)` matches.
+///
+/// Since `start` is the exact byte offset of `(`, `{`, or `[` in the same
+/// `SourceText`, the three token kinds are disjoint by offset.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine::compiler) struct LookaheadBoolHint {
+    pub(in crate::engine::compiler) start: u32,
+    pub(in crate::engine::compiler) context: LexContext,
+    pub(in crate::engine::compiler) result: bool,
+}
+
+/// Bounded Pass-1 `for`-head delimiter scan decision reused in Pass 2 when
+/// `(paren_start, context)` matches.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine::compiler) struct ForHeadHint {
+    pub(in crate::engine::compiler) paren_start: u32,
+    pub(in crate::engine::compiler) context: LexContext,
+    pub(in crate::engine::compiler) has_semicolon: bool,
+    pub(in crate::engine::compiler) inner_start: u32,
+    pub(in crate::engine::compiler) iteration_hint: Option<ForIterationKind>,
+}
+
+/// Pass-1 artifacts retained per function (within compilation-wide bounds)
+/// until Pass 2 takes and drops them when materializing that function.
+#[derive(Debug, Default)]
+pub(in crate::engine::compiler) struct OutlinePass2Cache {
+    pub(in crate::engine::compiler) compiled_regexps: Vec<CachedRegExp>,
+    pub(in crate::engine::compiler) lookahead_bool_hints: Vec<LookaheadBoolHint>,
+    pub(in crate::engine::compiler) for_head_hints: Vec<ForHeadHint>,
+    pub(in crate::engine::compiler) entry_param_scan:
+        Option<(u32, LexContext, Option<ParenthesizedParameterScan>)>,
+}
 
 /// O(1) exact lexer/parser cursor snapshot enabling jumping directly to a
 /// function's entry or resuming immediately after a skipped child body.
@@ -146,6 +207,18 @@ pub(in crate::engine::compiler) struct FunctionOutline {
     pub(in crate::engine::compiler) parsed_binding_count: usize,
     /// Number of `constants` seeded on the skeleton during cross-function resolution.
     pub(in crate::engine::compiler) resolution_constant_count: usize,
+    /// Pass-1 virtual block count used to pre-reserve Pass-2 `blocks`.
+    pub(in crate::engine::compiler) summary_block_count: u32,
+    /// Pass-1 virtual authored constant count used to pre-reserve Pass-2 `constants`.
+    pub(in crate::engine::compiler) summary_const_count: u32,
+    /// Pass-1 op count in `BlockId::ENTRY` used to pre-reserve `blocks[0].ops`.
+    pub(in crate::engine::compiler) summary_entry_op_count: u32,
+    /// Pass-1 unresolved reference count used to pre-reserve `cold.unresolved_idents`.
+    pub(in crate::engine::compiler) summary_ident_ref_count: u32,
+    /// Optional boxed Pass-1 -> Pass-2 reuse cache (compiled RegExps, bounded
+    /// lookahead hints, and non-simple parameter scan). Taken and dropped as
+    /// soon as Pass 2 materializes this function.
+    pub(in crate::engine::compiler) pass2_cache: RefCell<Option<Box<OutlinePass2Cache>>>,
 }
 
 impl FunctionOutline {
@@ -163,7 +236,45 @@ impl FunctionOutline {
             parsed_local_count: 0,
             parsed_binding_count: 0,
             resolution_constant_count: 0,
+            summary_block_count: 1,
+            summary_const_count: 0,
+            summary_entry_op_count: 0,
+            summary_ident_ref_count: 0,
+            pass2_cache: RefCell::new(None),
         }
+    }
+
+    pub(in crate::engine::compiler) fn push_cached_regexp(&self, entry: CachedRegExp) {
+        let mut slot = self.pass2_cache.borrow_mut();
+        slot.get_or_insert_with(Box::default)
+            .compiled_regexps
+            .push(entry);
+    }
+
+    pub(in crate::engine::compiler) fn push_lookahead_bool_hint(&self, hint: LookaheadBoolHint) {
+        let mut slot = self.pass2_cache.borrow_mut();
+        slot.get_or_insert_with(Box::default)
+            .lookahead_bool_hints
+            .push(hint);
+    }
+
+    pub(in crate::engine::compiler) fn push_for_head_hint(&self, hint: ForHeadHint) {
+        let mut slot = self.pass2_cache.borrow_mut();
+        slot.get_or_insert_with(Box::default)
+            .for_head_hints
+            .push(hint);
+    }
+
+    pub(in crate::engine::compiler) fn set_entry_param_scan(
+        &self,
+        scan: (u32, LexContext, Option<ParenthesizedParameterScan>),
+    ) {
+        let mut slot = self.pass2_cache.borrow_mut();
+        slot.get_or_insert_with(Box::default).entry_param_scan = Some(scan);
+    }
+
+    pub(in crate::engine::compiler) fn take_pass2_cache(&self) -> Option<Box<OutlinePass2Cache>> {
+        self.pass2_cache.borrow_mut().take()
     }
 
     pub(in crate::engine::compiler) fn record_inferred_name(&mut self, name: Option<JsString>) {

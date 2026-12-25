@@ -217,6 +217,15 @@ impl<'source> Parser<'source> {
         if self.current_ir().parameter_scope.is_some() {
             return Ok(());
         }
+        if self.is_summary() {
+            let param_scan = self.lookahead.get_mut().parameter_scan;
+            if let Some((start, ctx, scan)) = param_scan
+                && let Ok(start_u32) = u32::try_from(start)
+                && let Some(outline) = self.current_ir().hir.outline.as_deref()
+            {
+                outline.set_entry_param_scan((start_u32, ctx, scan));
+            }
+        }
         let scan_span = self.current().span;
         let function = &mut self.functions[self.current_function];
         if !matches!(

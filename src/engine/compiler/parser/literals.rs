@@ -1,11 +1,15 @@
 //! Primary expressions and array literals emitting Register HIR directly.
 
 use crate::engine::api::error::{Error, ErrorKind, NativeErrorMessage};
+use crate::engine::compiler::hir::outline::{
+    CachedRegExp, MAX_CACHED_REGEXP_PATTERN_BYTES, MAX_CACHED_REGEXPS,
+};
 use crate::engine::compiler::hir::{
     ExecutionKind, FunctionKind, HirConstant, HirOp, IdentAccess, UnaryOp, VReg,
 };
 use crate::engine::compiler::lexer::{
-    Keyword, LexicalGoal, NumberKind, NumericRadix, Punctuator, Span, TokenKind,
+    Keyword, LexicalGoal, NumberKind, NumericRadix, Punctuator, RegExpLiteral, Span, Token,
+    TokenKind,
 };
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::{
@@ -18,7 +22,6 @@ use crate::engine::value::{JsString, PrimitiveValue as Value};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use std::borrow::Cow;
-use std::rc::Rc;
 
 impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn parse_primary(
@@ -80,9 +83,22 @@ impl<'source> Parser<'source> {
                     ));
                 }
                 self.advance()?;
-                let value =
-                    parse_number(&number).map_err(|message| Error::syntax(message, token.span))?;
-                self.emit_value(value)?;
+                if self.is_summary() && !matches!(number.kind, NumberKind::BigInt(_)) {
+                    // Lexer already validated non-BigInt numeric syntax; only
+                    // avoid BigInt here so oversized BigInt errors still fire in Pass 1.
+                    if matches!(number.kind, NumberKind::Integer(NumericRadix::Decimal))
+                        && number.raw.len() <= 9
+                    {
+                        self.emit_push_at(HirOp::ConstInt(0), None);
+                    } else {
+                        let index = self.reserve_summary_constant()?;
+                        self.emit_push_at(HirOp::Const(index), None);
+                    }
+                } else {
+                    let value = parse_number(&number)
+                        .map_err(|message| Error::syntax(message, token.span))?;
+                    self.emit_value(value)?;
+                }
             }
             TokenKind::String(string) => {
                 if self.current_ir().strict && string.has_legacy_octal_escape {
@@ -92,7 +108,13 @@ impl<'source> Parser<'source> {
                     ));
                 }
                 self.advance()?;
-                self.emit_atom_string(self.decode_string_literal(token.span)?)?;
+                if self.is_summary() {
+                    // Lexer already validated escapes and UTF-16 string length.
+                    let index = self.reserve_summary_constant()?;
+                    self.emit_push_at(HirOp::Const(index), None);
+                } else {
+                    self.emit_atom_string(self.decode_string_literal(token.span)?)?;
+                }
             }
             TokenKind::Punctuator(Punctuator::LeftParen) => {
                 self.advance()?;
@@ -175,39 +197,7 @@ impl<'source> Parser<'source> {
                 )));
             }
             TokenKind::RegExp(literal) => {
-                let pattern_start = token
-                    .span
-                    .start
-                    .byte_offset
-                    .checked_add(1)
-                    .ok_or_else(|| Error::internal("regexp source range overflowed"))?;
-                let pattern_end = pattern_start
-                    .checked_add(literal.pattern.len())
-                    .ok_or_else(|| Error::internal("regexp source range overflowed"))?;
-                let pattern = self
-                    .lexer
-                    .source_range_to_js_string(pattern_start..pattern_end)?
-                    .ok_or_else(|| Error::internal("regexp source range is invalid"))?;
-                let flags = JsString::try_from_utf8(literal.flags)?;
-                let program = oxide_regexp::compile(
-                    &pattern.utf16_units().collect::<Vec<_>>(),
-                    &flags.utf16_units().collect::<Vec<_>>(),
-                )
-                .map_err(|error| {
-                    let kind = match error.kind() {
-                        oxide_regexp::CompileErrorKind::Internal => ErrorKind::JsInternal,
-                        oxide_regexp::CompileErrorKind::Syntax
-                        | oxide_regexp::CompileErrorKind::TooManyCaptures
-                        | oxide_regexp::CompileErrorKind::TooManyRegisters => ErrorKind::Syntax,
-                    };
-                    let message = oxide_regexp::javascript_compile_error_message(&error).to_owned();
-                    Error::new(kind, message).with_span(token.span)
-                })?;
-                let constant = self.add_constant(HirConstant::RegExp {
-                    pattern,
-                    program: Rc::new(program),
-                })?;
-                self.emit_push_at(HirOp::NewRegExp(constant), Some(source_offset(token.span)?));
+                self.parse_regexp_literal(token, literal)?;
                 self.advance()?;
             }
             TokenKind::PrivateIdentifier(identifier) => {
@@ -238,6 +228,122 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn parse_regexp_literal(
+        &mut self,
+        token: Token<'source>,
+        literal: RegExpLiteral<'source>,
+    ) -> Result<(), Error> {
+        let span_start = u32::try_from(token.span.start.byte_offset)
+            .map_err(|_| Error::internal("regexp source range overflowed"))?;
+        let span_end = u32::try_from(token.span.end.byte_offset)
+            .map_err(|_| Error::internal("regexp source range overflowed"))?;
+        let pattern_len = u32::try_from(literal.pattern.len())
+            .map_err(|_| Error::internal("regexp source range overflowed"))?;
+        let lex_context = self.lexer.context();
+
+        if self.is_single_function()
+            && let Some(cached) =
+                self.take_pass2_cached_regexp(span_start, span_end, pattern_len, lex_context)
+        {
+            let constant = self.add_constant(HirConstant::RegExp {
+                pattern: cached.pattern,
+                flags: cached.flags,
+            })?;
+            self.emit_push_at(HirOp::NewRegExp(constant), Some(source_offset(token.span)?));
+            return Ok(());
+        }
+
+        let pattern_start = token
+            .span
+            .start
+            .byte_offset
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("regexp source range overflowed"))?;
+        let pattern_end = pattern_start
+            .checked_add(literal.pattern.len())
+            .ok_or_else(|| Error::internal("regexp source range overflowed"))?;
+        let pattern = self
+            .lexer
+            .source_range_to_js_string(pattern_start..pattern_end)?
+            .ok_or_else(|| Error::internal("regexp source range is invalid"))?;
+        // Compile to validate syntax/flags/capture/register limits identically
+        // in Pass 1 (or on Pass-2 cache miss), then extract only the validated
+        // 2-byte `RegExpFlags` and immediately drop the compiled program.
+        let flags = compile_regexp_units(&pattern, literal.flags, token.span)?.flags();
+
+        if self.is_summary() {
+            let cache_state = self.lookahead.get_mut();
+            let within_budget = cache_state.regexp_cache_entries < MAX_CACHED_REGEXPS
+                && cache_state
+                    .regexp_cache_pattern_bytes
+                    .saturating_add(literal.pattern.len())
+                    <= MAX_CACHED_REGEXP_PATTERN_BYTES;
+            if within_budget {
+                cache_state.regexp_cache_entries += 1;
+                cache_state.regexp_cache_pattern_bytes += literal.pattern.len();
+                if let Some(outline) = self.current_ir().hir.outline.as_deref() {
+                    outline.push_cached_regexp(CachedRegExp {
+                        span_start,
+                        span_end,
+                        pattern_len,
+                        lex_context,
+                        pattern,
+                        flags,
+                    });
+                }
+            }
+            let constant = self.reserve_summary_constant()?;
+            self.emit_push_at(HirOp::NewRegExp(constant), None);
+            return Ok(());
+        }
+
+        let constant = self.add_constant(HirConstant::RegExp { pattern, flags })?;
+        self.emit_push_at(HirOp::NewRegExp(constant), Some(source_offset(token.span)?));
+        Ok(())
+    }
+
+    fn take_pass2_cached_regexp(
+        &mut self,
+        span_start: u32,
+        span_end: u32,
+        pattern_len: u32,
+        lex_context: crate::engine::compiler::lexer::LexContext,
+    ) -> Option<CachedRegExp> {
+        let cached = &mut self.single_skip.as_mut()?.cached_regexps;
+        // `cached` is sorted descending by `span_start` (reversed from Pass-1
+        // ascending parse order). Discard any stale entries before `span_start`
+        // so both stack-top hits and repeated misses past the cache cap stay
+        // O(1) amortized with zero linear scans.
+        while cached.last().is_some_and(|top| top.span_start < span_start) {
+            cached.pop();
+        }
+        if let Some(top) = cached.last()
+            && top.span_start == span_start
+            && top.span_end == span_end
+            && top.pattern_len == pattern_len
+            && top.lex_context == lex_context
+        {
+            return cached.pop();
+        }
+        // Only inspect equal-`span_start` entries (at most one per lexical
+        // context at the exact same source offset).
+        let mut idx = cached.len();
+        while idx > 0 {
+            idx -= 1;
+            let entry = &cached[idx];
+            if entry.span_start != span_start {
+                break;
+            }
+            if entry.span_end == span_end
+                && entry.pattern_len == pattern_len
+                && entry.lex_context == lex_context
+            {
+                return Some(cached.remove(idx));
+            }
+        }
+        None
+    }
+
     pub(in crate::engine::compiler) fn reject_forbidden_identifier_reference(
         &self,
         name: &str,
@@ -260,7 +366,8 @@ impl<'source> Parser<'source> {
             return Err(self.syntax_here("expecting '['"));
         }
         self.advance_expression_start()?;
-        let mut prefix_vals: Vec<VReg> = Vec::new();
+        let mut prefix_vals = [VReg::NONE; DENSE_PREFIX_LIMIT as usize];
+        let mut prefix_len = 0usize;
         let mut index = 0_u32;
 
         while !self.is_punctuator(Punctuator::RightBracket) && index < DENSE_PREFIX_LIMIT {
@@ -270,7 +377,8 @@ impl<'source> Parser<'source> {
             self.parse_assignment_allow_in()?;
             let v = self.pop_val()?;
             self.add_compat_depth(1);
-            prefix_vals.push(v);
+            prefix_vals[prefix_len] = v;
+            prefix_len += 1;
             index += 1;
             if self.is_punctuator(Punctuator::Comma) {
                 self.advance_expression_start()?;
@@ -278,9 +386,12 @@ impl<'source> Parser<'source> {
                 self.expect_punctuator(Punctuator::RightBracket)?;
             }
         }
-        self.sub_compat_depth(prefix_vals.len());
+        self.sub_compat_depth(prefix_len);
         self.add_compat_depth(1);
-        let range = self.current_ir_mut().hir.push_args(&prefix_vals);
+        let range = self
+            .current_ir_mut()
+            .hir
+            .push_args(&prefix_vals[..prefix_len]);
         let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
 
         let mut need_length = false;
@@ -292,9 +403,13 @@ impl<'source> Parser<'source> {
             if !self.is_punctuator(Punctuator::Comma) {
                 self.parse_assignment_allow_in()?;
                 let val = self.pop_val()?;
-                let key = self.add_constant(HirConstant::Primitive(Value::String(
-                    JsString::try_from_utf8(&index.to_string())?,
-                )))?;
+                let key = if self.is_summary() {
+                    self.reserve_summary_constant()?
+                } else {
+                    self.add_constant(HirConstant::Primitive(Value::String(
+                        JsString::try_from_utf8(&index.to_string())?,
+                    )))?
+                };
                 self.emit_void_at(
                     HirOp::DefineField {
                         obj: arr,
@@ -315,9 +430,13 @@ impl<'source> Parser<'source> {
 
         if self.is_punctuator(Punctuator::RightBracket) {
             if need_length {
-                let length = self.add_constant(HirConstant::Primitive(Value::String(
-                    JsString::from_static("length"),
-                )))?;
+                let length = if self.is_summary() {
+                    self.reserve_summary_constant()?
+                } else {
+                    self.add_constant(HirConstant::Primitive(Value::String(
+                        JsString::from_static("length"),
+                    )))?
+                };
                 let (_, len_val) = self.emit_val_op_at(
                     HirOp::ConstInt(
                         i32::try_from(index)
@@ -394,9 +513,13 @@ impl<'source> Parser<'source> {
         }
 
         if need_length {
-            let length = self.add_constant(HirConstant::Primitive(Value::String(
-                JsString::from_static("length"),
-            )))?;
+            let length = if self.is_summary() {
+                self.reserve_summary_constant()?
+            } else {
+                self.add_constant(HirConstant::Primitive(Value::String(
+                    JsString::from_static("length"),
+                )))?
+            };
             self.emit_void_at(
                 HirOp::PutField {
                     obj: arr,
@@ -412,6 +535,55 @@ impl<'source> Parser<'source> {
         self.anonymous_function_definition = None;
         Ok(())
     }
+}
+
+fn compile_regexp_units(
+    pattern: &JsString,
+    flags_raw: &str,
+    span: Span,
+) -> Result<oxide_regexp::CompiledRegExp, Error> {
+    #[cfg(test)]
+    regexp_compile_probe::record_compile();
+
+    let mut pattern_stack = [0u16; 128];
+    let pattern_owned;
+    let pattern_units: &[u16] = if pattern.len() <= pattern_stack.len() {
+        let mut len = 0;
+        for unit in pattern.utf16_units() {
+            pattern_stack[len] = unit;
+            len += 1;
+        }
+        &pattern_stack[..len]
+    } else {
+        pattern_owned = pattern.utf16_units().collect::<Vec<_>>();
+        &pattern_owned
+    };
+
+    let mut flags_stack = [0u16; 16];
+    let flags_owned;
+    let flags_units: &[u16] = if flags_raw.len() <= flags_stack.len() {
+        let mut len = 0;
+        for unit in flags_raw.encode_utf16() {
+            flags_stack[len] = unit;
+            len += 1;
+        }
+        &flags_stack[..len]
+    } else {
+        let flags = JsString::try_from_utf8(flags_raw)?;
+        flags_owned = flags.utf16_units().collect::<Vec<_>>();
+        &flags_owned
+    };
+
+    oxide_regexp::compile(pattern_units, flags_units).map_err(|error| {
+        let kind = match error.kind() {
+            oxide_regexp::CompileErrorKind::Internal => ErrorKind::JsInternal,
+            oxide_regexp::CompileErrorKind::Syntax
+            | oxide_regexp::CompileErrorKind::TooManyCaptures
+            | oxide_regexp::CompileErrorKind::TooManyRegisters => ErrorKind::Syntax,
+        };
+        let message = oxide_regexp::javascript_compile_error_message(&error).to_owned();
+        Error::new(kind, message).with_span(span)
+    })
 }
 
 pub(in crate::engine::compiler) fn parse_number(
@@ -504,4 +676,33 @@ pub(in crate::engine::compiler) fn parse_digits(digits: &str, radix: u32) -> Res
     let value = BigUint::parse_bytes(digits.as_bytes(), radix)
         .ok_or_else(|| format!("invalid base-{radix} numeric literal"))?;
     Ok(value.to_f64().unwrap_or(f64::INFINITY))
+}
+
+#[cfg(test)]
+pub(in crate::engine::compiler) mod regexp_compile_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::engine::compiler) fn count<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let prev = COUNT.replace(0);
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                COUNT.set(self.0);
+            }
+        }
+        let guard = Restore(prev);
+        let result = f();
+        let calls = COUNT.get();
+        drop(guard);
+        (result, calls)
+    }
+
+    #[inline]
+    pub(super) fn record_compile() {
+        COUNT.set(COUNT.get() + 1);
+    }
 }

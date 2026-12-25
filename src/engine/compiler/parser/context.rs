@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use crate::engine::api::error::Error;
 use crate::engine::compiler::EvalCompileContext;
+use crate::engine::compiler::hir::outline::CachedRegExp;
 use crate::engine::compiler::hir::{
     BlockId, FunctionId, IterVar, LexerCheckpoint, RegionId, RetVar, VReg,
 };
@@ -46,6 +47,8 @@ pub(in crate::engine::compiler) struct SingleFunctionSkipState {
     /// Pre-computed `new.target` allowance for arrow functions (since Pass 2
     /// does not keep enclosing `FunctionBuilder`s in `self.functions`).
     pub(in crate::engine::compiler) new_target_allowed: Option<bool>,
+    /// Per-function Pass-1 compiled RegExps consumed in Pass 2 (reversed for O(1) pop).
+    pub(in crate::engine::compiler) cached_regexps: Vec<CachedRegExp>,
 }
 
 /// Tail member read eligible for promotion to method call, assignment,
@@ -90,6 +93,8 @@ pub(in crate::engine::compiler) struct FunctionParseContext {
     pub(in crate::engine::compiler) free_ret_vars: Vec<RetVar>,
     /// Virtual op counter inside the current block during `ParseMode::Summary`.
     pub(in crate::engine::compiler) summary_op_len: usize,
+    /// Accumulated ops emitted into `BlockId::ENTRY` during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_entry_op_count: usize,
     /// Virtual block counter during `ParseMode::Summary`.
     pub(in crate::engine::compiler) summary_block_count: u32,
     /// Virtual constant counter during `ParseMode::Summary`.
@@ -120,6 +125,7 @@ impl FunctionParseContext {
             free_iter_vars: Vec::new(),
             free_ret_vars: Vec::new(),
             summary_op_len: 0,
+            summary_entry_op_count: 0,
             summary_block_count: 1,
             summary_const_count: 0,
             summary_last_string: None,

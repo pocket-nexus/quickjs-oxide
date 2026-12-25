@@ -37,7 +37,6 @@ use crate::source::SourceOffset;
 use crate::source::text::SourceText;
 use oxide_core::FxHashMap;
 use std::ops::Range;
-use std::rc::Rc;
 
 pub(in crate::engine::compiler) type FunctionId = usize;
 
@@ -156,7 +155,7 @@ pub(in crate::engine::compiler) enum HirConstant {
     AtomString(JsString),
     RegExp {
         pattern: JsString,
-        program: Rc<oxide_regexp::CompiledRegExp>,
+        flags: oxide_regexp::RegExpFlags,
     },
     TemplateObject(Box<TemplateSite>),
     Child(FunctionId),

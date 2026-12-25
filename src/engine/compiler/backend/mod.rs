@@ -1887,7 +1887,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn regexp_constants(&mut self, idx: u32) -> Result<u32, LowerError> {
-        let Some(HirConstant::RegExp { pattern, program }) =
+        let Some(HirConstant::RegExp { pattern, flags }) =
             self.function.constants.get(idx as usize)
         else {
             return Err(LowerError::Internal(format!(
@@ -1895,11 +1895,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             )));
         };
         let source = self.atom_value(pattern)?;
-        let flags = CoreValue::string(
-            self.runtime
-                .heap_mut()
-                .intern(&program.flags().canonical_string())?,
-        );
+        let flags = CoreValue::string(self.runtime.heap_mut().intern(&flags.canonical_string())?);
         let slot = self.pool.len() as u32;
         self.pool.push(source);
         self.pool.push(flags);

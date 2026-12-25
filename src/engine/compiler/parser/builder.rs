@@ -72,8 +72,26 @@ impl FunctionBuilder {
         if let Some(outline) = self.hir.outline.as_deref_mut() {
             outline.parsed_local_count = self.hir.locals.len();
             outline.parsed_binding_count = self.hir.bindings.len();
+            outline.summary_block_count = context.summary_block_count;
+            outline.summary_const_count = context.summary_const_count;
+            let entry_ops = if context.current_block == BlockId::ENTRY {
+                context
+                    .summary_entry_op_count
+                    .saturating_add(context.summary_op_len)
+            } else {
+                context.summary_entry_op_count
+            };
+            outline.summary_entry_op_count = u32::try_from(entry_ops).unwrap_or(u32::MAX);
+            outline.summary_ident_ref_count =
+                u32::try_from(outline.summary_refs.len()).unwrap_or(u32::MAX);
         } else {
-            self.hir.release_growth();
+            // In streaming per-function compilation only one full HirFunction
+            // is live and is lowered/dropped immediately; skip shrink_to_fit
+            // realloc churn on normal-sized functions while still trimming
+            // unusually large ones.
+            if self.hir.blocks.len() > 256 || self.hir.arg_pool.len() > 4096 {
+                self.hir.release_growth();
+            }
             self.hir.sync_live_counts();
         }
         Ok(())
@@ -293,6 +311,12 @@ impl<'source> Parser<'source> {
     pub(in crate::engine::compiler) fn switch_to_block(&mut self, block: BlockId) {
         let is_summary = self.is_summary();
         let f = self.current_ir_mut();
+        if is_summary && f.context.current_block == BlockId::ENTRY {
+            f.context.summary_entry_op_count = f
+                .context
+                .summary_entry_op_count
+                .saturating_add(f.context.summary_op_len);
+        }
         let region = if is_summary {
             RegionId::NONE
         } else {
@@ -348,6 +372,9 @@ impl<'source> Parser<'source> {
     /// Update the logical stack depth peak with `current_depth + extra`.
     #[inline]
     pub(in crate::engine::compiler) fn record_compat_extra(&mut self, extra: usize) {
+        if self.is_summary() {
+            return;
+        }
         let f = self.current_ir_mut();
         let bb = f.context.current_block;
         let peak = f.context.compat_depth.saturating_add(extra);
@@ -358,7 +385,7 @@ impl<'source> Parser<'source> {
     /// `expr_stack` while parsing inner sub-expressions.
     #[inline]
     pub(in crate::engine::compiler) fn add_compat_depth(&mut self, delta: usize) {
-        if delta == 0 {
+        if delta == 0 || self.is_summary() {
             return;
         }
         let f = self.current_ir_mut();
@@ -372,7 +399,7 @@ impl<'source> Parser<'source> {
     /// `add_compat_depth`.
     #[inline]
     pub(in crate::engine::compiler) fn sub_compat_depth(&mut self, delta: usize) {
-        if delta == 0 {
+        if delta == 0 || self.is_summary() {
             return;
         }
         let f = self.current_ir_mut();
@@ -382,24 +409,30 @@ impl<'source> Parser<'source> {
     /// Push a computed `VReg` onto the parser's internal expression stack.
     #[inline]
     pub(in crate::engine::compiler) fn push_val(&mut self, val: VReg) {
+        let is_summary = self.is_summary();
         let f = self.current_ir_mut();
         f.context.expr_stack.push(val);
-        f.context.compat_depth += 1;
-        let bb = f.context.current_block;
-        let peak = f.context.compat_depth;
-        f.hir.record_compat_peak(bb, peak);
+        if !is_summary {
+            f.context.compat_depth += 1;
+            let bb = f.context.current_block;
+            let peak = f.context.compat_depth;
+            f.hir.record_compat_peak(bb, peak);
+        }
     }
 
     /// Pop the top `VReg` from the parser's internal expression stack.
     #[inline]
     pub(in crate::engine::compiler) fn pop_val(&mut self) -> Result<VReg, Error> {
+        let is_summary = self.is_summary();
         let f = self.current_ir_mut();
         let val = f
             .context
             .expr_stack
             .pop()
             .ok_or_else(|| Error::internal("parser expression stack underflow"))?;
-        f.context.compat_depth = f.context.compat_depth.saturating_sub(1);
+        if !is_summary {
+            f.context.compat_depth = f.context.compat_depth.saturating_sub(1);
+        }
         Ok(val)
     }
 
@@ -422,31 +455,49 @@ impl<'source> Parser<'source> {
     ) -> (usize, VReg) {
         let is_summary = self.is_summary();
         let f = self.current_ir_mut();
-        if matches!(op, HirOp::EvalCall { .. } | HirOp::EvalCallSpread { .. }) {
-            f.hir.has_direct_eval = true;
-        }
         let dst = f.hir.fresh_vreg();
         if is_summary {
-            if let Some(outline) = f.hir.outline.as_deref_mut() {
-                if matches!(op, HirOp::NewTarget) {
-                    outline.has_new_target = true;
-                } else if matches!(op, HirOp::Await(_)) {
-                    outline.has_await = true;
-                } else if matches!(op, HirOp::ImportMeta { .. }) {
-                    outline.summary_refs.push(SummaryRef::ImportMeta);
+            match op {
+                HirOp::EvalCall { .. } | HirOp::EvalCallSpread { .. } => {
+                    f.hir.has_direct_eval = true;
+                    f.context.summary_last_make_closure = None;
                 }
-            }
-            if let HirOp::MakeClosure(cid) = op {
-                f.context.summary_last_make_closure = f
-                    .context
-                    .summary_last_child
-                    .and_then(|(last_cid, child_id)| (last_cid == cid).then_some((dst, child_id)));
-            } else {
-                f.context.summary_last_make_closure = None;
+                HirOp::NewTarget => {
+                    if let Some(outline) = f.hir.outline.as_deref_mut() {
+                        outline.has_new_target = true;
+                    }
+                    f.context.summary_last_make_closure = None;
+                }
+                HirOp::Await(_) => {
+                    if let Some(outline) = f.hir.outline.as_deref_mut() {
+                        outline.has_await = true;
+                    }
+                    f.context.summary_last_make_closure = None;
+                }
+                HirOp::ImportMeta { .. } => {
+                    if let Some(outline) = f.hir.outline.as_deref_mut() {
+                        outline.summary_refs.push(SummaryRef::ImportMeta);
+                    }
+                    f.context.summary_last_make_closure = None;
+                }
+                HirOp::MakeClosure(cid) => {
+                    f.context.summary_last_make_closure =
+                        f.context
+                            .summary_last_child
+                            .and_then(|(last_cid, child_id)| {
+                                (last_cid == cid).then_some((dst, child_id))
+                            });
+                }
+                _ => {
+                    f.context.summary_last_make_closure = None;
+                }
             }
             let idx = f.context.summary_op_len;
             f.context.summary_op_len += 1;
             return (idx, dst);
+        }
+        if matches!(op, HirOp::EvalCall { .. } | HirOp::EvalCallSpread { .. }) {
+            f.hir.has_direct_eval = true;
         }
         let bb = f.context.current_block;
         let idx = f.hir.blocks[bb.index()].ops.len();
@@ -494,6 +545,16 @@ impl<'source> Parser<'source> {
         ctx.last_member_ref = None;
         ctx.last_ident_ref = None;
         ctx.last_optional_chain = None;
+    }
+
+    #[inline]
+    pub(in crate::engine::compiler) fn reserve_summary_constant(&mut self) -> Result<u32, Error> {
+        let f = self.current_ir_mut();
+        let id = f.context.summary_const_count;
+        f.context.summary_const_count = id
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "too many constants"))?;
+        Ok(id)
     }
 
     pub(in crate::engine::compiler) fn add_constant(

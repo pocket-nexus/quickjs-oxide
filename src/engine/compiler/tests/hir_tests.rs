@@ -559,6 +559,436 @@ fn streaming_class_static_blocks_interleaved_with_field_closures() {
 }
 
 #[test]
+fn streaming_regexp_compiles_once_and_preserves_distinct_runtime_instances() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+    use crate::engine::compiler::parser::literals::regexp_compile_probe;
+
+    let long_pattern = "a".repeat(160);
+    let source = format!(
+        r#"
+        const top = /\p{{Letter}}+/gu;
+        function make() {{ return /foo(\d+)/g; }}
+        const arrow = (s) => /{long_pattern}/.test(s);
+        class Holder {{
+            re = /bar/i;
+            static st = /baz/m;
+            static {{ this.fromBlock = /qux/s; }}
+            method() {{ return this.re.test("BAR") && Holder.st.multiline && Holder.fromBlock.dotAll; }}
+        }}
+        const r1 = make();
+        const r2 = make();
+        r1.lastIndex = 5;
+        const h = new Holder();
+        [
+            top.test("abc"),
+            r1 !== r2,
+            r1.lastIndex,
+            r2.lastIndex,
+            arrow("{long_pattern}"),
+            h.method(),
+        ].join(",");
+    "#
+    );
+
+    let (_, context) = test_context();
+    let ((compile_res, compile_calls), snap) =
+        lifecycle::track(|| regexp_compile_probe::count(|| context.compile(&source)));
+    let script = compile_res.expect("script with regexps should compile");
+    // 6 distinct RegExp literals across root, function, arrow, class fields & static block:
+    // each compiles exactly once (Pass 1 -> Pass 2 reuse), NOT twice!
+    assert_eq!(
+        compile_calls, 6,
+        "expected each of the 6 RegExp literals to compile once, got {compile_calls}"
+    );
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+
+    let val = context.execute(&script).unwrap();
+    assert_eq!(
+        val,
+        Value::String(JsString::from_static("true,true,5,0,true,true"))
+    );
+}
+
+#[test]
+fn streaming_regexp_drops_compiled_program_across_unicode_property_siblings() {
+    use crate::engine::compiler::hir::outline::{CachedRegExp, lifecycle};
+    use crate::engine::compiler::parser::literals::regexp_compile_probe;
+    use oxide_core::bytecode::image::ScriptImage;
+
+    // 128 sibling functions each returning a 20x `\p{L}` Unicode-mode RegExp
+    // (12,800 B total pattern text). Pass 1 compiles each to validate, drops
+    // the expanded range tables immediately, and retains only `(pattern, flags)`.
+    assert!(
+        size_of::<CachedRegExp>() <= 48,
+        "CachedRegExp should stay compact without CompiledRegExp payload, got {}",
+        size_of::<CachedRegExp>()
+    );
+    let unit_pattern = "\\p{L}".repeat(20);
+    assert_eq!(unit_pattern.len(), 100);
+    let mut source = String::with_capacity(128 * 130 + 256);
+    for i in 0..128 {
+        source.push_str(&format!(
+            "function r{i}() {{ return /{unit_pattern}/u; }}\n"
+        ));
+    }
+    source.push_str(
+        "globalThis.__re_out = [r0() !== r0(), r0().flags, r0().test('αβγδεζηθικλμνξοπρστυ'), r127().test('short')].join(',');\n__re_out;\n",
+    );
+
+    // 1. Verify Pass-1 outline retains only compact pattern + validated flags (12,800 B pattern text).
+    let source_text = crate::source::text::SourceText::from_utf8(&source);
+    let tree = crate::engine::compiler::parser::context::Parser::parse_script_outline(
+        &source_text,
+        JsString::from_static("unicode_siblings.js"),
+    )
+    .expect("Pass-1 outline should succeed");
+    let mut cached_count = 0usize;
+    let mut cached_pattern_units = 0usize;
+    for func in tree.functions.iter().flatten() {
+        if let Some(outline) = func.outline.as_deref()
+            && let Some(cache) = outline.pass2_cache.borrow().as_deref()
+        {
+            for entry in &cache.compiled_regexps {
+                assert_eq!(entry.flags.canonical_string(), "u");
+                cached_count += 1;
+                cached_pattern_units += entry.pattern.len();
+            }
+        }
+    }
+    assert_eq!(cached_count, 128);
+    assert_eq!(cached_pattern_units, 12_800);
+    drop(tree);
+
+    // 2. Verify full streaming compile runs oxide_regexp::compile once per literal (128, not 256).
+    let (_, context) = test_context();
+    let ((compile_res, compile_calls), snap) =
+        lifecycle::track(|| regexp_compile_probe::count(|| context.compile(&source)));
+    let script = compile_res.expect("unicode sibling script should compile");
+    assert_eq!(compile_calls, 128);
+    assert_eq!(snap.peak_live_functions, 1);
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+    assert_eq!(
+        context.execute(&script).unwrap(),
+        Value::String(JsString::from_static("true,u,true,false"))
+    );
+
+    // 3. Verify deterministic OXBC v6 script image round-trip.
+    let image =
+        crate::engine::api::image::compile_script_image(source.as_bytes(), "unicode_siblings.js")
+            .expect("OXBC v6 image compile should succeed");
+    assert_eq!(
+        image,
+        crate::engine::api::image::compile_script_image(source.as_bytes(), "unicode_siblings.js")
+            .unwrap()
+    );
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+    let loaded = ScriptImage::decode(&image)
+        .unwrap()
+        .instantiate(&mut runtime)
+        .unwrap();
+    runtime.run_script(loaded).unwrap();
+    let cx = &mut runtime.native_cx();
+    let global = cx.global_object();
+    let key = cx.heap_mut().property_key("__re_out").unwrap();
+    let val = cx
+        .get(global, key, oxide_core::Value::object(global))
+        .unwrap();
+    assert_eq!(
+        cx.heap().string_text(val.as_string().unwrap()),
+        "true,u,true,false"
+    );
+}
+
+#[test]
+fn streaming_regexp_multi_function_flags_and_byte_cap_fallback() {
+    use crate::engine::compiler::hir::outline::{MAX_CACHED_REGEXP_PATTERN_BYTES, lifecycle};
+    use crate::engine::compiler::parser::literals::regexp_compile_probe;
+
+    // 1. Multiple functions with distinct flag combinations (including unsorted source flags)
+    //    compile once each and preserve canonical flag strings & distinct runtime instances.
+    let multi = r#"
+        function f0() { return /abc/g; }
+        function f1() { return /abc/ig; }
+        function f2() { return /abc/usmigd; }
+        function f3() { return /[\p{ASCII}]/v; }
+        function f4() { return /xyz/y; }
+        [
+            f0().flags,
+            f1().flags,
+            f2().flags,
+            f3().flags,
+            f4().flags,
+            f2() !== f2(),
+            f3().test("A"),
+        ].join("|");
+    "#;
+    let (_, context) = test_context();
+    let ((res, calls), snap) =
+        lifecycle::track(|| regexp_compile_probe::count(|| context.compile(multi)));
+    let script = res.expect("multi-flag script should compile");
+    assert_eq!(calls, 5);
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(
+        context.execute(&script).unwrap(),
+        Value::String(JsString::from_static("g|gi|dgimsu|v|y|true|true"))
+    );
+
+    // 2. Pattern-byte cap boundary (MAX_CACHED_REGEXP_PATTERN_BYTES = 512 KiB):
+    //    5 functions of 100 KiB fit (500 KiB <= 512 KiB) and compile once each;
+    //    the 6th (100 KiB -> 600 KiB > 512 KiB) misses the cache and recompiles in Pass 2.
+    assert_eq!(MAX_CACHED_REGEXP_PATTERN_BYTES, 512 * 1024);
+    let chunk = "a".repeat(100 * 1024);
+    let mut byte_cap_src = String::with_capacity(6 * (chunk.len() + 48) + 128);
+    for i in 0..6 {
+        byte_cap_src.push_str(&format!("function b{i}() {{ return /{chunk}/; }}\n"));
+    }
+    byte_cap_src.push_str("b0().source.length + ':' + b5().source.length;\n");
+    let (_, context) = test_context();
+    let (res, calls) = regexp_compile_probe::count(|| context.compile(&byte_cap_src));
+    let script = res.expect("byte-cap script should compile");
+    // 6 Pass-1 compiles + 1 Pass-2 fallback recompile for b5 = 7 total.
+    assert_eq!(calls, 7);
+    assert_eq!(
+        context.execute(&script).unwrap(),
+        Value::String(JsString::from_static("102400:102400"))
+    );
+}
+
+#[test]
+fn streaming_regexp_early_errors_and_cache_cap_fallback() {
+    use crate::engine::compiler::hir::outline::{MAX_CACHED_REGEXPS, lifecycle};
+    use crate::engine::compiler::parser::literals::regexp_compile_probe;
+
+    // 1. Invalid RegExp syntax & flags fail in Pass 1 with exact span offsets,
+    //    line/column positions, error ordering, and zero leaked HIR.
+    for (src, expected_substr, expected_start, expected_end, expected_line, expected_col) in [
+        (
+            "function f() { return /[unterminated/; }",
+            "unexpected end",
+            22usize,
+            40usize,
+            1u32,
+            23u32,
+        ),
+        (
+            "function f() {\n  return /abc/gg;\n}",
+            "invalid regular expression flags",
+            24,
+            31,
+            2,
+            10,
+        ),
+        (
+            "const ok = /a/; const bad = /(/;",
+            "expecting ')'",
+            28,
+            31,
+            1,
+            29,
+        ),
+    ] {
+        let source_text = crate::source::text::SourceText::from_utf8(src);
+        let front_err = crate::engine::compiler::parser::context::Parser::parse_script_outline(
+            &source_text,
+            JsString::from_static("regexp.js"),
+        )
+        .expect_err(&format!("expected Pass-1 syntax error for {src}"));
+        assert_eq!(front_err.kind(), ErrorKind::Syntax, "{src}");
+        assert!(
+            front_err.message().contains(expected_substr),
+            "{src}: expected {:?}, got {:?}",
+            expected_substr,
+            front_err.message()
+        );
+        let span = front_err.span().expect("expected exact error span");
+        assert_eq!(span.start.byte_offset, expected_start, "{src}");
+        assert_eq!(span.end.byte_offset, expected_end, "{src}");
+        assert_eq!(span.start.line, expected_line, "{src}");
+        assert_eq!(span.start.column, expected_col, "{src}");
+
+        let (_, context) = test_context();
+        let (res, snap) = lifecycle::track(|| context.compile(src));
+        assert!(res.is_err(), "expected compile error for {src}");
+        assert_eq!(snap.live_functions, 0);
+        assert_eq!(snap.live_blocks, 0);
+        assert_eq!(snap.live_insns, 0);
+    }
+
+    // Source-order error priority: earlier syntax error beats later bad RegExp,
+    // and earlier bad RegExp beats later syntax error.
+    let earlier_syntax = crate::source::text::SourceText::from_utf8("const x = ; const r = /(/;");
+    let err1 = crate::engine::compiler::parser::context::Parser::parse_script_outline(
+        &earlier_syntax,
+        JsString::from_static("order1.js"),
+    )
+    .unwrap_err();
+    assert_eq!(err1.span().unwrap().start.byte_offset, 10);
+    assert!(
+        !err1.message().contains("expecting ')'"),
+        "expected earlier ';' syntax error before bad regexp, got {:?}",
+        err1.message()
+    );
+
+    let earlier_regexp = crate::source::text::SourceText::from_utf8("const r = /(/; const x = ;");
+    let err2 = crate::engine::compiler::parser::context::Parser::parse_script_outline(
+        &earlier_regexp,
+        JsString::from_static("order2.js"),
+    )
+    .unwrap_err();
+    assert_eq!(err2.span().unwrap().start.byte_offset, 10);
+    assert!(
+        err2.message().contains("expecting ')'"),
+        "expected earlier regexp error, got {:?}",
+        err2.message()
+    );
+
+    // 2. Exceeding MAX_CACHED_REGEXPS in one function stays bounded, handles
+    //    repeated misses without rescanning earlier cached entries, and
+    //    recompiles only the overflow literals in Pass 2.
+    let overflow = 8;
+    let total = MAX_CACHED_REGEXPS + overflow;
+    let mut source = String::with_capacity(total * 18 + 96);
+    source.push_str("let first, last;\n");
+    for i in 0..total {
+        if i == 0 {
+            source.push_str(&format!("first = /r{i}/;\n"));
+        } else {
+            source.push_str(&format!("last = /r{i}/;\n"));
+        }
+    }
+    source.push_str(&format!(
+        "first.test('r0') && last.test('r{}');\n",
+        total - 1
+    ));
+
+    let (_, context) = test_context();
+    let (compile_res, compile_calls) = regexp_compile_probe::count(|| context.compile(&source));
+    let script = compile_res.expect("overflow regexp script should compile");
+    // Pass 1 compiles all `total`, caches first MAX_CACHED_REGEXPS; Pass 2 recompiles only `overflow`.
+    assert_eq!(
+        compile_calls,
+        total + overflow,
+        "expected total + overflow compiles, got {compile_calls}"
+    );
+    assert_eq!(context.execute(&script).unwrap(), Value::Bool(true));
+}
+
+#[test]
+fn streaming_light_summary_preserves_nested_calls_arrays_labels_loops_and_params() {
+    let source = r#"
+        function run() {
+            const log = [];
+            // Nested method calls, plain calls, new, and real `...` spread calls
+            // (with fixed prefix AND trailing args) sharing `call_args_scratch`.
+            class Pair {
+                constructor(a, b) { this.sum = a + b; }
+            }
+            class SpreadBox {
+                constructor(...items) {
+                    this.total = 0;
+                    for (const x of items) this.total += x;
+                }
+            }
+            class SubPair extends Pair {
+                constructor(...xs) {
+                    super(xs[0] + 1, xs[1] + 2);
+                }
+                val() { return super.constructor.name + ":" + this.sum; }
+            }
+            class SubSpread extends SpreadBox {
+                constructor(xs) {
+                    super(1, ...xs, 4);
+                }
+            }
+            const obj = {
+                if: 7,
+                mul(a, b) { return a * b; },
+                add(a, b, c) { return a + b + c; },
+                sum(...nums) {
+                    let s = this.if;
+                    for (const n of nums) s += n;
+                    return s;
+                },
+            };
+            const sp = new SubPair(10, 20);
+            const callRes = obj.add(
+                obj.mul(2, 3),
+                new Pair(4, 5).sum,
+                obj.if + sp.sum
+            );
+            const spreadRes = obj.sum(
+                1,
+                obj.mul(2, 3),
+                ...[10, 20],
+                new Pair(4, 5).sum,
+                ...[30]
+            );
+            const ctorSpread = new SpreadBox(1, ...[2, 3], 4).total + new SubSpread([20, 30]).total;
+            log.push(callRes);
+            log.push(spreadRes + "/" + ctorSpread);
+            log.push(sp.val());
+
+            // Dense (>32) and sparse array literals.
+            const big = [
+                0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+                16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,
+                32,33,,
+            ];
+            log.push(big.length + ":" + big[33] + ":" + (34 in big));
+
+            // Labeled statements with comments, newlines, and non-ASCII whitespace before `:`.
+            let breaks = 0;
+            outer /* comment */ : for (let i = 0; i < 3; i++) {
+                inner
+                : for (const v of [10, 20]) {
+                    if (v === 20) { breaks++; break outer; }
+                }
+            }
+            lbl : { breaks += 10; break lbl; breaks += 100; }
+            log.push(breaks);
+
+            // Parenthesized arrows, destructuring assignment vs object/array literals, and default params.
+            const f1 = (a = 3, { b } = { b: 4 }) => {
+                var a = 9;
+                return a + b;
+            };
+            const f2 = function (x = 5, y = () => x) {
+                var x = 99;
+                return y() + x;
+            };
+            let da, db, dx, dy;
+            ({ a: da, b: db } = { a: 1, b: 2 });
+            ([dx, dy] = [3, 4]);
+            const plainObj = { a: 10, b: 20 };
+            const plainArr = [30, 40];
+            const parenArrow = ((z) => z * 2)(6);
+            log.push([f1(), f2(), da + db + dx + dy, plainObj.a + plainArr[1], parenArrow].join("/"));
+            return log.join("|");
+        }
+        run();
+    "#;
+
+    let (_, context) = test_context();
+    let val = context.eval(source).unwrap();
+    // callRes = 6 + 9 + (7 + 33) = 55
+    // spreadRes = 7 + (1 + 6 + 10 + 20 + 9 + 30) = 83; ctorSpread = (1+2+3+4) + (1+20+30+4) = 65
+    // sp.val() = "Pair:33"
+    // big = length 35, big[33] = 33, 34 in big = false
+    // breaks = 1 + 10 = 11
+    // f1() = 13, f2() = 5 + 99 = 104, da+db+dx+dy = 10, plainObj.a+plainArr[1] = 50, parenArrow = 12
+    assert_eq!(
+        val,
+        Value::String(JsString::from_static(
+            "55|83/65|Pair:33|35:33:false|11|13/104/10/50/12"
+        ))
+    );
+}
+
+#[test]
 #[ignore = "diagnostic probe: set OXIDE_LIFECYCLE_PROBE_FILE=/path/to/script.js"]
 fn streaming_hir_lifecycle_env_probe() {
     use crate::engine::compiler::hir::outline::lifecycle;
