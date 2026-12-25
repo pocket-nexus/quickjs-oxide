@@ -178,12 +178,11 @@ pub(crate) fn lower_streaming_module_into(
         crate::engine::compiler::module::finish_module_tables(has_top_level_await, ir_module)
             .map_err(CompileTreeError::Front)?;
 
-    let child_of_id = |child_id: FunctionId| -> u32 {
-        root_child_ids
-            .iter()
-            .position(|&c| c == child_id)
-            .expect("module initializer child must exist in root children") as u32
-    };
+    let child_ordinal_by_id: FxHashMap<FunctionId, u32> = root_child_ids
+        .iter()
+        .enumerate()
+        .map(|(ordinal, &child_id)| (child_id, ordinal as u32))
+        .collect();
     let initializers: Vec<core::ModuleInitializer> = tables
         .link_initializers
         .iter()
@@ -195,7 +194,12 @@ pub(crate) fn lower_streaming_module_into(
                     child,
                     inferred_name,
                     ..
-                } => Some((child_of_id(child), inferred_name.is_some())),
+                } => Some((
+                    *child_ordinal_by_id
+                        .get(&child)
+                        .expect("module initializer child must exist in root children"),
+                    inferred_name.is_some(),
+                )),
             },
         })
         .collect();
@@ -603,6 +607,7 @@ fn lower_streaming_node(
 
     // Helper: map per-constant `child_parent_locals`, `named_children`, and
     // ordered `CodeUnitId`s from a materialized `HirFunction`.
+    // `direct_children` is strictly ascending by `FunctionId`, so binary search is O(log N).
     let build_constant_child_tables = |function: &HirFunction| -> (Vec<Vec<u16>>, Vec<bool>) {
         if child_captured_locals.is_empty() {
             return (Vec::new(), Vec::new());
@@ -610,13 +615,11 @@ fn lower_streaming_node(
         let mut cpl: Vec<Vec<u16>> = vec![Vec::new(); function.constants.len()];
         let mut child_is_anon = vec![false; function.constants.len()];
         for (ci, constant) in function.constants.iter().enumerate() {
-            if let HirConstant::Child(cid) = *constant {
-                if let Some((_, locals)) = child_captured_locals.iter().find(|(id, _)| *id == cid) {
-                    cpl[ci] = locals.clone();
-                }
-                if let Some((_, anon)) = child_is_anonymous_map.iter().find(|(id, _)| *id == cid) {
-                    child_is_anon[ci] = *anon;
-                }
+            if let HirConstant::Child(cid) = *constant
+                && let Ok(idx) = child_captured_locals.binary_search_by_key(&cid, |(id, _)| *id)
+            {
+                cpl[ci] = child_captured_locals[idx].1.clone();
+                child_is_anon[ci] = child_is_anonymous_map[idx].1;
             }
         }
         let inferred = inferred_child_names(function, &child_is_anon);
@@ -741,15 +744,14 @@ fn lower_streaming_node(
     let mut children = Vec::with_capacity(lowered_children.len());
     for constant in &function.constants {
         if let HirConstant::Child(cid) = *constant {
-            let uid = lowered_children
-                .iter()
-                .find_map(|&(id, u)| (id == cid).then_some(u))
-                .ok_or_else(|| {
+            let idx = lowered_children
+                .binary_search_by_key(&cid, |&(id, _)| id)
+                .map_err(|_| {
                     CompileTreeError::Lower(LowerError::Internal(
                         "lowered child CodeUnit missing".into(),
                     ))
                 })?;
-            children.push(uid);
+            children.push(lowered_children[idx].1);
             if let Some(ids) = out_child_ids.as_deref_mut() {
                 ids.push(cid);
             }

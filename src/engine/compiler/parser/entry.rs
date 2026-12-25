@@ -9,7 +9,9 @@ use crate::engine::compiler::hir::{
     HirOp, HirTerminator, HirTree, IdentAccess, LexerCheckpoint, PrivateAccess, SuperCapabilities,
     VReg,
 };
-use crate::engine::compiler::lexer::{LexContext, Lexer, LexerOptions, LexicalGoal, Punctuator};
+use crate::engine::compiler::lexer::{
+    LexContext, Lexer, LexerOptions, LexicalGoal, Position, Punctuator, Span, Token, TokenKind,
+};
 use crate::engine::compiler::model::bindings::BindingKind;
 use crate::engine::compiler::module;
 use crate::engine::compiler::names::NameTable;
@@ -408,8 +410,12 @@ impl<'source> Parser<'source> {
             },
             allow_html_comments: !in_module,
         };
-        let mut lexer = Lexer::with_source_text(source, lexer_options);
-        let first_token = lexer.next_token().map_err(lex_error)?;
+        let lexer = Lexer::with_source_text(source, lexer_options);
+        let first_token = Token {
+            kind: TokenKind::Eof,
+            span: Span::new(Position::new(0, 1, 1), Position::new(0, 1, 1)),
+            line_terminator_before: false,
+        };
 
         let mut builder = FunctionBuilder::new(
             skeleton.parent,
