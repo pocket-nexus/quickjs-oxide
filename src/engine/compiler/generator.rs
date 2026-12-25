@@ -22,6 +22,9 @@ impl<'source> Parser<'source> {
                 "generator initial yield was inserted in an invalid phase",
             ));
         }
+        if self.is_summary() {
+            return Ok(());
+        }
         let body_scope = function.body_scope;
         let mut found = None;
         for (bi, block) in function.hir.blocks.iter().enumerate() {

@@ -60,14 +60,16 @@ impl<'source> Parser<'source> {
                     );
                     call_args.push(seg);
                     call_args.push(method);
+                    self.add_compat_depth(2);
                 } else {
                     call_args.push(seg);
+                    self.add_compat_depth(1);
                 }
             }
 
             if kind == TemplatePartKind::Tail {
                 // QuickJS compat depth: receiver + method + actual arguments.
-                self.record_compat_extra(call_args.len());
+                self.sub_compat_depth(call_args.len());
                 let range = self.current_ir_mut().hir.push_args(&call_args);
                 self.emit_push_at(
                     HirOp::TemplateCall {
@@ -88,6 +90,7 @@ impl<'source> Parser<'source> {
             self.parse_recursion(ParserStackFrame::Template, Self::parse_expression)?;
             let sub = self.pop_val()?;
             call_args.push(sub);
+            self.add_compat_depth(1);
             self.expect_template_substitution_end()?;
         }
     }
@@ -120,6 +123,7 @@ impl<'source> Parser<'source> {
             false
         };
         call_args.push(tpl_obj);
+        self.add_compat_depth(call_args.len());
 
         loop {
             let token = *self.current();
@@ -137,7 +141,7 @@ impl<'source> Parser<'source> {
                 kind,
                 TemplatePartKind::NoSubstitution | TemplatePartKind::Tail
             ) {
-                self.record_compat_extra(call_args.len());
+                self.sub_compat_depth(call_args.len());
                 let range = self.current_ir_mut().hir.push_args(&call_args);
                 self.emit_push_at(
                     HirOp::TemplateCall {
@@ -161,6 +165,7 @@ impl<'source> Parser<'source> {
                 return Err(Error::new(ErrorKind::JsInternal, "stack overflow"));
             }
             call_args.push(sub);
+            self.add_compat_depth(1);
             self.expect_template_substitution_end()?;
         }
     }
@@ -171,6 +176,9 @@ impl<'source> Parser<'source> {
         cooked: Option<JsString>,
         raw: JsString,
     ) -> Result<(), Error> {
+        if self.is_summary() {
+            return Ok(());
+        }
         let constant = usize::try_from(constant)
             .map_err(|_| Error::internal("template constant index did not fit usize"))?;
         let Some(HirConstant::TemplateObject(site)) =

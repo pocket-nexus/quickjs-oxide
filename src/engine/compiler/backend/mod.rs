@@ -38,15 +38,19 @@ use oxide_core::{
 use self::alloc::{Allocation, FrameLayout, FrameSpec, NO_LOC, SCRATCH, SPILLED};
 use self::defer_cell::DeferredCells;
 use self::opt::{DirectStoreTarget, LoweringPlan, PureDef, inferred_child_names};
+use crate::engine::compiler::CompileTreeError;
 use crate::engine::compiler::hir::{
     BinaryOp, BlockId, ClosureSource, ClosureVariableKind, ClosureVariableName, CmpOp,
     ConstructorKind, DebugInfoMode, DefineMethodKind, EvalKind, ExecutionKind, FunctionId,
     FunctionKind, HirConstant, HirFunction, HirInsn, HirOp, HirRegionKind, HirTerminator, HirTree,
-    IterVar, ParentCaptureSummary, PrivateSource, RegionId, UnaryOp, VReg, VRegRange,
+    IterVar, LexerCheckpoint, ParentCaptureSummary, PrivateSource, RegionId, UnaryOp, VReg,
+    VRegRange,
 };
 use crate::engine::compiler::module::{
     ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue, ModuleTables,
 };
+use crate::engine::compiler::parser::context::Parser;
+use crate::engine::compiler::resolution::resolve_single_function_hir;
 use crate::engine::value::{JsString, PrimitiveValue};
 use crate::source::coordinates::QuickJsSourceIndex;
 use crate::source::{QuickJsSourceLocator, SourceOffset};
@@ -107,22 +111,160 @@ pub(crate) fn lower_script(
     source: &str,
 ) -> Result<LoweredScript, LowerError> {
     let source_text = crate::source::text::SourceText::from_utf8(source);
-    let tree = crate::engine::compiler::compile_script_hir(
+    crate::engine::compiler::compile_script_source_into(
+        &mut runtime.compiler(),
         &source_text,
         crate::engine::compiler::DEFAULT_EVAL_FILENAME,
+        DebugInfoMode::Full,
     )
-    .map_err(|e| {
-        if e.kind() == crate::engine::api::error::ErrorKind::Syntax {
-            LowerError::Syntax(e.message().to_owned())
-        } else {
-            LowerError::Internal(e.to_string())
+    .map_err(|e| match e {
+        CompileTreeError::Front(e) => {
+            if e.kind() == crate::engine::api::error::ErrorKind::Syntax {
+                LowerError::Syntax(e.message().to_owned())
+            } else {
+                LowerError::Internal(e.to_string())
+            }
         }
+        CompileTreeError::Lower(e) => e,
+    })
+}
+
+/// Lowers a resolved Pass-1 outline [`HirTree`] (script or eval) by
+/// materializing, resolving, verifying, lowering, and immediately dropping
+/// one full [`HirFunction`] at a time.
+pub(crate) fn lower_streaming_tree_into(
+    runtime: &mut Compiler<'_>,
+    mut tree: HirTree<'_>,
+    debug_info: DebugInfoMode,
+) -> Result<LoweredScript, CompileTreeError> {
+    let (lowered, _) = lower_streaming_tree_inner(runtime, &mut tree, debug_info)?;
+    Ok(lowered)
+}
+
+/// Lowers a resolved Pass-1 outline module [`HirTree`] by materializing and
+/// dropping one full [`HirFunction`] at a time, returning the core
+/// `ModuleSource` and root [`CodeUnitId`].
+pub(crate) fn lower_streaming_module_into(
+    runtime: &mut Compiler<'_>,
+    mut tree: HirTree<'_>,
+    debug_info: DebugInfoMode,
+) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), CompileTreeError> {
+    use oxide_core::vm::module as core;
+
+    let root_skel = tree.func(0);
+    let has_top_level_await = root_skel.outline.as_deref().is_some_and(|o| o.has_await);
+    let bindings: Vec<core::ModuleBinding> = root_skel
+        .closure_variables
+        .iter()
+        .map(|variable| match variable.source {
+            ClosureSource::ModuleImport | ClosureSource::ModuleImportCollision => {
+                core::ModuleBinding::Import
+            }
+            ClosureSource::ModuleImportMeta => core::ModuleBinding::ImportMeta,
+            _ => core::ModuleBinding::Declaration {
+                lexical: variable.is_lexical,
+            },
+        })
+        .collect();
+
+    let (lowered, root_child_ids) = lower_streaming_tree_inner(runtime, &mut tree, debug_info)?;
+
+    let ir_module = tree.module.take().ok_or_else(|| {
+        CompileTreeError::Front(crate::engine::api::error::Error::internal(
+            "module compiler produced no module record",
+        ))
     })?;
-    lower_hir_tree_into(&mut runtime.compiler(), tree, DebugInfoMode::Full)
+    let tables =
+        crate::engine::compiler::module::finish_module_tables(has_top_level_await, ir_module)
+            .map_err(CompileTreeError::Front)?;
+
+    let child_of_id = |child_id: FunctionId| -> u32 {
+        root_child_ids
+            .iter()
+            .position(|&c| c == child_id)
+            .expect("module initializer child must exist in root children") as u32
+    };
+    let initializers: Vec<core::ModuleInitializer> = tables
+        .link_initializers
+        .iter()
+        .map(|initializer| core::ModuleInitializer {
+            binding: initializer.closure_index,
+            function: match initializer.value {
+                ModuleLinkInitializerValue::Undefined => None,
+                ModuleLinkInitializerValue::Function {
+                    child,
+                    inferred_name,
+                    ..
+                } => Some((child_of_id(child), inferred_name.is_some())),
+            },
+        })
+        .collect();
+
+    let source = build_core_module_source(lowered.function, bindings, initializers, &tables);
+    Ok((source, lowered.root))
+}
+
+fn lower_streaming_tree_inner(
+    runtime: &mut Compiler<'_>,
+    tree: &mut HirTree<'_>,
+    debug_info: DebugInfoMode,
+) -> Result<(LoweredScript, Vec<FunctionId>), CompileTreeError> {
+    let source = std::mem::replace(
+        &mut tree.source,
+        std::borrow::Cow::Owned(crate::source::text::SourceText::from_utf8("")),
+    );
+    let source_index = if debug_info == DebugInfoMode::StripDebug {
+        None
+    } else {
+        Some(
+            QuickJsSourceLocator::from_bytes(source.raw_bytes())
+                .index()
+                .map_err(|e| CompileTreeError::Lower(LowerError::Internal(e.to_string())))?,
+        )
+    };
+    let filename = if debug_info == DebugInfoMode::StripDebug {
+        None
+    } else {
+        Some(Rc::<str>::from(tree.filename.to_utf8_lossy()))
+    };
+    let mut cache = TreeCache {
+        debug_info,
+        filename,
+        ..TreeCache::default()
+    };
+    let in_module = tree.module.is_some();
+
+    let mark = runtime.heap_mut().roots().mark();
+    let result = (|| {
+        let mut constants = FxHashMap::default();
+        let mut root_child_ids = Vec::new();
+        let root = lower_streaming_node(
+            runtime,
+            tree,
+            0,
+            in_module,
+            None,
+            None,
+            &source,
+            source_index.as_ref(),
+            &mut cache,
+            &mut constants,
+            Some(&mut root_child_ids),
+        )?;
+        let order = runtime.units().tree(root);
+        let tables: Vec<&[CoreValue]> = order.iter().map(|id| constants[id].as_slice()).collect();
+        let function = runtime
+            .instantiate(root, &tables)
+            .map_err(|e| CompileTreeError::Lower(LowerError::from(e)))?;
+        Ok((LoweredScript { root, function }, root_child_ids))
+    })();
+    runtime.heap_mut().roots().truncate(mark);
+    result
 }
 
 /// Lowers a resolved [`HirTree`] (script or eval) directly into `runtime`,
 /// dropping each [`HirFunction`] as soon as its [`CodeUnit`] is published.
+#[cfg(test)]
 pub(crate) fn lower_hir_tree_into(
     runtime: &mut Compiler<'_>,
     mut tree: HirTree<'_>,
@@ -177,6 +319,7 @@ pub(crate) fn lower_hir_tree_into(
 
 /// Lowers a resolved module [`HirTree`] + [`ModuleTables`] directly into
 /// `runtime`, returning the core `ModuleSource` and root [`CodeUnitId`].
+#[cfg(test)]
 pub(crate) fn lower_hir_module_into(
     runtime: &mut Compiler<'_>,
     tree: HirTree<'_>,
@@ -216,12 +359,24 @@ pub(crate) fn lower_hir_module_into(
                 ModuleLinkInitializerValue::Function {
                     constant,
                     inferred_name,
+                    ..
                 } => Some((child_of(constant), inferred_name.is_some())),
             },
         })
         .collect();
 
     let lowered = lower_hir_tree_into(runtime, tree, debug_info)?;
+    let source = build_core_module_source(lowered.function, bindings, initializers, &tables);
+    Ok((source, lowered.root))
+}
+
+fn build_core_module_source(
+    function: ObjectId,
+    bindings: Vec<oxide_core::vm::module::ModuleBinding>,
+    initializers: Vec<oxide_core::vm::module::ModuleInitializer>,
+    tables: &ModuleTables,
+) -> oxide_core::vm::module::ModuleSource {
+    use oxide_core::vm::module as core;
 
     let text = |string: &JsString| String::from_utf16_lossy(&string_units(string));
     let import_name = |name: &ModuleImportName| match name {
@@ -272,8 +427,8 @@ pub(crate) fn lower_hir_module_into(
         .collect();
     let star_exports = tables.star_exports.iter().map(|s| s.request.0).collect();
 
-    let source = core::ModuleSource::Compiled {
-        function: lowered.function,
+    core::ModuleSource::Compiled {
+        function,
         tables: core::ModuleTables {
             bindings,
             requests,
@@ -284,8 +439,7 @@ pub(crate) fn lower_hir_module_into(
             has_top_level_await: tables.has_top_level_await,
         },
         import_meta: Vec::new(),
-    };
-    Ok((source, lowered.root))
+    }
 }
 
 #[cfg(feature = "test262-host")]
@@ -328,9 +482,310 @@ struct TreeCache {
     scratch: LowerScratch,
 }
 
+/// Streaming child-first lowering: inspects ONLY `func_id`'s Pass-1 outline
+/// (zero HIR blocks) to build `ParentCaptureSummary`, lowers & drops every
+/// child first, then materializes, resolves, verifies, lowers, publishes, and
+/// immediately drops ONLY `func_id`'s single full `HirFunction`.
+#[allow(clippy::too_many_arguments)]
+fn lower_streaming_node(
+    runtime: &mut Compiler<'_>,
+    tree: &mut HirTree<'_>,
+    func_id: FunctionId,
+    in_module: bool,
+    parent_summary: Option<&ParentCaptureSummary>,
+    inferred_name: Option<JsString>,
+    source: &crate::source::text::SourceText,
+    source_index: Option<&QuickJsSourceIndex<'_>>,
+    cache: &mut TreeCache,
+    constants: &mut FxHashMap<CodeUnitId, Vec<CoreValue>>,
+    mut out_child_ids: Option<&mut Vec<FunctionId>>,
+) -> Result<CodeUnitId, CompileTreeError> {
+    // 1. Extract compact outline metadata & direct-child summaries (0 parent HIR blocks).
+    let (
+        spec,
+        fast_prefix,
+        mut captured_arguments,
+        captured_locals,
+        child_skip_pairs,
+        child_jobs,
+        child_captured_locals,
+        child_is_anonymous_map,
+    ) = {
+        let func = tree.func(func_id);
+        if func.has_with_statement {
+            return Err(CompileTreeError::Lower(LowerError::Syntax(
+                "with statements are not supported".into(),
+            )));
+        }
+        if matches!(func.kind, FunctionKind::Eval(EvalKind::Direct)) {
+            return Err(CompileTreeError::Lower(LowerError::unsupported(
+                "direct eval code",
+            )));
+        }
+        let outline = func.outline.as_deref().ok_or_else(|| {
+            CompileTreeError::Lower(LowerError::Internal("missing FunctionOutline".into()))
+        })?;
+        let has_new_target =
+            outline.has_new_target || func.new_target_local.is_some() || func.class_constructor;
+        let spec = FrameSpec {
+            param_count: func.parameters.len() as u32,
+            authored_locals: func.locals.len() as u32,
+            iter_vars: u32::from(func.iter_vars),
+            ret_vars: u32::from(func.ret_vars),
+            has_new_target,
+        };
+        let fast_prefix = FrameLayout::fast_prefix(spec);
+
+        let mut captured_arguments = vec![false; func.parameters.len()];
+        let mut captured_locals = vec![false; func.locals.len()];
+        let mut child_skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)> =
+            Vec::with_capacity(outline.direct_children.len());
+        let mut child_jobs: Vec<(FunctionId, Option<JsString>)> =
+            Vec::with_capacity(outline.direct_children.len());
+        let mut child_captured_locals: Vec<(FunctionId, Vec<u16>)> =
+            Vec::with_capacity(outline.direct_children.len());
+        let mut child_is_anonymous_map: Vec<(FunctionId, bool)> =
+            Vec::with_capacity(outline.direct_children.len());
+
+        for &child_id in &outline.direct_children {
+            let child = tree.func(child_id);
+            let child_outline = child.outline.as_deref().ok_or_else(|| {
+                CompileTreeError::Lower(LowerError::Internal(
+                    "child missing FunctionOutline".into(),
+                ))
+            })?;
+            let is_anon = child
+                .function_name
+                .is_none_or(|name_id| tree.names.name(name_id).is_empty());
+            let mut my_locals = Vec::new();
+            for variable in &child.closure_variables {
+                match variable.source {
+                    ClosureSource::ParentLocal(local) => {
+                        let slot =
+                            captured_locals.get_mut(usize::from(local)).ok_or_else(|| {
+                                CompileTreeError::Lower(LowerError::Internal(
+                                    "capture local out of range".into(),
+                                ))
+                            })?;
+                        *slot = true;
+                        my_locals.push(local);
+                    }
+                    ClosureSource::ParentArgument(arg) => {
+                        let slot =
+                            captured_arguments
+                                .get_mut(usize::from(arg))
+                                .ok_or_else(|| {
+                                    CompileTreeError::Lower(LowerError::Internal(
+                                        "capture arg out of range".into(),
+                                    ))
+                                })?;
+                        *slot = true;
+                    }
+                    _ => {}
+                }
+            }
+            child_skip_pairs.push((child_id, child_outline.resume_checkpoint));
+            child_jobs.push((child_id, child_outline.inferred_name.clone()));
+            child_captured_locals.push((child_id, my_locals));
+            child_is_anonymous_map.push((child_id, is_anon));
+        }
+        (
+            spec,
+            fast_prefix,
+            captured_arguments,
+            captured_locals,
+            child_skip_pairs,
+            child_jobs,
+            child_captured_locals,
+            child_is_anonymous_map,
+        )
+    };
+
+    // Helper: map per-constant `child_parent_locals`, `named_children`, and
+    // ordered `CodeUnitId`s from a materialized `HirFunction`.
+    let build_constant_child_tables = |function: &HirFunction| -> (Vec<Vec<u16>>, Vec<bool>) {
+        if child_captured_locals.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut cpl: Vec<Vec<u16>> = vec![Vec::new(); function.constants.len()];
+        let mut child_is_anon = vec![false; function.constants.len()];
+        for (ci, constant) in function.constants.iter().enumerate() {
+            if let HirConstant::Child(cid) = *constant {
+                if let Some((_, locals)) = child_captured_locals.iter().find(|(id, _)| *id == cid) {
+                    cpl[ci] = locals.clone();
+                }
+                if let Some((_, anon)) = child_is_anonymous_map.iter().find(|(id, _)| *id == cid) {
+                    child_is_anon[ci] = *anon;
+                }
+            }
+        }
+        let inferred = inferred_child_names(function, &child_is_anon);
+        let named: Vec<bool> = inferred.iter().map(Option::is_some).collect();
+        (cpl, named)
+    };
+
+    // Helper: materialize + resolve + verify ONLY `func_id`'s single `HirFunction`.
+    let materialize_and_resolve = |tree: &mut HirTree<'_>,
+                                   skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)>|
+     -> Result<Box<HirFunction>, CompileTreeError> {
+        let skeleton = tree.take_func(func_id);
+        let mat_res = Parser::materialize_function_hir(
+            source,
+            &mut tree.names,
+            in_module,
+            &skeleton,
+            skip_pairs,
+        );
+        tree.functions[func_id] = Some(skeleton);
+        let (hir_fn, parsed_module) = mat_res.map_err(CompileTreeError::Front)?;
+        resolve_single_function_hir(
+            tree,
+            func_id,
+            hir_fn,
+            parsed_module.as_ref(),
+            &captured_locals,
+        )
+        .map_err(CompileTreeError::Front)
+    };
+
+    // 2. Fast path (`fast_prefix.is_some()` or no children): lower ALL children
+    //    FIRST so peak simultaneous live full `HirFunction`s stays 1!
+    let (function, flags_scan, precomputed, child_parent_locals, named_children, lowered_children) =
+        if fast_prefix.is_some() || child_jobs.is_empty() {
+            let my_summary = fast_prefix.map(FrameLayout::to_capture_summary);
+            let mut lowered_map: Vec<(FunctionId, CodeUnitId)> =
+                Vec::with_capacity(child_jobs.len());
+            for (child_id, child_inferred) in child_jobs {
+                let uid = lower_streaming_node(
+                    runtime,
+                    tree,
+                    child_id,
+                    in_module,
+                    my_summary.as_ref(),
+                    child_inferred,
+                    source,
+                    source_index,
+                    cache,
+                    constants,
+                    None,
+                )?;
+                lowered_map.push((child_id, uid));
+            }
+            let function = materialize_and_resolve(tree, child_skip_pairs)?;
+            let flags_scan = scan_func_op_flags(&function);
+            if flags_scan.has_mapped_arguments {
+                captured_arguments.fill(true);
+            }
+            let (cpl, named) = build_constant_child_tables(&function);
+            (function, flags_scan, None, cpl, named, lowered_map)
+        } else {
+            // Rare slow path (`>= 247` params+locals or `register-stress` parent
+            // with children): compute exact 3-tier layout so `ParentCaptureSummary`
+            // matches `window_locals`, then lower & drop children before lowering parent.
+            let function = materialize_and_resolve(tree, child_skip_pairs)?;
+            let flags_scan = scan_func_op_flags(&function);
+            if flags_scan.has_mapped_arguments {
+                captured_arguments.fill(true);
+            }
+            let (cpl, named) = build_constant_child_tables(&function);
+            let rpo = function.reachable_rpo();
+            let plan = LoweringPlan::build(
+                &function,
+                &rpo,
+                &captured_arguments,
+                &captured_locals,
+                &named,
+                spec.has_new_target,
+                false,
+            );
+            let alloc = alloc::allocate(&function, &rpo, &plan, spec, None)
+                .map_err(|e| CompileTreeError::Lower(LowerError::unsupported(e)))?;
+            let my_summary = alloc.layout.to_capture_summary();
+            let mut lowered_map: Vec<(FunctionId, CodeUnitId)> =
+                Vec::with_capacity(child_jobs.len());
+            for (child_id, child_inferred) in child_jobs {
+                let uid = lower_streaming_node(
+                    runtime,
+                    tree,
+                    child_id,
+                    in_module,
+                    Some(&my_summary),
+                    child_inferred,
+                    source,
+                    source_index,
+                    cache,
+                    constants,
+                    None,
+                )?;
+                lowered_map.push((child_id, uid));
+            }
+            (
+                function,
+                flags_scan,
+                Some((rpo, plan, alloc)),
+                cpl,
+                named,
+                lowered_map,
+            )
+        };
+
+    // Order `children` to match `function.constants`'s `HirConstant::Child` order.
+    let mut children = Vec::with_capacity(lowered_children.len());
+    for constant in &function.constants {
+        if let HirConstant::Child(cid) = *constant {
+            let uid = lowered_children
+                .iter()
+                .find_map(|&(id, u)| (id == cid).then_some(u))
+                .ok_or_else(|| {
+                    CompileTreeError::Lower(LowerError::Internal(
+                        "lowered child CodeUnit missing".into(),
+                    ))
+                })?;
+            children.push(uid);
+            if let Some(ids) = out_child_ids.as_deref_mut() {
+                ids.push(cid);
+            }
+        }
+    }
+
+    // 3. Lower this single `HirFunction`, immediately DROP it and its skeleton,
+    //    and publish the `CodeUnit`.
+    let is_script = parent_summary.is_none() && !matches!(function.kind, FunctionKind::Module);
+    let (unit, pool) = lower_single_function(
+        runtime,
+        &function,
+        &mut tree.names,
+        source,
+        source_index,
+        cache,
+        spec,
+        fast_prefix,
+        precomputed,
+        flags_scan,
+        parent_summary,
+        captured_arguments,
+        captured_locals,
+        child_parent_locals,
+        children,
+        inferred_name,
+        named_children,
+        is_script,
+    )
+    .map_err(CompileTreeError::Lower)?;
+    drop(function);
+    tree.functions[func_id] = None;
+
+    let id = runtime
+        .publish(unit)
+        .map_err(|e| CompileTreeError::Lower(LowerError::from(e)))?;
+    constants.insert(id, pool);
+    Ok(id)
+}
+
 /// Lower `func_id` child-first: extract compact parent capture summary & child
 /// inferred names, lower & drop every child, then take ownership of `func_id`,
 /// lower it to `CodeUnit`, publish, and immediately drop `HirFunction`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn lower_tree_node(
     runtime: &mut Compiler<'_>,
@@ -589,10 +1044,6 @@ fn lower_single_function(
     named_children: Vec<bool>,
     is_script: bool,
 ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
-    if matches!(function.kind, FunctionKind::Eval(EvalKind::Direct)) {
-        return Err(LowerError::unsupported("direct eval code"));
-    }
-
     let (rpo, plan, alloc) = if let Some(pre) = precomputed {
         pre
     } else {

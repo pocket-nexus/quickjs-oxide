@@ -421,7 +421,8 @@ impl<'source> Parser<'source> {
                     };
                     self.switch_to_block(test_bb);
                     let body_bb = self.alloc_block();
-                    if let Some(prev_body) = fallthrough_from
+                    if !self.is_summary()
+                        && let Some(prev_body) = fallthrough_from
                         && !self.current_ir().hir.blocks[prev_body.index()].is_terminated()
                     {
                         self.current_ir_mut().hir.blocks[prev_body.index()].term =
@@ -433,8 +434,10 @@ impl<'source> Parser<'source> {
 
                     loop {
                         self.advance()?;
+                        self.add_compat_depth(1);
                         self.parse_expression()?;
                         let case_val = self.pop_val()?;
+                        self.sub_compat_depth(1);
                         self.expect_punctuator(Punctuator::Colon)?;
                         let (_, eq) = self.emit_val_op_at(
                             HirOp::Compare {
@@ -504,7 +507,9 @@ impl<'source> Parser<'source> {
         // Fall through from the final clause body to `break_bb`.
         self.seal_with_goto(break_bb, &[]);
         // Connect the last failed case test to `default_bb` or `break_bb`.
-        if let Some(no_match_bb) = pending_no_match {
+        if !self.is_summary()
+            && let Some(no_match_bb) = pending_no_match
+        {
             let target = default_bb.unwrap_or(break_bb);
             self.current_ir_mut().hir.blocks[no_match_bb.index()].term = HirTerminator::Goto {
                 target,
@@ -573,7 +578,7 @@ impl<'source> Parser<'source> {
             let catch_scope = self.push_scope(ScopeKind::Catch);
             // Replace EnterScope(catch_scope) with PrepareCatchScope(catch_scope) so
             // CatchParameter slots start at `undefined` before pattern defaults run.
-            {
+            if !self.is_summary() {
                 let ops = &mut self.current_ir_mut().hir.blocks[catch_bb.index()].ops;
                 if let Some(last) = ops.last_mut()
                     && last.op == HirOp::EnterScope(catch_scope)
@@ -794,16 +799,18 @@ impl<'source> Parser<'source> {
             // No `finally` clause: rewrite every `Gosub(fin_bb)` inside THIS try
             // statement (`try_start_block..`) to `Goto(ret_block)` directly so
             // `try..catch` pays zero `Gosub`/`Ret` overhead and stays O(try_size).
-            for block in &mut self.current_ir_mut().hir.blocks[try_start_block..] {
-                if let HirTerminator::Gosub {
-                    target, ret_block, ..
-                } = block.term
-                    && target == fin_bb
-                {
-                    block.term = HirTerminator::Goto {
-                        target: ret_block,
-                        args: VRegRange::EMPTY,
-                    };
+            if !self.is_summary() {
+                for block in &mut self.current_ir_mut().hir.blocks[try_start_block..] {
+                    if let HirTerminator::Gosub {
+                        target, ret_block, ..
+                    } = block.term
+                        && target == fin_bb
+                    {
+                        block.term = HirTerminator::Goto {
+                            target: ret_block,
+                            args: VRegRange::EMPTY,
+                        };
+                    }
                 }
             }
             self.terminate(HirTerminator::Unreachable, None);
@@ -820,14 +827,15 @@ impl<'source> Parser<'source> {
         completion: StatementCompletion,
     ) -> Result<(), Error> {
         let start_bb = self.current_block();
-        let expression_start = self.current_ir().hir.blocks[start_bb.index()].ops.len();
+        let expression_start = self.current_op_len();
         let expression_site = source_offset(self.current().span)?;
         self.parse_expression()?;
         let val = self.pop_val()?;
         // Seed first emitted instruction with statement-entry source marker if unset.
-        if let Some(first) = self.current_ir_mut().hir.blocks[start_bb.index()]
-            .ops
-            .get_mut(expression_start)
+        if !self.is_summary()
+            && let Some(first) = self.current_ir_mut().hir.blocks[start_bb.index()]
+                .ops
+                .get_mut(expression_start)
             && first.site == HirInsn::NO_SITE
         {
             first.site = expression_site.get();
@@ -877,15 +885,17 @@ impl<'source> Parser<'source> {
             self.parse_expression()?;
             let v = self.pop_val()?;
             // Preserve QuickJS's tail-call source marker on `return f(...)`.
-            let bb = self.current_block();
-            if let Some(last) = self.current_ir_mut().hir.blocks[bb.index()].ops.last_mut()
-                && last.dst == v
-                && matches!(
-                    last.op,
-                    HirOp::Call { .. } | HirOp::CallMethod { .. } | HirOp::TemplateCall { .. }
-                )
-            {
-                last.site = source_offset(return_span)?.get();
+            if !self.is_summary() {
+                let bb = self.current_block();
+                if let Some(last) = self.current_ir_mut().hir.blocks[bb.index()].ops.last_mut()
+                    && last.dst == v
+                    && matches!(
+                        last.op,
+                        HirOp::Call { .. } | HirOp::CallMethod { .. } | HirOp::TemplateCall { .. }
+                    )
+                {
+                    last.site = source_offset(return_span)?.get();
+                }
             }
             v
         };

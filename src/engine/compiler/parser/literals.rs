@@ -269,6 +269,7 @@ impl<'source> Parser<'source> {
             }
             self.parse_assignment_allow_in()?;
             let v = self.pop_val()?;
+            self.add_compat_depth(1);
             prefix_vals.push(v);
             index += 1;
             if self.is_punctuator(Punctuator::Comma) {
@@ -277,7 +278,8 @@ impl<'source> Parser<'source> {
                 self.expect_punctuator(Punctuator::RightBracket)?;
             }
         }
-        self.record_compat_extra(prefix_vals.len().max(1));
+        self.sub_compat_depth(prefix_vals.len());
+        self.add_compat_depth(1);
         let range = self.current_ir_mut().hir.push_args(&prefix_vals);
         let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
 
@@ -333,11 +335,13 @@ impl<'source> Parser<'source> {
                 );
             }
             self.expect_punctuator(Punctuator::RightBracket)?;
+            self.sub_compat_depth(1);
             self.push_val(arr);
             self.anonymous_function_definition = None;
             return Ok(());
         }
 
+        self.add_compat_depth(1);
         let (_, mut cur_idx) = self.emit_val_op_at(
             HirOp::ConstInt(
                 i32::try_from(index)
@@ -403,6 +407,7 @@ impl<'source> Parser<'source> {
             );
         }
         self.expect_punctuator(Punctuator::RightBracket)?;
+        self.sub_compat_depth(2);
         self.push_val(arr);
         self.anonymous_function_definition = None;
         Ok(())

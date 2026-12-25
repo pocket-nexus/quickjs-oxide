@@ -3,7 +3,9 @@
 use super::{ClassElementState, ClassMethodFlavor};
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::MAX_LOCAL_VARIABLES;
-use crate::engine::compiler::hir::{DefineMethodKind, HirConstant, HirOp, PrivateAccess, VReg};
+use crate::engine::compiler::hir::{
+    ClassInitItem, DefineMethodKind, FunctionBodyKind, HirConstant, HirOp, PrivateAccess, VReg,
+};
 use crate::engine::compiler::lexer::{Punctuator, Span};
 use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage};
 use crate::engine::compiler::model::scope::ScopeKind;
@@ -147,16 +149,42 @@ impl<'source> Parser<'source> {
         self.emit_void_at(HirOp::InitPrivateName(local), Some(source_offset(span)?));
 
         let child = self.ensure_class_initializer(elements, is_static, span)?;
+        if self.is_single_function() {
+            if self.consume_punctuator(Punctuator::Equal)? {
+                let resume = self.next_skipped_class_init()?;
+                self.restore_checkpoint(resume)?;
+            }
+            self.anonymous_function_definition = None;
+            return self.consume_statement_terminator();
+        }
         let parent = self.enter_class_field_initializer(child);
         let (_, this_v) = self.emit_val_op_at(HirOp::This, None);
 
+        let mut init_checkpoint = None;
         let val = if self.consume_punctuator(Punctuator::Equal)? {
+            if self.is_summary() {
+                init_checkpoint = Some(self.checkpoint());
+            }
             self.parse_assignment()?;
+            if self.is_summary() {
+                let resume = self.checkpoint();
+                self.record_skipped_class_init(parent.function, resume);
+            }
             self.pop_val()?
         } else {
             self.anonymous_function_definition = None;
             self.emit_val_op_at(HirOp::Undefined, None).1
         };
+        if self.is_summary()
+            && let Some(outline) = self.functions[child].hir.outline.as_deref_mut()
+            && let FunctionBodyKind::ClassInitializer { items, .. } = &mut outline.body_kind
+        {
+            items.push(ClassInitItem::PrivateField {
+                name,
+                init: init_checkpoint,
+                span,
+            });
+        }
 
         if let Some(definition) = self.take_anonymous_function_definition() {
             let js_name = JsString::try_from_utf8(self.names.name(name))?;
@@ -207,12 +235,16 @@ impl<'source> Parser<'source> {
             }
         };
         let method_val = self.pop_val()?;
-        self.functions[method].needs_home_object = true;
+        if !self.is_single_function() {
+            self.functions[method].needs_home_object = true;
+        }
 
         let local =
             self.register_private_binding(name, span, BindingKind::PrivateMethod { is_static })?;
         let initializer = self.ensure_class_initializer(elements, is_static, span)?;
-        self.functions[initializer].class_private_brand = true;
+        if !self.is_single_function() {
+            self.functions[initializer].class_private_brand = true;
+        }
 
         self.emit_void_at(
             HirOp::InitPrivateMethod {
@@ -249,7 +281,9 @@ impl<'source> Parser<'source> {
         let primary = self.register_private_accessor_primary(name, span, is_static, method_kind)?;
         let accessor = self.parse_object_method_definition(function_span, method_kind)?;
         let accessor_val = self.pop_val()?;
-        self.functions[accessor].needs_home_object = true;
+        if !self.is_single_function() {
+            self.functions[accessor].needs_home_object = true;
+        }
 
         let local = if method_kind == DefineMethodKind::Setter {
             self.register_private_setter_storage(name, span, is_static)?
@@ -258,7 +292,9 @@ impl<'source> Parser<'source> {
         };
 
         let initializer = self.ensure_class_initializer(elements, is_static, span)?;
-        self.functions[initializer].class_private_brand = true;
+        if !self.is_single_function() {
+            self.functions[initializer].class_private_brand = true;
+        }
         self.emit_void_at(
             HirOp::InitPrivateMethod {
                 local,
@@ -325,6 +361,9 @@ mod tests {
             functions: vec![root],
             names,
             module: None,
+            in_module: false,
+            parse_mode: crate::engine::compiler::parser::context::ParseMode::Full,
+            single_skip: None,
             module_declaration_export: ModuleDeclarationExport::None,
             module_declaration_export_target: None,
             anonymous_function_definition: None,

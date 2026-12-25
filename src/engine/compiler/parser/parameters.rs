@@ -84,16 +84,18 @@ impl<'source> Parser<'source> {
         }
         let body_scope = function.body_scope;
         let current_block = function.context.current_block;
-        let entry_ops = &mut function.hir.blocks[BlockId::ENTRY.index()].ops;
-        if current_block != BlockId::ENTRY
-            || entry_ops.len() != 1
-            || entry_ops[0].op != HirOp::EnterScope(body_scope)
-        {
-            return Err(Error::internal(
-                "pattern parameter initialization started after function body bytecode",
-            ));
+        if !function.hir.is_summary() {
+            let entry_ops = &mut function.hir.blocks[BlockId::ENTRY.index()].ops;
+            if current_block != BlockId::ENTRY
+                || entry_ops.len() != 1
+                || entry_ops[0].op != HirOp::EnterScope(body_scope)
+            {
+                return Err(Error::internal(
+                    "pattern parameter initialization started after function body bytecode",
+                ));
+            }
+            entry_ops.clear();
         }
-        entry_ops.clear();
         function.context.current_scope = function.hir.var_scope;
         function.pattern_parameter_initialization = true;
         Ok(())
@@ -217,7 +219,6 @@ impl<'source> Parser<'source> {
         }
         let scan_span = self.current().span;
         let function = &mut self.functions[self.current_function];
-        let entry_ops = &function.hir.blocks[BlockId::ENTRY.index()].ops;
         if !matches!(
             function.kind,
             FunctionKind::Ordinary | FunctionKind::Method | FunctionKind::Arrow
@@ -225,8 +226,10 @@ impl<'source> Parser<'source> {
             || !function.parameter_names.is_empty()
             || function.pattern_parameter_initialization
             || function.context.current_block != BlockId::ENTRY
-            || entry_ops.len() != 1
-            || entry_ops[0].op != HirOp::EnterScope(function.body_scope)
+            || (!function.hir.is_summary()
+                && (function.hir.blocks[BlockId::ENTRY.index()].ops.len() != 1
+                    || function.hir.blocks[BlockId::ENTRY.index()].ops[0].op
+                        != HirOp::EnterScope(function.body_scope)))
         {
             return Err(Error::internal(
                 "parameter environment pre-scan ran after formal parsing",
@@ -246,7 +249,9 @@ impl<'source> Parser<'source> {
             function.locals.resize(bound_name_count, reserved);
             function.parameter_local_reservation_count = Some(bound_name_count);
         }
-        function.hir.blocks[BlockId::ENTRY.index()].ops.clear();
+        if !function.hir.is_summary() {
+            function.hir.blocks[BlockId::ENTRY.index()].ops.clear();
+        }
         let parameter_scope = ScopeId::new(function.scopes.len());
         function.scopes.push(IrScope {
             parent: None,
@@ -257,13 +262,15 @@ impl<'source> Parser<'source> {
         });
         function.parameter_scope = Some(parameter_scope);
         function.context.current_scope = parameter_scope;
-        function.hir.blocks[BlockId::ENTRY.index()]
-            .ops
-            .push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::EnterScope(parameter_scope),
-            ));
+        if !function.hir.is_summary() {
+            function.hir.blocks[BlockId::ENTRY.index()]
+                .ops
+                .push(HirInsn::new(
+                    VReg::NONE,
+                    None,
+                    HirOp::EnterScope(parameter_scope),
+                ));
+        }
         Ok(())
     }
 
@@ -278,7 +285,6 @@ impl<'source> Parser<'source> {
 
         let parameter_count = {
             let function = self.current_ir_mut();
-            let entry_ops = &function.hir.blocks[BlockId::ENTRY.index()].ops;
             if !matches!(
                 function.kind,
                 FunctionKind::Ordinary | FunctionKind::Method | FunctionKind::Arrow
@@ -286,14 +292,18 @@ impl<'source> Parser<'source> {
                 || function.pattern_parameter_initialization
                 || function.parameters.iter().any(Option::is_none)
                 || function.context.current_block != BlockId::ENTRY
-                || entry_ops.len() != 1
-                || entry_ops[0].op != HirOp::EnterScope(function.body_scope)
+                || (!function.hir.is_summary()
+                    && (function.hir.blocks[BlockId::ENTRY.index()].ops.len() != 1
+                        || function.hir.blocks[BlockId::ENTRY.index()].ops[0].op
+                            != HirOp::EnterScope(function.body_scope)))
             {
                 return Err(Error::internal(
                     "parameter environment was activated after body bytecode",
                 ));
             }
-            function.hir.blocks[BlockId::ENTRY.index()].ops.clear();
+            if !function.hir.is_summary() {
+                function.hir.blocks[BlockId::ENTRY.index()].ops.clear();
+            }
             let parameter_scope = ScopeId::new(function.scopes.len());
             function.scopes.push(IrScope {
                 parent: None,
@@ -304,13 +314,15 @@ impl<'source> Parser<'source> {
             });
             function.parameter_scope = Some(parameter_scope);
             function.context.current_scope = parameter_scope;
-            function.hir.blocks[BlockId::ENTRY.index()]
-                .ops
-                .push(HirInsn::new(
-                    VReg::NONE,
-                    None,
-                    HirOp::EnterScope(parameter_scope),
-                ));
+            if !function.hir.is_summary() {
+                function.hir.blocks[BlockId::ENTRY.index()]
+                    .ops
+                    .push(HirInsn::new(
+                        VReg::NONE,
+                        None,
+                        HirOp::EnterScope(parameter_scope),
+                    ));
+            }
             function.parameters.len()
         };
 

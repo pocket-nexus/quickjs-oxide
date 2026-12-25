@@ -171,8 +171,10 @@ impl<'source> Parser<'source> {
             if let Some((target, old_val)) = self.keep_tail_identifier_get()? {
                 self.advance()?;
                 self.validate_identifier_assignment_target(&target)?;
+                self.add_compat_depth(1);
                 self.parse_assignment_rhs()?;
                 let rhs = self.pop_val()?;
+                self.sub_compat_depth(1);
                 let (_, new_val) = self.emit_val_op_at(
                     HirOp::Binary {
                         op,
@@ -199,8 +201,11 @@ impl<'source> Parser<'source> {
                 return Err(self.syntax_here("invalid assignment left-hand side"));
             };
             self.advance()?;
+            let pinned = member_reference_compat_depth(&target) + 1;
+            self.add_compat_depth(pinned);
             self.parse_assignment_rhs()?;
             let rhs = self.pop_val()?;
+            self.sub_compat_depth(pinned);
             let (_, new_val) = self.emit_val_op_at(
                 HirOp::Binary {
                     op,
@@ -229,12 +234,13 @@ impl<'source> Parser<'source> {
                 Some(source_offset(target.span)?),
             )?;
             let rhs_bb = self.current_block();
-            let rhs_start = self.current_ir().hir.blocks[rhs_bb.index()].ops.len();
+            let rhs_start = self.current_op_len();
             self.parse_assignment_rhs()?;
             let rhs = self.pop_val()?;
-            if let Some(first) = self.current_ir_mut().hir.blocks[rhs_bb.index()]
-                .ops
-                .get_mut(rhs_start)
+            if !self.is_summary()
+                && let Some(first) = self.current_ir_mut().hir.blocks[rhs_bb.index()]
+                    .ops
+                    .get_mut(rhs_start)
                 && first.site == HirInsn::NO_SITE
             {
                 first.site = source_offset(target.span)?.get();
@@ -269,18 +275,22 @@ impl<'source> Parser<'source> {
         };
         self.advance()?;
         let rhs_bb = self.current_block();
-        let rhs_start = self.current_ir().hir.blocks[rhs_bb.index()].ops.len();
+        let rhs_start = self.current_op_len();
+        let pinned = member_reference_compat_depth(&target);
+        self.add_compat_depth(pinned);
         self.parse_assignment_rhs()?;
         let rhs = self.pop_val()?;
+        self.sub_compat_depth(pinned);
         let site = match &target {
             MemberReference::Field { site, .. }
             | MemberReference::Computed { site, .. }
             | MemberReference::Super { site, .. }
             | MemberReference::Private { site, .. } => *site,
         };
-        if let Some(first) = self.current_ir_mut().hir.blocks[rhs_bb.index()]
-            .ops
-            .get_mut(rhs_start)
+        if !self.is_summary()
+            && let Some(first) = self.current_ir_mut().hir.blocks[rhs_bb.index()]
+                .ops
+                .get_mut(rhs_start)
             && first.site == HirInsn::NO_SITE
         {
             first.site = site.get();
@@ -423,8 +433,11 @@ impl<'source> Parser<'source> {
         }
 
         self.switch_to_block(assign_bb);
+        let pinned = member_reference_compat_depth(&target);
+        self.add_compat_depth(pinned);
         self.parse_assignment_rhs()?;
         let rhs = self.pop_val()?;
+        self.sub_compat_depth(pinned);
         self.anonymous_function_definition = None;
         self.emit_member_put(target, rhs)?;
         self.seal_with_goto(join_bb, &[rhs]);
@@ -705,24 +718,39 @@ impl<'source> Parser<'source> {
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Typeof)) {
             self.advance()?;
             let start_bb = self.current_block();
-            let start_len = self.current_ir().hir.blocks[start_bb.index()].ops.len();
+            let start_len = self.current_op_len();
             self.parse_unary_operand()?;
             let val = self.pop_val()?;
 
             // Parentheses preserve an IdentifierReference; rewrite single tail
             // `Get` -> `GetOrUndefined` so `typeof undeclared` does not throw.
             if self.current_block() == start_bb
-                && self.current_ir().hir.blocks[start_bb.index()].ops.len() == start_len + 1
+                && self.current_op_len() == start_len + 1
                 && let Some(ident) = self.current_ir().context.last_ident_ref
                 && ident.block == start_bb
                 && ident.insn_index == start_len
                 && ident.result == val
-                && let HirOp::UnresolvedIdent(idx) =
-                    self.current_ir().hir.blocks[start_bb.index()].ops[start_len].op
             {
-                let entry = &mut self.current_ir_mut().hir.cold.unresolved_idents[idx as usize];
-                if entry.access == IdentAccess::Get {
-                    entry.access = IdentAccess::GetOrUndefined;
+                if self.is_summary() {
+                    let f = self.current_ir_mut();
+                    if let Some((rb, rlen, ridx)) = f.context.summary_last_ident_ref_idx
+                        && rb == start_bb
+                        && rlen == start_len
+                        && let Some(outline) = f.hir.outline.as_deref_mut()
+                        && let Some(crate::engine::compiler::hir::SummaryRef::Ident {
+                            access, ..
+                        }) = outline.summary_refs.get_mut(ridx)
+                        && *access == IdentAccess::Get
+                    {
+                        *access = IdentAccess::GetOrUndefined;
+                    }
+                } else if let HirOp::UnresolvedIdent(idx) =
+                    self.current_ir().hir.blocks[start_bb.index()].ops[start_len].op
+                {
+                    let entry = &mut self.current_ir_mut().hir.cold.unresolved_idents[idx as usize];
+                    if entry.access == IdentAccess::Get {
+                        entry.access = IdentAccess::GetOrUndefined;
+                    }
                 }
             }
             self.emit_push_at(
@@ -739,7 +767,7 @@ impl<'source> Parser<'source> {
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Delete)) {
             self.advance()?;
             let start_bb = self.current_block();
-            let start_len = self.current_ir().hir.blocks[start_bb.index()].ops.len();
+            let start_len = self.current_op_len();
             self.parse_unary_operand()?;
 
             // Optional chain delete: `delete o?.m` / `delete o?.[k]`
@@ -766,19 +794,37 @@ impl<'source> Parser<'source> {
                     }
                 }
             } else if self.current_block() == start_bb
-                && self.current_ir().hir.blocks[start_bb.index()].ops.len() == start_len + 1
+                && self.current_op_len() == start_len + 1
                 && let Some(ident) = self.current_ir().context.last_ident_ref
                 && ident.block == start_bb
                 && ident.insn_index == start_len
-                && let HirOp::UnresolvedIdent(idx) =
-                    self.current_ir().hir.blocks[start_bb.index()].ops[start_len].op
             {
                 if self.current_ir().strict {
                     return Err(self.syntax_here("cannot delete a direct reference in strict mode"));
                 }
-                self.current_ir_mut().hir.cold.unresolved_idents[idx as usize].access =
-                    IdentAccess::Delete;
-                self.current_ir_mut().context.last_ident_ref = None;
+                if self.is_summary() {
+                    let f = self.current_ir_mut();
+                    if let Some((rb, rlen, ridx)) = f.context.summary_last_ident_ref_idx
+                        && rb == start_bb
+                        && rlen == start_len
+                        && let Some(outline) = f.hir.outline.as_deref_mut()
+                        && let Some(crate::engine::compiler::hir::SummaryRef::Ident {
+                            access, ..
+                        }) = outline.summary_refs.get_mut(ridx)
+                    {
+                        *access = IdentAccess::Delete;
+                    }
+                    f.context.last_ident_ref = None;
+                } else if let HirOp::UnresolvedIdent(idx) =
+                    self.current_ir().hir.blocks[start_bb.index()].ops[start_len].op
+                {
+                    self.current_ir_mut().hir.cold.unresolved_idents[idx as usize].access =
+                        IdentAccess::Delete;
+                    self.current_ir_mut().context.last_ident_ref = None;
+                } else {
+                    let _ = self.pop_val()?;
+                    self.emit_bool(true);
+                }
             } else {
                 let _ = self.pop_val()?;
                 self.emit_bool(true);
@@ -923,12 +969,15 @@ impl<'source> Parser<'source> {
                     )?;
                 }
                 self.advance()?;
+                let pinned = if recv.is_some() { 2 } else { 1 };
+                self.add_compat_depth(pinned);
                 let arguments = self.parse_call_arguments()?;
                 let site = Some(source_offset(call_span)?);
                 if direct_eval {
                     match arguments {
                         ParsedCallArgs::Fixed(args) => {
-                            self.record_compat_extra(1 + args.len());
+                            self.record_compat_extra(args.len());
+                            self.sub_compat_depth(pinned);
                             let range = self.current_ir_mut().hir.push_args(&args);
                             self.emit_push_at(
                                 HirOp::EvalCall {
@@ -939,14 +988,16 @@ impl<'source> Parser<'source> {
                             );
                         }
                         ParsedCallArgs::Spread(args_arr) => {
-                            self.record_compat_extra(3);
+                            self.record_compat_extra(2);
+                            self.sub_compat_depth(pinned);
                             self.emit_push_at(HirOp::EvalCallSpread { callee, args_arr }, site);
                         }
                     }
                 } else {
                     match (recv, arguments) {
                         (Some(recv), ParsedCallArgs::Fixed(args)) => {
-                            self.record_compat_extra(2 + args.len());
+                            self.record_compat_extra(args.len());
+                            self.sub_compat_depth(pinned);
                             let mut packed = Vec::with_capacity(1 + args.len());
                             packed.push(callee);
                             packed.extend_from_slice(&args);
@@ -954,7 +1005,8 @@ impl<'source> Parser<'source> {
                             self.emit_push_at(HirOp::CallMethod { recv, args: range }, site);
                         }
                         (None, ParsedCallArgs::Fixed(args)) => {
-                            self.record_compat_extra(1 + args.len());
+                            self.record_compat_extra(args.len());
+                            self.sub_compat_depth(pinned);
                             let range = self.current_ir_mut().hir.push_args(&args);
                             self.emit_push_at(
                                 HirOp::Call {
@@ -965,7 +1017,8 @@ impl<'source> Parser<'source> {
                             );
                         }
                         (Some(recv), ParsedCallArgs::Spread(args_arr)) => {
-                            self.record_compat_extra(3);
+                            self.record_compat_extra(1);
+                            self.sub_compat_depth(pinned);
                             self.emit_push_at(
                                 HirOp::CallSpread {
                                     callee,
@@ -976,7 +1029,8 @@ impl<'source> Parser<'source> {
                             );
                         }
                         (None, ParsedCallArgs::Spread(args_arr)) => {
-                            self.record_compat_extra(3);
+                            self.record_compat_extra(2);
+                            self.sub_compat_depth(pinned);
                             let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
                             self.emit_push_at(
                                 HirOp::CallSpread {
@@ -1135,8 +1189,10 @@ impl<'source> Parser<'source> {
             let member_span = self.current().span;
             let obj = self.pop_val()?;
             self.advance()?;
+            self.add_compat_depth(1);
             self.parse_recursion(ParserStackFrame::MemberAccess, Self::parse_expression)?;
             let key = self.pop_val()?;
+            self.sub_compat_depth(1);
             self.expect_punctuator(Punctuator::RightBracket)?;
             let site = source_offset(member_span)?;
             let bb = self.current_block();
@@ -1168,7 +1224,7 @@ impl<'source> Parser<'source> {
             return Ok(None);
         };
         let bb = self.current_block();
-        let len = self.current_ir().hir.blocks[bb.index()].ops.len();
+        let len = self.current_op_len();
         let top = self.peek_val()?;
         if member.block != bb || member.insn_index + 1 != len || member.result != top {
             return Ok(None);
@@ -1189,7 +1245,7 @@ impl<'source> Parser<'source> {
             return false;
         };
         let bb = self.current_block();
-        let len = self.current_ir().hir.blocks[bb.index()].ops.len();
+        let len = self.current_op_len();
         let top = self.current_ir().context.expr_stack.last().copied();
         ident.block == bb
             && ident.insn_index + 1 == len
@@ -1207,7 +1263,7 @@ impl<'source> Parser<'source> {
             return Ok(None);
         };
         let bb = self.current_block();
-        let len = self.current_ir().hir.blocks[bb.index()].ops.len();
+        let len = self.current_op_len();
         let top = self.peek_val()?;
         if ident.block != bb || ident.insn_index + 1 != len || ident.result != top {
             return Ok(None);
@@ -1233,14 +1289,27 @@ impl<'source> Parser<'source> {
             return Ok(None);
         };
         let bb = self.current_block();
-        let len = self.current_ir().hir.blocks[bb.index()].ops.len();
+        let len = self.current_op_len();
         let top = self.peek_val()?;
         if ident.block != bb || ident.insn_index + 1 != len || ident.result != top {
             return Ok(None);
         }
         self.current_ir_mut().context.last_ident_ref = None;
         let _ = self.pop_val()?;
-        self.current_ir_mut().hir.blocks[bb.index()].ops.pop();
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            f.context.summary_op_len = f.context.summary_op_len.saturating_sub(1);
+            if let Some((rb, rlen, ridx)) = f.context.summary_last_ident_ref_idx.take()
+                && rb == bb
+                && rlen == ident.insn_index
+                && let Some(outline) = f.hir.outline.as_deref_mut()
+                && ridx + 1 == outline.summary_refs.len()
+            {
+                outline.summary_refs.pop();
+            }
+        } else {
+            self.current_ir_mut().hir.blocks[bb.index()].ops.pop();
+        }
         Ok(Some(IdentifierReference {
             name: ident.name,
             span: ident.span,
@@ -1257,14 +1326,19 @@ impl<'source> Parser<'source> {
             return Ok(None);
         };
         let bb = self.current_block();
-        let len = self.current_ir().hir.blocks[bb.index()].ops.len();
+        let len = self.current_op_len();
         let top = self.peek_val()?;
         if member.block != bb || member.insn_index + 1 != len || member.result != top {
             return Ok(None);
         }
         self.current_ir_mut().context.last_member_ref = None;
         let _ = self.pop_val()?;
-        self.current_ir_mut().hir.blocks[bb.index()].ops.pop();
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            f.context.summary_op_len = f.context.summary_op_len.saturating_sub(1);
+        } else {
+            self.current_ir_mut().hir.blocks[bb.index()].ops.pop();
+        }
         Ok(Some(member.kind))
     }
 
@@ -1278,13 +1352,16 @@ impl<'source> Parser<'source> {
             return Ok(None);
         };
         let bb = self.current_block();
-        let len = self.current_ir().hir.blocks[bb.index()].ops.len();
+        let len = self.current_op_len();
         let top = self.peek_val()?;
         if member.block != bb || member.insn_index + 1 != len || member.result != top {
             return Ok(None);
         }
         self.current_ir_mut().context.last_member_ref = None;
         let old_val = self.pop_val()?;
+        if self.is_summary() {
+            return Ok(Some((member.kind, old_val)));
+        }
         match member.kind {
             MemberReference::Field { .. } | MemberReference::Private { .. } => {
                 Ok(Some((member.kind, old_val)))
@@ -1378,15 +1455,20 @@ impl<'source> Parser<'source> {
             MemberReference::Super {
                 recv, base, key, ..
             } => {
-                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len())
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
-                self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
-                    recv,
-                    base,
-                    key,
-                    val,
-                });
-                self.emit_void_at(HirOp::PutSuperValue(idx), None);
+                if self.is_summary() {
+                    self.emit_void_at(HirOp::PutSuperValue(0), None);
+                } else {
+                    let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len()).map_err(
+                        |_| Error::new(ErrorKind::JsInternal, "too many compiler operands"),
+                    )?;
+                    self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
+                        recv,
+                        base,
+                        key,
+                        val,
+                    });
+                    self.emit_void_at(HirOp::PutSuperValue(idx), None);
+                }
             }
             MemberReference::Private {
                 obj,
@@ -1407,5 +1489,13 @@ impl<'source> Parser<'source> {
             }
         }
         Ok(())
+    }
+}
+
+fn member_reference_compat_depth(target: &MemberReference) -> usize {
+    match target {
+        MemberReference::Field { .. } | MemberReference::Private { .. } => 1,
+        MemberReference::Computed { .. } => 2,
+        MemberReference::Super { .. } => 3,
     }
 }

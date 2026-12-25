@@ -3,8 +3,9 @@
 use super::function::ParsedFunctionDefinition;
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::hir::{
-    ClassDefOp, DefineMethodKind, FunctionHirOptions, FunctionId, FunctionKind, FunctionSourceInfo,
-    HirConstant, HirOp, HirTerminator, IdentAccess, ParentLink, SuperCapabilities, UnaryOp, VReg,
+    ClassDefOp, DefineMethodKind, FunctionBodyKind, FunctionHirOptions, FunctionId, FunctionKind,
+    FunctionSourceInfo, HirConstant, HirOp, HirTerminator, IdentAccess, ParentLink,
+    SuperCapabilities, UnaryOp, VReg,
 };
 use crate::engine::compiler::lexer::{
     Keyword, LexicalGoal, NumberKind, Punctuator, Span, Token, TokenKind,
@@ -136,15 +137,20 @@ impl<'source> Parser<'source> {
         let class_name_constant =
             self.add_constant(HirConstant::Primitive(Value::String(class_name)))?;
         let proto = self.current_ir_mut().hir.fresh_vreg();
-        let class_idx = u32::try_from(self.current_ir().hir.cold.class_defs.len())
-            .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
-        self.current_ir_mut().hir.cold.class_defs.push(ClassDefOp {
-            parent: parent_val,
-            closure: ctor_closure,
-            proto_dst: proto,
-            name: class_name_constant,
-            has_heritage,
-        });
+        let class_idx = if self.is_summary() {
+            0
+        } else {
+            let class_idx = u32::try_from(self.current_ir().hir.cold.class_defs.len())
+                .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
+            self.current_ir_mut().hir.cold.class_defs.push(ClassDefOp {
+                parent: parent_val,
+                closure: ctor_closure,
+                proto_dst: proto,
+                name: class_name_constant,
+                has_heritage,
+            });
+            class_idx
+        };
         let (_, ctor) = self.emit_val_op_at(HirOp::MakeClass(class_idx), None);
 
         let mut constructor = None;
@@ -171,7 +177,7 @@ impl<'source> Parser<'source> {
         let constructor_name = name
             .as_ref()
             .map_or_else(|| self.names.intern(""), |(name, _)| *name);
-        {
+        if !self.is_single_function() {
             let constructor = self
                 .functions
                 .get_mut(constructor_child)
@@ -183,16 +189,18 @@ impl<'source> Parser<'source> {
             constructor.source.definition = class_start;
             constructor.source.range = Some(class_start..class_end);
         }
-        let placeholder = self.current_ir_mut().hir.blocks[ctor_placeholder_bb.index()]
-            .ops
-            .get_mut(ctor_placeholder_idx)
-            .ok_or_else(|| Error::internal("class constructor placeholder disappeared"))?;
-        let HirOp::MakeClosure(index) = &mut placeholder.op else {
-            return Err(Error::internal(
-                "class constructor placeholder changed instruction kind",
-            ));
-        };
-        *index = constructor_constant;
+        if !self.is_summary() {
+            let placeholder = self.current_ir_mut().hir.blocks[ctor_placeholder_bb.index()]
+                .ops
+                .get_mut(ctor_placeholder_idx)
+                .ok_or_else(|| Error::internal("class constructor placeholder disappeared"))?;
+            let HirOp::MakeClosure(index) = &mut placeholder.op else {
+                return Err(Error::internal(
+                    "class constructor placeholder changed instruction kind",
+                ));
+            };
+            *index = constructor_constant;
+        }
 
         self.finish_class_instance_initializer(ctor, proto, &mut elements)?;
 
@@ -527,35 +535,65 @@ impl<'source> Parser<'source> {
         &mut self,
         class_span: Span,
     ) -> Result<(u32, FunctionId), Error> {
+        if self.is_single_function() {
+            let (child, _) = self.next_skipped_child()?;
+            let constant = self.add_constant(HirConstant::Child(child))?;
+            return Ok((constant, child));
+        }
         let parent = self.current_function;
         let child = self.functions.len();
         let definition_scope = self.current_ir().context.current_scope;
-        self.functions.push(FunctionBuilder::new(
-            Some(ParentLink {
-                function: parent,
-                definition_scope,
-            }),
-            FunctionKind::Method,
-            FunctionSourceInfo {
-                span: class_span,
-                definition: source_offset(class_span)?,
-                range: None,
-            },
-            FunctionHirOptions {
-                function_name: None,
-                private_name_binding: false,
-                class_constructor: true,
-                derived_class_constructor: false,
-                parameters: Vec::new(),
-                defined_argument_count: 0,
-                has_simple_parameter_list: true,
-                rest_parameter: None,
-                strict: true,
-                super_capabilities: SuperCapabilities::PROPERTY,
-            },
-            &mut self.names,
-        )?);
+        let source_info = FunctionSourceInfo {
+            span: class_span,
+            definition: source_offset(class_span)?,
+            range: None,
+        };
+        let hir_options = FunctionHirOptions {
+            function_name: None,
+            private_name_binding: false,
+            class_constructor: true,
+            derived_class_constructor: false,
+            parameters: Vec::new(),
+            defined_argument_count: 0,
+            has_simple_parameter_list: true,
+            rest_parameter: None,
+            strict: true,
+            super_capabilities: SuperCapabilities::PROPERTY,
+        };
+        let builder = if self.is_summary() {
+            FunctionBuilder::new_summary(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope,
+                }),
+                FunctionKind::Method,
+                source_info,
+                hir_options,
+                &mut self.names,
+                FunctionBodyKind::DefaultClassCtor { derived: false },
+            )?
+        } else {
+            FunctionBuilder::new(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope,
+                }),
+                FunctionKind::Method,
+                source_info,
+                hir_options,
+                &mut self.names,
+            )?
+        };
+        self.functions.push(builder);
+        self.record_direct_child(parent, child);
         self.current_function = child;
+        self.emit_base_class_constructor_body();
+        self.current_function = parent;
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        Ok((constant, child))
+    }
+
+    pub(in crate::engine::compiler) fn emit_base_class_constructor_body(&mut self) {
         self.emit_void_at(HirOp::CheckCtor, None);
         let (_, this_v) = self.emit_val_op_at(HirOp::This, None);
         let (_, active_v) = self.emit_val_op_at(HirOp::ActiveFunction, None);
@@ -568,45 +606,74 @@ impl<'source> Parser<'source> {
         );
         let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
         self.terminate(HirTerminator::Return(undef), None);
-        self.current_function = parent;
-        let constant = self.add_constant(HirConstant::Child(child))?;
-        Ok((constant, child))
     }
 
     fn synthesize_derived_class_constructor(
         &mut self,
         class_span: Span,
     ) -> Result<(u32, FunctionId), Error> {
+        if self.is_single_function() {
+            let (child, _) = self.next_skipped_child()?;
+            let constant = self.add_constant(HirConstant::Child(child))?;
+            return Ok((constant, child));
+        }
         let parent = self.current_function;
         let child = self.functions.len();
         let definition_scope = self.current_ir().context.current_scope;
-        self.functions.push(FunctionBuilder::new(
-            Some(ParentLink {
-                function: parent,
-                definition_scope,
-            }),
-            FunctionKind::Method,
-            FunctionSourceInfo {
-                span: class_span,
-                definition: source_offset(class_span)?,
-                range: None,
-            },
-            FunctionHirOptions {
-                function_name: None,
-                private_name_binding: false,
-                class_constructor: true,
-                derived_class_constructor: true,
-                parameters: Vec::new(),
-                defined_argument_count: 0,
-                has_simple_parameter_list: true,
-                rest_parameter: None,
-                strict: true,
-                super_capabilities: SuperCapabilities::CALL_AND_PROPERTY,
-            },
-            &mut self.names,
-        )?);
+        let source_info = FunctionSourceInfo {
+            span: class_span,
+            definition: source_offset(class_span)?,
+            range: None,
+        };
+        let hir_options = FunctionHirOptions {
+            function_name: None,
+            private_name_binding: false,
+            class_constructor: true,
+            derived_class_constructor: true,
+            parameters: Vec::new(),
+            defined_argument_count: 0,
+            has_simple_parameter_list: true,
+            rest_parameter: None,
+            strict: true,
+            super_capabilities: SuperCapabilities::CALL_AND_PROPERTY,
+        };
+        let builder = if self.is_summary() {
+            FunctionBuilder::new_summary(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope,
+                }),
+                FunctionKind::Method,
+                source_info,
+                hir_options,
+                &mut self.names,
+                FunctionBodyKind::DefaultClassCtor { derived: true },
+            )?
+        } else {
+            FunctionBuilder::new(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope,
+                }),
+                FunctionKind::Method,
+                source_info,
+                hir_options,
+                &mut self.names,
+            )?
+        };
+        self.functions.push(builder);
+        self.record_direct_child(parent, child);
         self.functions[child].allocate_derived_constructor_pseudo_bindings(&mut self.names)?;
         self.current_function = child;
+        self.emit_derived_class_constructor_body()?;
+        self.current_function = parent;
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        Ok((constant, child))
+    }
+
+    pub(in crate::engine::compiler) fn emit_derived_class_constructor_body(
+        &mut self,
+    ) -> Result<(), Error> {
         let this_local = self
             .current_ir()
             .this_local
@@ -645,8 +712,6 @@ impl<'source> Parser<'source> {
             },
             None,
         );
-        self.current_function = parent;
-        let constant = self.add_constant(HirConstant::Child(child))?;
-        Ok((constant, child))
+        Ok(())
     }
 }

@@ -1,7 +1,8 @@
 use crate::engine::api::error::Error;
 use crate::engine::compiler::hir::{
-    ClassInitializerKind, ExecutionKind, FunctionHirOptions, FunctionKind, FunctionSourceInfo,
-    HirConstant, HirOp, HirTerminator, ParentLink, SuperCapabilities,
+    ClassInitializerKind, ExecutionKind, FunctionBodyKind, FunctionHirOptions, FunctionId,
+    FunctionKind, FunctionSourceInfo, HirConstant, HirOp, HirTerminator, ParentLink,
+    SuperCapabilities,
 };
 use crate::engine::compiler::lexer::Keyword;
 use crate::engine::compiler::lexer::LexContext;
@@ -32,7 +33,7 @@ pub(in crate::engine::compiler) struct DeclinedArrow<'source> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ArrowHead {
+pub(in crate::engine::compiler) enum ArrowHead {
     Identifier,
     Parenthesized,
 }
@@ -74,9 +75,18 @@ impl<'source> Parser<'source> {
                 "arrow parser received an invalid execution kind",
             ));
         }
+        if self.is_single_function() {
+            let (child, resume_cp) = self.next_skipped_child()?;
+            let resume_cp = resume_cp
+                .ok_or_else(|| Error::internal("skipped arrow child has no resume checkpoint"))?;
+            self.restore_checkpoint(resume_cp)?;
+            let constant = self.add_constant(HirConstant::Child(child))?;
+            self.emit_push_at(HirOp::MakeClosure(constant), None);
+            self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
+            return Ok(());
+        }
         let parent = self.current_function;
         let parent_strict = self.functions[parent].strict;
-        let mut parameter_tokens = Vec::new();
         let child = self.functions.len();
         let parent_scope = self.functions[parent].context.current_scope;
         let parent_execution_kind = self.functions[parent].execution_kind;
@@ -86,35 +96,105 @@ impl<'source> Parser<'source> {
             super_call_allowed: self.functions[parent].super_call_allowed,
             super_allowed: self.functions[parent].super_allowed,
         };
-        self.functions.push(FunctionBuilder::new(
-            Some(ParentLink {
-                function: parent,
-                definition_scope: parent_scope,
-            }),
-            FunctionKind::Arrow,
-            FunctionSourceInfo {
-                span: function_span,
-                definition: source_offset(function_span)?,
-                range: None,
-            },
-            FunctionHirOptions {
-                function_name: None,
-                private_name_binding: false,
-                class_constructor: false,
-                derived_class_constructor: false,
-                defined_argument_count: 0,
-                has_simple_parameter_list: true,
-                rest_parameter: None,
-                parameters: Vec::new(),
-                strict: parent_strict,
-                super_capabilities,
-            },
-            &mut self.names,
-        )?);
+        let arguments_forbidden = self.functions[parent].arguments_forbidden;
+        let source_info = FunctionSourceInfo {
+            span: function_span,
+            definition: source_offset(function_span)?,
+            range: None,
+        };
+        let hir_options = FunctionHirOptions {
+            function_name: None,
+            private_name_binding: false,
+            class_constructor: false,
+            derived_class_constructor: false,
+            defined_argument_count: 0,
+            has_simple_parameter_list: true,
+            rest_parameter: None,
+            parameters: Vec::new(),
+            strict: parent_strict,
+            super_capabilities,
+        };
+        let builder = if self.is_summary() {
+            let entry = self.checkpoint();
+            let new_target_allowed = self.current_new_target_allowed();
+            FunctionBuilder::new_summary(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                FunctionKind::Arrow,
+                source_info,
+                hir_options,
+                &mut self.names,
+                FunctionBodyKind::Arrow {
+                    entry,
+                    head,
+                    function_span,
+                    parent_context,
+                    parent_strict,
+                    parent_execution_kind,
+                    parent_is_class_static_block,
+                    execution_kind,
+                    arguments_forbidden,
+                    super_capabilities,
+                    new_target_allowed,
+                    in_mode: self.in_mode,
+                },
+            )?
+        } else {
+            FunctionBuilder::new(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                FunctionKind::Arrow,
+                source_info,
+                hir_options,
+                &mut self.names,
+            )?
+        };
+        self.functions.push(builder);
+        self.record_direct_child(parent, child);
         self.functions[child].execution_kind = execution_kind;
-        self.functions[child].arguments_forbidden = self.functions[parent].arguments_forbidden;
+        self.functions[child].arguments_forbidden = arguments_forbidden;
         self.current_function = child;
+        self.parse_arrow_body_inner(
+            child,
+            head,
+            function_span,
+            parent_context,
+            parent_strict,
+            parent_execution_kind,
+            parent_is_class_static_block,
+            execution_kind,
+        )?;
+        if self.is_summary() {
+            let resume = self.checkpoint();
+            if let Some(outline) = self.functions[child].hir.outline.as_deref_mut() {
+                outline.resume_checkpoint = Some(resume);
+            }
+        }
+        self.functions[child].finish_parsing()?;
+        self.current_function = parent;
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        self.emit_push_at(HirOp::MakeClosure(constant), None);
+        self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::compiler) fn parse_arrow_body_inner(
+        &mut self,
+        child: FunctionId,
+        head: ArrowHead,
+        function_span: Span,
+        parent_context: LexContext,
+        parent_strict: bool,
+        parent_execution_kind: ExecutionKind,
+        parent_is_class_static_block: bool,
+        execution_kind: ExecutionKind,
+    ) -> Result<(), Error> {
+        let mut parameter_tokens = Vec::new();
         let mut parameter_context = parent_context;
         parameter_context.strict = parent_strict;
         // QuickJS classifies arrow formal parameters from the new arrow plus
@@ -324,11 +404,6 @@ impl<'source> Parser<'source> {
                 ..SourceOffset::try_from_usize(range_end)
                     .map_err(|error| Error::internal(error.to_string()))?,
         );
-        self.functions[child].finish_parsing()?;
-        self.current_function = parent;
-        let constant = self.add_constant(HirConstant::Child(child))?;
-        self.emit_push_at(HirOp::MakeClosure(constant), None);
-        self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
         Ok(())
     }
 

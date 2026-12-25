@@ -1310,15 +1310,20 @@ impl<'source> Parser<'source> {
                 key,
                 site,
             }) => {
-                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len())
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
-                self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
-                    recv,
-                    base,
-                    key,
-                    val,
-                });
-                self.emit_void_at(HirOp::PutSuperValue(idx), Some(site));
+                if self.is_summary() {
+                    self.emit_void_at(HirOp::PutSuperValue(0), Some(site));
+                } else {
+                    let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len()).map_err(
+                        |_| Error::new(ErrorKind::JsInternal, "too many compiler operands"),
+                    )?;
+                    self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
+                        recv,
+                        base,
+                        key,
+                        val,
+                    });
+                    self.emit_void_at(HirOp::PutSuperValue(idx), Some(site));
+                }
             }
             DestructuringAssignmentReference::Member(MemberReference::Private {
                 obj,
@@ -1395,7 +1400,7 @@ impl<'source> Parser<'source> {
             let def_val = self.pop_val()?;
             self.anonymous_function_definition = None;
             self.seal_with_goto(assign_bb, &[def_val]);
-        } else {
+        } else if !self.is_summary() {
             // No default: rewrite entry_bb directly to Goto(assign_bb, [val]).
             let args = self.current_ir_mut().hir.push_args(&[val]);
             self.current_ir_mut().hir.blocks[entry_bb.index()].term = HirTerminator::Goto {
@@ -2351,7 +2356,7 @@ impl<'source> Parser<'source> {
             let def_val = self.pop_val()?;
             self.anonymous_function_definition = None;
             self.seal_with_goto(assign_bb, &[def_val]);
-        } else {
+        } else if !self.is_summary() {
             let args = self.current_ir_mut().hir.push_args(&[val]);
             self.current_ir_mut().hir.blocks[entry_bb.index()].term = HirTerminator::Goto {
                 target: assign_bb,

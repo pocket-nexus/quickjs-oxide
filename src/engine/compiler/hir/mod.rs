@@ -7,6 +7,7 @@
 //! [`HirFunction`] at a time directly into `oxide_core::CodeUnit`.
 
 pub(in crate::engine::compiler) mod op;
+pub(in crate::engine::compiler) mod outline;
 pub(in crate::engine::compiler) mod ssa;
 pub(in crate::engine::compiler) mod verify;
 
@@ -15,6 +16,9 @@ pub(in crate::engine::compiler) use op::{
     HirRegionKind, HirTerminator, IdentAccess, IterVar, MethodDefComputedOp, MethodDefOp,
     PrivateAccess, PrivateSource, RegionId, RetVar, SuperPutOp, UnaryOp, UnresolvedIdentOp,
     UnresolvedPrivateOp, VReg, VRegRange,
+};
+pub(in crate::engine::compiler) use outline::{
+    ClassInitItem, FunctionBodyKind, FunctionOutline, LexerCheckpoint, SummaryRef,
 };
 
 use crate::engine::api::error::{Error, ErrorKind};
@@ -388,6 +392,15 @@ pub(in crate::engine::compiler) struct HirFunction {
     pub(in crate::engine::compiler) strict: bool,
     /// Computed per-local metadata populated after resolution.
     pub(in crate::engine::compiler) local_info: Vec<LocalInfo>,
+    /// Compact streaming outline retained between Pass 1 summary parse and
+    /// Pass 2 per-function HIR materialization (`None` in full eager parse).
+    pub(in crate::engine::compiler) outline: Option<Box<FunctionOutline>>,
+    #[cfg(test)]
+    hir_live_tracked: bool,
+    #[cfg(test)]
+    hir_tracked_blocks: usize,
+    #[cfg(test)]
+    hir_tracked_insns: usize,
 }
 
 impl HirFunction {
@@ -397,6 +410,35 @@ impl HirFunction {
         source: FunctionSourceInfo,
         options: FunctionHirOptions,
         names: &mut NameTable,
+    ) -> Result<Self, Error> {
+        Self::new_inner(parent, kind, source, options, names, None)
+    }
+
+    pub(in crate::engine::compiler) fn new_summary(
+        parent: Option<ParentLink>,
+        kind: FunctionKind,
+        source: FunctionSourceInfo,
+        options: FunctionHirOptions,
+        names: &mut NameTable,
+        body_kind: FunctionBodyKind,
+    ) -> Result<Self, Error> {
+        Self::new_inner(
+            parent,
+            kind,
+            source,
+            options,
+            names,
+            Some(Box::new(FunctionOutline::new(body_kind))),
+        )
+    }
+
+    fn new_inner(
+        parent: Option<ParentLink>,
+        kind: FunctionKind,
+        source: FunctionSourceInfo,
+        options: FunctionHirOptions,
+        names: &mut NameTable,
+        outline: Option<Box<FunctionOutline>>,
     ) -> Result<Self, Error> {
         let super_capabilities = options.super_capabilities.validated()?;
         if options.derived_class_constructor
@@ -459,18 +501,32 @@ impl HirFunction {
                 bindings_by_name: Default::default(),
             },
         ];
-        let mut entry = HirBlock::new(RegionId::NONE);
-        if matches!(
-            kind,
-            FunctionKind::Ordinary
-                | FunctionKind::Method
-                | FunctionKind::Arrow
-                | FunctionKind::Eval(_)
-        ) {
-            entry
-                .ops
-                .push(HirInsn::new(VReg::NONE, None, HirOp::EnterScope(body)));
-        }
+        let is_summary = outline.is_some();
+        let blocks = if is_summary {
+            Vec::new()
+        } else {
+            let mut entry = HirBlock::new(RegionId::NONE);
+            if matches!(
+                kind,
+                FunctionKind::Ordinary
+                    | FunctionKind::Method
+                    | FunctionKind::Arrow
+                    | FunctionKind::Eval(_)
+            ) {
+                entry
+                    .ops
+                    .push(HirInsn::new(VReg::NONE, None, HirOp::EnterScope(body)));
+            }
+            vec![entry]
+        };
+        #[cfg(test)]
+        let (hir_live_tracked, hir_tracked_blocks, hir_tracked_insns) = if is_summary {
+            (false, 0, 0)
+        } else {
+            let b = blocks.len();
+            let i = blocks.iter().map(|blk| blk.ops.len()).sum();
+            (outline::lifecycle::on_function_create(b, i), b, i)
+        };
         let mut function = Self {
             body_parsed: false,
             parent,
@@ -518,7 +574,7 @@ impl HirFunction {
             body_scope: body,
             eval_ret_local,
             synthetic_locals,
-            blocks: vec![entry],
+            blocks,
             regions: Vec::new(),
             arg_pool: Vec::new(),
             next_vreg: 0,
@@ -534,6 +590,13 @@ impl HirFunction {
             has_direct_eval: false,
             has_with_statement: false,
             local_info: Vec::new(),
+            outline,
+            #[cfg(test)]
+            hir_live_tracked,
+            #[cfg(test)]
+            hir_tracked_blocks,
+            #[cfg(test)]
+            hir_tracked_insns,
         };
         for (index, name) in function.parameters.clone().into_iter().enumerate() {
             let Some(name) = name else {
@@ -557,6 +620,30 @@ impl HirFunction {
     // ---- Register HIR construction helpers ----
 
     #[inline]
+    pub(in crate::engine::compiler) fn is_summary(&self) -> bool {
+        self.outline.is_some()
+    }
+
+    #[inline]
+    pub(in crate::engine::compiler) fn sync_live_counts(&mut self) {
+        #[cfg(test)]
+        if self.hir_live_tracked {
+            let new_blocks = self.blocks.len();
+            let new_insns = self.blocks.iter().map(|b| b.ops.len()).sum();
+            if new_blocks != self.hir_tracked_blocks || new_insns != self.hir_tracked_insns {
+                outline::lifecycle::on_function_sync(
+                    self.hir_tracked_blocks,
+                    self.hir_tracked_insns,
+                    new_blocks,
+                    new_insns,
+                );
+                self.hir_tracked_blocks = new_blocks;
+                self.hir_tracked_insns = new_insns;
+            }
+        }
+    }
+
+    #[inline]
     pub(in crate::engine::compiler) fn fresh_vreg(&mut self) -> VReg {
         let v = VReg(self.next_vreg);
         self.next_vreg += 1;
@@ -573,13 +660,15 @@ impl HirFunction {
     #[inline]
     pub(in crate::engine::compiler) fn add_block_param(&mut self, block: BlockId) -> VReg {
         let v = self.fresh_vreg();
-        self.blocks[block.index()].params.push(v);
+        if !self.is_summary() {
+            self.blocks[block.index()].params.push(v);
+        }
         v
     }
 
     #[inline]
     pub(in crate::engine::compiler) fn push_args(&mut self, args: &[VReg]) -> VRegRange {
-        if args.is_empty() {
+        if args.is_empty() || self.is_summary() {
             return VRegRange::EMPTY;
         }
         let start = self.arg_pool.len() as u32;
@@ -603,6 +692,9 @@ impl HirFunction {
         kind: HirRegionKind,
         opened_site: Option<SourceOffset>,
     ) -> RegionId {
+        if self.is_summary() {
+            return RegionId::NONE;
+        }
         let id = RegionId(self.regions.len() as u32);
         self.regions.push(HirRegion {
             parent,
@@ -634,6 +726,9 @@ impl HirFunction {
 
     #[inline]
     pub(in crate::engine::compiler) fn record_compat_peak(&mut self, block: BlockId, peak: usize) {
+        if self.is_summary() {
+            return;
+        }
         let b = &mut self.blocks[block.index()];
         let peak = u32::try_from(peak).unwrap_or(u32::MAX);
         if peak > b.compat_stack_peak {
@@ -972,6 +1067,18 @@ impl HirFunction {
         }
         order.reverse();
         order
+    }
+}
+
+#[cfg(test)]
+impl Drop for HirFunction {
+    fn drop(&mut self) {
+        if self.hir_live_tracked {
+            outline::lifecycle::on_function_drop(self.hir_tracked_blocks, self.hir_tracked_insns);
+            self.hir_live_tracked = false;
+            self.hir_tracked_blocks = 0;
+            self.hir_tracked_insns = 0;
+        }
     }
 }
 

@@ -43,9 +43,14 @@ use crate::source::text::SourceText;
 pub use hir::DebugInfoMode;
 pub use module::{ModuleImportAttribute, ModuleImportAttributes};
 
-use backend::{LowerError, LoweredScript, lower_hir_module_into, lower_hir_tree_into};
-use hir::{HirOp, HirTree};
+use backend::{LowerError, LoweredScript, lower_streaming_module_into, lower_streaming_tree_into};
+use hir::HirTree;
 use parser::context::Parser;
+use resolution::resolve_outline_tree;
+
+#[cfg(test)]
+use hir::HirOp;
+#[cfg(test)]
 use resolution::resolve_hir_tree;
 
 /// Why compilation failed (front-end parse/resolution error vs backend lowering error).
@@ -66,7 +71,49 @@ pub fn validate_source_length(source_len: usize) -> Result<(), Error> {
     })
 }
 
-/// Parse and resolve a script [`SourceText`] into a verified [`HirTree`].
+/// Pass 1: parse and resolve cross-function outlines for a script [`SourceText`]
+/// with zero materialized `HirBlock`s or `HirInsn`s.
+fn compile_script_outline<'a>(
+    source: &'a SourceText,
+    filename: &str,
+) -> Result<HirTree<'a>, Error> {
+    let mut tree = Parser::parse_script_outline(source, JsString::try_from_utf8(filename)?)?;
+    resolve_outline_tree(&mut tree)?;
+    if let Some(error) = tree.pending_unsupported.take() {
+        return Err(error);
+    }
+    Ok(tree)
+}
+
+/// Pass 1: parse and resolve cross-function outlines for an indirect eval [`SourceText`].
+fn compile_eval_outline<'a>(
+    source: &'a SourceText,
+    filename: &str,
+    context: EvalCompileContext,
+) -> Result<HirTree<'a>, Error> {
+    let mut tree = Parser::parse_eval_outline(source, JsString::try_from_utf8(filename)?, context)?;
+    resolve_outline_tree(&mut tree)?;
+    if let Some(error) = tree.pending_unsupported.take() {
+        return Err(error);
+    }
+    Ok(tree)
+}
+
+/// Pass 1: parse and resolve cross-function outlines for a module [`SourceText`].
+fn compile_module_outline<'a>(
+    source: &'a SourceText,
+    name: JsString,
+) -> Result<HirTree<'a>, Error> {
+    let mut tree = Parser::parse_module_outline(source, name)?;
+    resolve_outline_tree(&mut tree)?;
+    if let Some(error) = tree.pending_unsupported.take() {
+        return Err(error);
+    }
+    Ok(tree)
+}
+
+/// Parse and resolve a script [`SourceText`] into a verified [`HirTree`] (test helper).
+#[cfg(test)]
 pub(crate) fn compile_script_hir<'a>(
     source: &'a SourceText,
     filename: &str,
@@ -79,7 +126,9 @@ pub(crate) fn compile_script_hir<'a>(
     Ok(tree)
 }
 
-/// Parse and resolve an eval [`SourceText`] into a verified [`HirTree`].
+/// Parse and resolve an eval [`SourceText`] into a verified [`HirTree`] (test helper).
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn compile_eval_hir<'a>(
     source: &'a SourceText,
     filename: &str,
@@ -93,7 +142,8 @@ pub(crate) fn compile_eval_hir<'a>(
     Ok(tree)
 }
 
-/// Parse and resolve a module [`SourceText`] into a verified [`HirTree`] and [`module::ModuleTables`].
+/// Parse and resolve a module [`SourceText`] into a verified [`HirTree`] and [`module::ModuleTables`] (test helper).
+#[cfg(test)]
 pub(crate) fn compile_module_hir<'a>(
     source: &'a SourceText,
     name: JsString,
@@ -116,7 +166,7 @@ pub(crate) fn compile_module_hir<'a>(
     Ok((tree, tables))
 }
 
-/// Compile a script byte slice directly through Register HIR into `compiler`.
+/// Compile a script byte slice directly through streaming per-function Register HIR into `compiler`.
 pub(crate) fn compile_script_bytes_into(
     compiler: &mut Compiler<'_>,
     source: &[u8],
@@ -129,18 +179,18 @@ pub(crate) fn compile_script_bytes_into(
     compile_script_source_into(compiler, &source, filename, debug_info)
 }
 
-/// Compile a script [`SourceText`] directly through Register HIR into `compiler`.
+/// Compile a script [`SourceText`] directly through streaming per-function Register HIR into `compiler`.
 pub(crate) fn compile_script_source_into(
     compiler: &mut Compiler<'_>,
     source: &SourceText,
     filename: &str,
     debug_info: DebugInfoMode,
 ) -> Result<LoweredScript, CompileTreeError> {
-    let tree = compile_script_hir(source, filename).map_err(CompileTreeError::Front)?;
-    lower_hir_tree_into(compiler, tree, debug_info).map_err(CompileTreeError::Lower)
+    let tree = compile_script_outline(source, filename).map_err(CompileTreeError::Front)?;
+    lower_streaming_tree_into(compiler, tree, debug_info)
 }
 
-/// Compile an eval [`SourceText`] directly through Register HIR into `compiler`.
+/// Compile an eval [`SourceText`] directly through streaming per-function Register HIR into `compiler`.
 pub(crate) fn compile_eval_source_into(
     compiler: &mut Compiler<'_>,
     source: &SourceText,
@@ -148,11 +198,11 @@ pub(crate) fn compile_eval_source_into(
     debug_info: DebugInfoMode,
     context: EvalCompileContext,
 ) -> Result<LoweredScript, CompileTreeError> {
-    let tree = compile_eval_hir(source, filename, context).map_err(CompileTreeError::Front)?;
-    lower_hir_tree_into(compiler, tree, debug_info).map_err(CompileTreeError::Lower)
+    let tree = compile_eval_outline(source, filename, context).map_err(CompileTreeError::Front)?;
+    lower_streaming_tree_into(compiler, tree, debug_info)
 }
 
-/// Compile a module byte slice directly through Register HIR into `compiler`.
+/// Compile a module byte slice directly through streaming per-function Register HIR into `compiler`.
 pub(crate) fn compile_module_bytes_into(
     compiler: &mut Compiler<'_>,
     source: &[u8],
@@ -162,8 +212,8 @@ pub(crate) fn compile_module_bytes_into(
     validate_source_length(source.len()).map_err(CompileTreeError::Front)?;
     let source = SourceText::try_from_raw_bytes(source)
         .map_err(|e| CompileTreeError::Front(Error::from(e)))?;
-    let (tree, tables) = compile_module_hir(&source, name).map_err(CompileTreeError::Front)?;
-    lower_hir_module_into(compiler, tree, tables, debug_info).map_err(CompileTreeError::Lower)
+    let tree = compile_module_outline(&source, name).map_err(CompileTreeError::Front)?;
+    lower_streaming_module_into(compiler, tree, debug_info)
 }
 
 // QuickJS 2026-06-04 `JS_MAX_LOCAL_VARS` and `JS_STACK_SIZE_MAX` are both

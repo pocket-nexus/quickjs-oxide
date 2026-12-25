@@ -41,6 +41,7 @@ impl<'source> Parser<'source> {
             }
             self.parse_assignment_allow_in()?;
             let v = self.pop_val()?;
+            self.add_compat_depth(1);
             args.push(v);
             if self.is_punctuator(Punctuator::RightParen) {
                 break;
@@ -50,12 +51,14 @@ impl<'source> Parser<'source> {
 
         if !self.is_punctuator(Punctuator::Ellipsis) {
             self.expect_punctuator(Punctuator::RightParen)?;
+            self.sub_compat_depth(args.len());
             return Ok(ParsedCallArgs::Fixed(args));
         }
 
         // Convert fixed prefix into a dense array and append remaining elements/spreads.
         let prefix_len = args.len();
-        self.record_compat_extra(prefix_len + 2);
+        self.sub_compat_depth(prefix_len);
+        self.add_compat_depth(2);
         let range = self.current_ir_mut().hir.push_args(&args);
         let (_, arr) = self.emit_val_op_at(HirOp::NewArray(range), None);
         let (_, mut cur_idx) = self.emit_val_op_at(
@@ -106,6 +109,7 @@ impl<'source> Parser<'source> {
             self.expect_punctuator(Punctuator::Comma)?;
         }
         self.expect_punctuator(Punctuator::RightParen)?;
+        self.sub_compat_depth(2);
         Ok(ParsedCallArgs::Spread(arr))
     }
 
@@ -173,6 +177,7 @@ impl<'source> Parser<'source> {
             break;
         }
         let callee = self.pop_val()?;
+        self.add_compat_depth(2);
         let no_arguments_span = self.current().span;
         let (arguments, construct_span) = if self.is_punctuator(Punctuator::LeftParen) {
             let call_span = self.current().span;
@@ -191,7 +196,8 @@ impl<'source> Parser<'source> {
         match arguments {
             ParsedCallArgs::Fixed(args) => {
                 // QuickJS compat depth: callee + new_target + args
-                self.record_compat_extra(2 + args.len());
+                self.record_compat_extra(args.len());
+                self.sub_compat_depth(2);
                 let mut packed = Vec::with_capacity(1 + args.len());
                 packed.push(callee); // new.target == callee
                 packed.extend_from_slice(&args);
@@ -205,7 +211,8 @@ impl<'source> Parser<'source> {
                 );
             }
             ParsedCallArgs::Spread(args_arr) => {
-                self.record_compat_extra(3);
+                self.record_compat_extra(1);
+                self.sub_compat_depth(2);
                 self.emit_push_at(
                     HirOp::ConstructSpread {
                         callee,
@@ -256,11 +263,13 @@ impl<'source> Parser<'source> {
                 None,
             )?;
             self.advance()?;
+            self.add_compat_depth(2);
             let arguments = self.parse_call_arguments()?;
             let call_site = Some(source_offset(call_span)?);
             let (_, constructed) = match arguments {
                 ParsedCallArgs::Fixed(args) => {
-                    self.record_compat_extra(2 + args.len());
+                    self.record_compat_extra(args.len());
+                    self.sub_compat_depth(2);
                     let mut packed = Vec::with_capacity(1 + args.len());
                     packed.push(new_target);
                     packed.extend_from_slice(&args);
@@ -274,7 +283,8 @@ impl<'source> Parser<'source> {
                     )
                 }
                 ParsedCallArgs::Spread(args_arr) => {
-                    self.record_compat_extra(3);
+                    self.record_compat_extra(1);
+                    self.sub_compat_depth(2);
                     self.emit_val_op_at(
                         HirOp::ConstructSpread {
                             callee: super_ctor,
@@ -373,9 +383,12 @@ impl<'source> Parser<'source> {
             self.emit_val_op_at(HirOp::Const(key_const), None).1
         } else {
             self.advance_expression_start()?;
+            self.add_compat_depth(2);
             self.parse_expression()?;
             self.expect_punctuator(Punctuator::RightBracket)?;
-            self.pop_val()?
+            let k = self.pop_val()?;
+            self.sub_compat_depth(2);
+            k
         };
         let site = source_offset(member_span)?;
         let bb = self.current_block();
@@ -412,12 +425,18 @@ impl<'source> Parser<'source> {
             if !exact_meta {
                 return Err(self.syntax_here("meta expected"));
             }
-            if self.module.is_none() {
+            if !self.in_module {
                 return Err(self.syntax_here("import.meta only valid in module code"));
             }
             self.advance()?;
-            self.ensure_module_import_meta_binding()?;
-            let span = self.current_ir_mut().hir.cold.add_span(import_span)?;
+            if self.module.is_some() {
+                self.ensure_module_import_meta_binding()?;
+            }
+            let span = if self.is_summary() {
+                crate::engine::compiler::hir::op::SpanId(0)
+            } else {
+                self.current_ir_mut().hir.cold.add_span(import_span)?
+            };
             let scope = self.current_ir().context.current_scope;
             self.emit_push_at(
                 HirOp::ImportMeta { span, scope },
@@ -443,6 +462,7 @@ impl<'source> Parser<'source> {
     fn parse_import_arguments(&mut self, import_span: Span) -> Result<(), Error> {
         self.parse_assignment_allow_in()?;
         let spec = self.pop_val()?;
+        self.add_compat_depth(1);
         let opts = if self.is_punctuator(Punctuator::Comma) {
             self.advance()?;
             if !self.is_punctuator(Punctuator::RightParen) {
@@ -458,6 +478,7 @@ impl<'source> Parser<'source> {
         } else {
             self.emit_val_op_at(HirOp::Undefined, None).1
         };
+        self.sub_compat_depth(1);
         self.expect_punctuator(Punctuator::RightParen)?;
         self.emit_push_at(
             HirOp::ImportCall { spec, opts },

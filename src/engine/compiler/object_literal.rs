@@ -25,6 +25,7 @@ impl<'source> Parser<'source> {
         }
         self.advance()?;
         let (_, obj) = self.emit_val_op_at(HirOp::NewObject(0), None);
+        self.add_compat_depth(1);
         let mut has_proto = false;
 
         while !self.is_punctuator(Punctuator::RightBrace) {
@@ -81,8 +82,10 @@ impl<'source> Parser<'source> {
                         return Err(self.syntax_here("expecting ':'"));
                     }
                     self.advance_expression_start()?;
+                    self.add_compat_depth(1);
                     self.parse_assignment_allow_in()?;
                     let val = self.pop_val()?;
+                    self.sub_compat_depth(1);
                     if let Some(definition) = self.take_anonymous_function_definition() {
                         self.emit_anonymous_set_name_computed(definition, val, key)?;
                     }
@@ -277,6 +280,7 @@ impl<'source> Parser<'source> {
             self.advance()?;
         }
         self.expect_punctuator(Punctuator::RightBrace)?;
+        self.sub_compat_depth(1);
         self.push_val(obj);
         self.anonymous_function_definition = None;
         Ok(())
@@ -290,6 +294,31 @@ impl<'source> Parser<'source> {
         kind: DefineMethodKind,
         enumerable: bool,
     ) -> Result<(), Error> {
+        if self.is_summary() {
+            if kind == DefineMethodKind::Method {
+                let maybe_inferred = {
+                    let ctx = &self.current_ir().context;
+                    match (ctx.summary_last_make_closure, &ctx.summary_last_string) {
+                        (Some((mc_vreg, child_id)), Some((cid, s)))
+                            if mc_vreg == func && *cid == key =>
+                        {
+                            Some((child_id, s.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((child_id, name)) = maybe_inferred {
+                    let is_anon = self.functions[child_id]
+                        .function_name
+                        .is_none_or(|nid| self.names.name(nid).is_empty());
+                    if is_anon {
+                        self.record_child_inferred_name(child_id, Some(name));
+                    }
+                }
+            }
+            self.emit_void_at(HirOp::DefineMethod(0), None);
+            return Ok(());
+        }
         let idx = u32::try_from(self.current_ir().hir.cold.method_defs.len()).map_err(|_| {
             Error::new(
                 crate::engine::api::error::ErrorKind::JsInternal,
@@ -319,6 +348,10 @@ impl<'source> Parser<'source> {
         kind: DefineMethodKind,
         enumerable: bool,
     ) -> Result<(), Error> {
+        if self.is_summary() {
+            self.emit_void_at(HirOp::DefineMethodComputed(0), None);
+            return Ok(());
+        }
         let idx =
             u32::try_from(self.current_ir().hir.cold.method_defs_computed.len()).map_err(|_| {
                 Error::new(

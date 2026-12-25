@@ -4,7 +4,9 @@ use std::cell::RefCell;
 
 use crate::engine::api::error::Error;
 use crate::engine::compiler::EvalCompileContext;
-use crate::engine::compiler::hir::{BlockId, FunctionId, IterVar, RegionId, RetVar, VReg};
+use crate::engine::compiler::hir::{
+    BlockId, FunctionId, IterVar, LexerCheckpoint, RegionId, RetVar, VReg,
+};
 use crate::engine::compiler::lexer::{LexContext, Lexer, LexicalGoal, Span, Token};
 use crate::engine::compiler::model::bindings::BindingId;
 use crate::engine::compiler::model::scope::ScopeId;
@@ -13,7 +15,38 @@ use crate::engine::compiler::names::{NameId, NameTable};
 use crate::engine::compiler::optional_chain::FinalizedOptionalChain;
 use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::lookahead::LookaheadCache;
+use crate::engine::value::JsString;
 use crate::source::SourceOffset;
+
+/// Parser execution mode for eager (test) vs streaming per-function HIR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine::compiler) enum ParseMode {
+    /// Eagerly parse all functions into full HIR blocks (test helpers).
+    #[cfg(test)]
+    Full,
+    /// Pass 1: parse full source for syntax/early errors, scopes/bindings,
+    /// cross-function summaries, and checkpoints with zero `HirBlock`/`HirInsn`.
+    Summary,
+    /// Pass 2: materialize one function's full HIR, skipping direct children
+    /// in O(1) via pre-recorded checkpoints.
+    SingleFunction,
+}
+
+/// Cursor over a single function's direct children and skipped class
+/// initializers during Pass 2 (`ParseMode::SingleFunction`).
+#[derive(Debug)]
+pub(in crate::engine::compiler) struct SingleFunctionSkipState {
+    /// `(child_id, resume_checkpoint)` in exact parse encounter order.
+    pub(in crate::engine::compiler) direct_children: Vec<(FunctionId, Option<LexerCheckpoint>)>,
+    pub(in crate::engine::compiler) next_child: usize,
+    /// Resume checkpoints for class field initializers and static blocks
+    /// skipped inside this function's class bodies.
+    pub(in crate::engine::compiler) skipped_class_inits: Vec<LexerCheckpoint>,
+    pub(in crate::engine::compiler) next_class_init: usize,
+    /// Pre-computed `new.target` allowance for arrow functions (since Pass 2
+    /// does not keep enclosing `FunctionBuilder`s in `self.functions`).
+    pub(in crate::engine::compiler) new_target_allowed: Option<bool>,
+}
 
 /// Tail member read eligible for promotion to method call, assignment,
 /// compound assignment, update, or `delete`.
@@ -55,6 +88,20 @@ pub(in crate::engine::compiler) struct FunctionParseContext {
     pub(in crate::engine::compiler) in_function_body: bool,
     pub(in crate::engine::compiler) free_iter_vars: Vec<IterVar>,
     pub(in crate::engine::compiler) free_ret_vars: Vec<RetVar>,
+    /// Virtual op counter inside the current block during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_op_len: usize,
+    /// Virtual block counter during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_block_count: u32,
+    /// Virtual constant counter during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_const_count: u32,
+    /// Last string constant created in `ParseMode::Summary` (for `inferred_name`).
+    pub(in crate::engine::compiler) summary_last_string: Option<(u32, JsString)>,
+    /// Last `HirConstant::Child` added in `ParseMode::Summary` (for `inferred_name`).
+    pub(in crate::engine::compiler) summary_last_child: Option<(u32, FunctionId)>,
+    /// Last `MakeClosure` emitted in `ParseMode::Summary` (for `inferred_name`).
+    pub(in crate::engine::compiler) summary_last_make_closure: Option<(VReg, FunctionId)>,
+    /// Index in `outline.summary_refs` of the most recent `UnresolvedIdent` in `Summary` mode.
+    pub(in crate::engine::compiler) summary_last_ident_ref_idx: Option<(BlockId, usize, usize)>,
 }
 
 impl FunctionParseContext {
@@ -72,6 +119,13 @@ impl FunctionParseContext {
             in_function_body: false,
             free_iter_vars: Vec::new(),
             free_ret_vars: Vec::new(),
+            summary_op_len: 0,
+            summary_block_count: 1,
+            summary_const_count: 0,
+            summary_last_string: None,
+            summary_last_child: None,
+            summary_last_make_closure: None,
+            summary_last_ident_ref_idx: None,
         }
     }
 }
@@ -256,6 +310,9 @@ pub(in crate::engine::compiler) struct Parser<'source> {
     pub(in crate::engine::compiler) in_mode: InMode,
     pub(in crate::engine::compiler) functions: Vec<FunctionBuilder>,
     pub(in crate::engine::compiler) module: Option<module::IrModule>,
+    pub(in crate::engine::compiler) in_module: bool,
+    pub(in crate::engine::compiler) parse_mode: ParseMode,
+    pub(in crate::engine::compiler) single_skip: Option<SingleFunctionSkipState>,
     pub(in crate::engine::compiler) module_declaration_export: ModuleDeclarationExport,
     pub(in crate::engine::compiler) module_declaration_export_target: Option<(FunctionId, ScopeId)>,
     pub(in crate::engine::compiler) anonymous_function_definition:

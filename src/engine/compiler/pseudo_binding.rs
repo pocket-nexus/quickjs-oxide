@@ -47,78 +47,86 @@ impl PseudoBinding {
 /// Prepend hidden pseudo-local initializations to the entry block of each
 /// function that lazily allocated them. Derived `this` stays in TDZ until
 /// `super()` initializes it.
+#[cfg(test)]
 pub(super) fn install_pseudo_binding_prologues(tree: &mut HirTree) -> Result<(), Error> {
     for slot in &mut tree.functions {
         let Some(function) = slot.as_deref_mut() else {
             continue;
         };
-        if function.pseudo_binding_prologues_installed {
-            return Err(Error::internal(
-                "pseudo-binding prologues were installed more than once",
-            ));
-        }
-        let mut prefix = Vec::new();
-        if let Some(local) = function.home_object_local {
-            let v = function.fresh_vreg();
-            prefix.push(HirInsn::new(v, None, HirOp::HomeObject));
-            prefix.push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::PutLocal {
-                    local,
-                    val: v,
-                    check: false,
-                },
-            ));
-        }
-        if let Some(local) = function.active_function_local {
-            let v = function.fresh_vreg();
-            prefix.push(HirInsn::new(v, None, HirOp::ActiveFunction));
-            prefix.push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::PutLocal {
-                    local,
-                    val: v,
-                    check: false,
-                },
-            ));
-        }
-        if let Some(local) = function.new_target_local {
-            let v = function.fresh_vreg();
-            prefix.push(HirInsn::new(v, None, HirOp::NewTarget));
-            prefix.push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::PutLocal {
-                    local,
-                    val: v,
-                    check: false,
-                },
-            ));
-        }
-        if let Some(local) = function
-            .this_local
-            .filter(|_| !function.derived_class_constructor)
-        {
-            let v = function.fresh_vreg();
-            prefix.push(HirInsn::new(v, None, HirOp::This));
-            prefix.push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::PutLocal {
-                    local,
-                    val: v,
-                    check: false,
-                },
-            ));
-        }
-        if !prefix.is_empty() {
-            let entry = &mut function.blocks[BlockId::ENTRY.index()].ops;
-            entry.splice(0..0, prefix);
-        }
-        function.pseudo_binding_prologues_installed = true;
+        install_pseudo_binding_prologues_single(function)?;
     }
+    Ok(())
+}
+
+pub(super) fn install_pseudo_binding_prologues_single(
+    function: &mut crate::engine::compiler::hir::HirFunction,
+) -> Result<(), Error> {
+    if function.pseudo_binding_prologues_installed {
+        return Err(Error::internal(
+            "pseudo-binding prologues were installed more than once",
+        ));
+    }
+    let mut prefix = Vec::new();
+    if let Some(local) = function.home_object_local {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::HomeObject));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if let Some(local) = function.active_function_local {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::ActiveFunction));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if let Some(local) = function.new_target_local {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::NewTarget));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if let Some(local) = function
+        .this_local
+        .filter(|_| !function.derived_class_constructor)
+    {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::This));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if !prefix.is_empty() {
+        let entry = &mut function.blocks[BlockId::ENTRY.index()].ops;
+        entry.splice(0..0, prefix);
+    }
+    function.pseudo_binding_prologues_installed = true;
     Ok(())
 }
 

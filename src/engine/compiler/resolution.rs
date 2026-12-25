@@ -5,7 +5,7 @@ use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::hir::{
     BlockId, ClosureKey, ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName,
     FunctionId, FunctionKind, HirConstant, HirFunction, HirInsn, HirOp, HirRegionKind,
-    HirTerminator, HirTree, IdentAccess, LocalInfo, RegionId, VReg, VRegRange,
+    HirTerminator, HirTree, IdentAccess, LocalInfo, RegionId, SummaryRef, VReg, VRegRange,
 };
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::model::bindings::{
@@ -14,8 +14,10 @@ use crate::engine::compiler::model::bindings::{
 };
 use crate::engine::compiler::model::scope::ScopeId;
 use crate::engine::compiler::names::{NameId, NameTable};
+#[cfg(test)]
+use crate::engine::compiler::pseudo_binding::install_pseudo_binding_prologues;
 use crate::engine::compiler::pseudo_binding::{
-    PseudoBinding, find_or_create_own_pseudo_binding, install_pseudo_binding_prologues,
+    PseudoBinding, find_or_create_own_pseudo_binding, install_pseudo_binding_prologues_single,
 };
 use crate::engine::value::{JsString, PrimitiveValue as Value};
 
@@ -75,6 +77,211 @@ fn function_resolution_order(tree: &HirTree) -> Result<Vec<FunctionId>, Error> {
     Ok(order)
 }
 
+/// Cross-function summary resolution on a Pass-1 outline [`HirTree`].
+///
+/// Seeds global & module declarations, resolves module exports, and runs
+/// child-first capture / pseudo-binding / private-name resolution purely over
+/// each function's compact `summary_refs` while retaining zero `HirBlock`s or
+/// `HirInsn`s. Clears `summary_refs` immediately after each function finishes.
+pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
+    seed_global_declarations(tree)?;
+    seed_module_bindings(tree)?;
+    module::resolve_module_exports(tree)?;
+
+    for function_id in function_resolution_order(tree)? {
+        let refs = {
+            let outline = tree
+                .func_mut(function_id)
+                .outline
+                .as_deref_mut()
+                .ok_or_else(|| Error::internal("outline resolution missing FunctionOutline"))?;
+            std::mem::take(&mut outline.summary_refs)
+        };
+        for item in refs {
+            match item {
+                SummaryRef::Ident {
+                    scope,
+                    name,
+                    span,
+                    access,
+                } => {
+                    let _ = resolve_identifier(
+                        tree,
+                        function_id,
+                        scope,
+                        name,
+                        span,
+                        access,
+                        VReg::NONE,
+                        VReg::NONE,
+                    )?;
+                }
+                SummaryRef::ImportMeta => {
+                    let _ = resolve_import_meta(tree, function_id)?;
+                }
+                SummaryRef::Private {
+                    scope,
+                    name,
+                    access,
+                } => {
+                    let _ = private_reference::resolve_private_field_operation(
+                        tree,
+                        function_id,
+                        scope,
+                        name,
+                        access,
+                        VReg::NONE,
+                        VReg::NONE,
+                    )?;
+                }
+            }
+        }
+    }
+
+    for slot in &mut tree.functions {
+        if let Some(func) = slot.as_deref_mut() {
+            let count = func.constants.len();
+            if let Some(outline) = func.outline.as_deref_mut() {
+                outline.resolution_constant_count = count;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve, hoist, expand scopes, fold constant branches, validate QuickJS
+/// logical stack depth, and verify ONE materialized [`HirFunction`] at a time
+/// using ancestor skeletons in `tree`.
+pub(super) fn resolve_single_function_hir(
+    tree: &mut HirTree,
+    func_id: FunctionId,
+    hir_fn: Box<HirFunction>,
+    parsed_module: Option<&module::IrModule>,
+    captured_locals: &[bool],
+) -> Result<Box<HirFunction>, Error> {
+    #[derive(Clone, Copy)]
+    enum UnresolvedSlot {
+        Ident {
+            block: BlockId,
+            insn: usize,
+            op_index: u32,
+        },
+        ImportMeta {
+            block: BlockId,
+            insn: usize,
+        },
+        Private {
+            block: BlockId,
+            insn: usize,
+            op_index: u32,
+        },
+    }
+
+    let mut unresolved = Vec::new();
+    for (bi, block) in hir_fn.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        for (ii, insn) in block.ops.iter().enumerate() {
+            match insn.op {
+                HirOp::UnresolvedIdent(op_index) => unresolved.push(UnresolvedSlot::Ident {
+                    block: bb,
+                    insn: ii,
+                    op_index,
+                }),
+                HirOp::ImportMeta { .. } => unresolved.push(UnresolvedSlot::ImportMeta {
+                    block: bb,
+                    insn: ii,
+                }),
+                HirOp::UnresolvedPrivate(op_index) => unresolved.push(UnresolvedSlot::Private {
+                    block: bb,
+                    insn: ii,
+                    op_index,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    let saved_skeleton = tree.functions[func_id].replace(hir_fn);
+    let resolve_res: Result<(), Error> = (|| {
+        for slot in unresolved {
+            match slot {
+                UnresolvedSlot::Ident {
+                    block,
+                    insn,
+                    op_index,
+                } => {
+                    let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
+                    let span = tree.func(func_id).cold.span(entry.span);
+                    let op = resolve_identifier(
+                        tree,
+                        func_id,
+                        entry.scope,
+                        entry.name,
+                        span,
+                        entry.access,
+                        entry.val,
+                        entry.env,
+                    )?;
+                    tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                }
+                UnresolvedSlot::ImportMeta { block, insn } => {
+                    let op = resolve_import_meta(tree, func_id)?;
+                    tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                }
+                UnresolvedSlot::Private {
+                    block,
+                    insn,
+                    op_index,
+                } => {
+                    let entry = tree.func(func_id).cold.unresolved_privates[op_index as usize];
+                    let op = private_reference::resolve_private_field_operation(
+                        tree,
+                        func_id,
+                        entry.scope,
+                        entry.name,
+                        entry.access,
+                        entry.obj,
+                        entry.val,
+                    )?;
+                    tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let mut hir_fn = match saved_skeleton {
+        Some(skel) => tree.functions[func_id]
+            .replace(skel)
+            .expect("materialized HIR present"),
+        None => tree.functions[func_id]
+            .take()
+            .expect("materialized HIR present"),
+    };
+    resolve_res?;
+
+    if func_id == 0 {
+        install_global_function_hoists_single(&mut hir_fn)?;
+    }
+    install_function_body_hoists_single(&mut hir_fn)?;
+    install_pseudo_binding_prologues_single(&mut hir_fn)?;
+    if func_id == 0
+        && let (Some(resolved_mod), Some(parsed_mod)) = (tree.module.as_ref(), parsed_module)
+    {
+        install_module_declaration_hoists_single(&mut hir_fn, resolved_mod, parsed_mod)?;
+    }
+    expand_scopes_and_build_local_info_single(&mut hir_fn, captured_locals)?;
+    fold_constant_branches(&mut hir_fn);
+    validate_compat_stack_limit(&mut hir_fn)?;
+    hir_fn.sync_live_counts();
+    #[cfg(test)]
+    if let Err(err) = crate::engine::compiler::hir::verify::verify_function(&hir_fn) {
+        return Err(Error::internal(format!("HIR verification failed: {err}")));
+    }
+    hir_fn.release_post_resolution_tables();
+    Ok(hir_fn)
+}
+
 /// Complete post-parse resolution on [`HirTree`]:
 /// 1. Seed global & module declarations and resolve module exports.
 /// 2. Resolve identifiers, `import.meta`, and private fields child-first.
@@ -83,6 +290,7 @@ fn function_resolution_order(tree: &HirTree) -> Result<Vec<FunctionId>, Error> {
 ///    `PrepareCatchScope`, and `LeaveScope` markers.
 /// 5. Fold constant branches and validate the QuickJS compatibility stack bound.
 /// 6. Release cold resolution side tables and verify HIR invariants in tests.
+#[cfg(test)]
 pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
     seed_global_declarations(tree)?;
     seed_module_bindings(tree)?;
@@ -338,9 +546,13 @@ fn seed_module_bindings(tree: &mut HirTree) -> Result<(), Error> {
 }
 
 /// Prepend hoisted Program function declarations to the root entry block.
+#[cfg(test)]
 fn install_global_function_hoists(tree: &mut HirTree) -> Result<(), Error> {
-    let declarations = tree
-        .func(0)
+    install_global_function_hoists_single(tree.func_mut(0))
+}
+
+fn install_global_function_hoists_single(root: &mut HirFunction) -> Result<(), Error> {
+    let declarations = root
         .global_declarations
         .iter()
         .filter_map(|d| d.function_constant.map(|c| (d.name, c)))
@@ -349,7 +561,6 @@ fn install_global_function_hoists(tree: &mut HirTree) -> Result<(), Error> {
         return Ok(());
     }
 
-    let root = tree.func_mut(0);
     let mut prefix = Vec::with_capacity(declarations.len().saturating_mul(2));
     for (name, constant) in declarations {
         let target = root
@@ -375,34 +586,46 @@ fn install_global_function_hoists(tree: &mut HirTree) -> Result<(), Error> {
 /// Dual-entry module guard: link-time passes truthy `this` to initialize var
 /// and function cells and return `undefined`; evaluation passes `undefined` and
 /// jumps straight to authored module code.
+#[cfg(test)]
 fn install_module_declaration_hoists(tree: &mut HirTree) -> Result<(), Error> {
-    let Some(module) = tree.module.as_ref() else {
+    let Some(module) = tree.module.take() else {
         return Ok(());
     };
+    let res = install_module_declaration_hoists_single(tree.func_mut(0), &module, &module);
+    tree.module = Some(module);
+    res
+}
+
+fn install_module_declaration_hoists_single(
+    root: &mut HirFunction,
+    resolved_module: &module::IrModule,
+    parsed_module: &module::IrModule,
+) -> Result<(), Error> {
     let mut initializers = Vec::new();
-    for binding_id in &module.declaration_order {
-        let binding = module.binding(*binding_id)?;
-        let declaration = binding.declaration.ok_or_else(|| {
+    for binding_id in &parsed_module.declaration_order {
+        let parsed_binding = parsed_module.binding(*binding_id)?;
+        let resolved_binding = resolved_module.binding(*binding_id)?;
+        let declaration = parsed_binding.declaration.ok_or_else(|| {
             Error::internal("module declaration order referenced an import-only binding")
         })?;
         let value = match declaration {
-            module::ModuleDeclarationOrigin::Var if binding.import.is_none() => Some(None),
+            module::ModuleDeclarationOrigin::Var if parsed_binding.import.is_none() => Some(None),
             module::ModuleDeclarationOrigin::Function {
                 constant,
                 inferred_name,
+                ..
             } => Some(Some((constant, inferred_name))),
             module::ModuleDeclarationOrigin::Var
             | module::ModuleDeclarationOrigin::Lexical { .. } => None,
         };
         if let Some(value) = value {
-            let slot = binding
+            let slot = resolved_binding
                 .closure_index
                 .ok_or_else(|| Error::internal("module initializer closure was not seeded"))?;
             initializers.push((slot, value));
         }
     }
 
-    let root = tree.func_mut(0);
     let entry_region = root.blocks[BlockId::ENTRY.index()].region;
     let body_bb = root.alloc_block(entry_region);
     let link_bb = root.alloc_block(RegionId::NONE);
@@ -479,144 +702,147 @@ fn install_module_declaration_hoists(tree: &mut HirTree) -> Result<(), Error> {
 
 /// Install `arguments`, simple `...rest`, and hoisted body function
 /// declarations for non-script/non-module functions.
+#[cfg(test)]
 fn install_function_body_hoists(tree: &mut HirTree) -> Result<(), Error> {
     for function_id in 0..tree.functions.len() {
-        let kind = tree.func(function_id).kind;
-        if matches!(kind, FunctionKind::Script | FunctionKind::Module) {
-            continue;
-        }
-        let hoists = ordered_hoisted_functions(tree.func(function_id))?;
-        let function = tree.func_mut(function_id);
-        let arguments_local = function.arguments_local;
-        let has_parameter_environment = function.parameter_scope.is_some();
-        let has_pattern_parameters = function.pattern_parameter_initialization;
-        let class_constructor = function.class_constructor;
-        let derived_class_constructor = function.derived_class_constructor;
-        let simple_rest = function
-            .rest_parameter
-            .filter(|_| !has_parameter_environment && !has_pattern_parameters);
-        let guarded_rest = simple_rest.filter(|_| class_constructor);
+        install_function_body_hoists_single(tree.func_mut(function_id))?;
+    }
+    Ok(())
+}
 
-        let mut prefix = Vec::new();
-        if let Some(local) = arguments_local {
-            let mapped = !function.strict && function.has_simple_parameter_list;
-            let v = function.fresh_vreg();
-            prefix.push(HirInsn::new(v, None, HirOp::Arguments { mapped }));
-            prefix.push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::PutLocal {
+fn install_function_body_hoists_single(function: &mut HirFunction) -> Result<(), Error> {
+    let kind = function.kind;
+    if matches!(kind, FunctionKind::Script | FunctionKind::Module) {
+        return Ok(());
+    }
+    let hoists = ordered_hoisted_functions(function)?;
+    let arguments_local = function.arguments_local;
+    let has_parameter_environment = function.parameter_scope.is_some();
+    let has_pattern_parameters = function.pattern_parameter_initialization;
+    let class_constructor = function.class_constructor;
+    let derived_class_constructor = function.derived_class_constructor;
+    let simple_rest = function
+        .rest_parameter
+        .filter(|_| !has_parameter_environment && !has_pattern_parameters);
+    let guarded_rest = simple_rest.filter(|_| class_constructor);
+
+    let mut prefix = Vec::new();
+    if let Some(local) = arguments_local {
+        let mapped = !function.strict && function.has_simple_parameter_list;
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::Arguments { mapped }));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if let Some(rest) = simple_rest.filter(|_| !class_constructor) {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::Rest(rest)));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutArg { arg: rest, val: v },
+        ));
+    }
+
+    if !hoists.is_empty() {
+        let mut body_hoists = Vec::with_capacity(hoists.len().saturating_mul(2));
+        for hoist in hoists {
+            let (storage, kind) = {
+                let binding = &function.bindings[hoist.binding.0];
+                (binding.storage, binding.kind)
+            };
+            let val = function.fresh_vreg();
+            body_hoists.push(HirInsn::new(val, None, HirOp::MakeClosure(hoist.constant)));
+            let write = match (storage, kind) {
+                (BindingStorage::Argument(arg), _) => HirOp::PutArg { arg, val },
+                (
+                    BindingStorage::Local(_),
+                    BindingKind::PrivateField { .. }
+                    | BindingKind::PrivateMethod { .. }
+                    | BindingKind::PrivateGetter { .. }
+                    | BindingKind::PrivateSetter { .. }
+                    | BindingKind::PrivateGetterSetter { .. },
+                ) => {
+                    return Err(Error::internal(
+                        "private binding reached function hoist lowering",
+                    ));
+                }
+                (BindingStorage::Local(local), BindingKind::Lexical { .. }) => HirOp::PutLocal {
                     local,
-                    val: v,
+                    val,
+                    check: true,
+                },
+                (BindingStorage::Local(local), _) => HirOp::PutLocal {
+                    local,
+                    val,
                     check: false,
                 },
-            ));
-        }
-        if let Some(rest) = simple_rest.filter(|_| !class_constructor) {
-            let v = function.fresh_vreg();
-            prefix.push(HirInsn::new(v, None, HirOp::Rest(rest)));
-            prefix.push(HirInsn::new(
-                VReg::NONE,
-                None,
-                HirOp::PutArg { arg: rest, val: v },
-            ));
-        }
-
-        if !hoists.is_empty() {
-            let mut body_hoists = Vec::with_capacity(hoists.len().saturating_mul(2));
-            for hoist in hoists {
-                let (storage, kind) = {
-                    let binding = &function.bindings[hoist.binding.0];
-                    (binding.storage, binding.kind)
-                };
-                let val = function.fresh_vreg();
-                body_hoists.push(HirInsn::new(val, None, HirOp::MakeClosure(hoist.constant)));
-                let write = match (storage, kind) {
-                    (BindingStorage::Argument(arg), _) => HirOp::PutArg { arg, val },
-                    (
-                        BindingStorage::Local(_),
-                        BindingKind::PrivateField { .. }
-                        | BindingKind::PrivateMethod { .. }
-                        | BindingKind::PrivateGetter { .. }
-                        | BindingKind::PrivateSetter { .. }
-                        | BindingKind::PrivateGetterSetter { .. },
-                    ) => {
-                        return Err(Error::internal(
-                            "private binding reached function hoist lowering",
-                        ));
-                    }
-                    (BindingStorage::Local(local), BindingKind::Lexical { .. }) => {
-                        HirOp::PutLocal {
-                            local,
-                            val,
-                            check: true,
-                        }
-                    }
-                    (BindingStorage::Local(local), _) => HirOp::PutLocal {
-                        local,
-                        val,
-                        check: false,
-                    },
-                    (BindingStorage::Global | BindingStorage::Module(_), _) => {
-                        return Err(Error::internal(
-                            "ordinary function hoist targeted non-frame storage",
-                        ));
-                    }
-                };
-                body_hoists.push(HirInsn::new(VReg::NONE, None, write));
-            }
-            let body_scope = function.body_scope;
-            let (bb_idx, pos) = function
-                .blocks
-                .iter()
-                .enumerate()
-                .find_map(|(bi, b)| {
-                    b.ops
-                        .iter()
-                        .position(|insn| insn.op == HirOp::EnterScope(body_scope))
-                        .map(|p| (bi, p + 1))
-                })
-                .ok_or_else(|| Error::internal("function body has no scope entry"))?;
-            function.blocks[bb_idx].ops.splice(pos..pos, body_hoists);
-        }
-
-        if !prefix.is_empty() {
-            function.blocks[BlockId::ENTRY.index()]
-                .ops
-                .splice(0..0, prefix);
-        }
-
-        if let Some(rest) = guarded_rest {
-            let (bb_idx, guard) = function
-                .blocks
-                .iter()
-                .enumerate()
-                .find_map(|(bi, b)| {
-                    b.ops
-                        .iter()
-                        .position(|insn| insn.op == HirOp::CheckCtor)
-                        .map(|p| (bi, p))
-                })
-                .ok_or_else(|| Error::internal("class rest constructor lost its call guard"))?;
-            // Base constructors emit CheckCtor, This, ActiveFunction, InitFields (4 ops).
-            // Derived constructors emit CheckCtor (1 op).
-            let after_guard = if derived_class_constructor {
-                guard + 1
-            } else {
-                guard + 4
+                (BindingStorage::Global | BindingStorage::Module(_), _) => {
+                    return Err(Error::internal(
+                        "ordinary function hoist targeted non-frame storage",
+                    ));
+                }
             };
-            let v = function.fresh_vreg();
-            let rest_ops = [
-                HirInsn::new(v, None, HirOp::Rest(rest)),
-                HirInsn::new(VReg::NONE, None, HirOp::PutArg { arg: rest, val: v }),
-            ];
-            function.blocks[bb_idx]
-                .ops
-                .splice(after_guard..after_guard, rest_ops);
+            body_hoists.push(HirInsn::new(VReg::NONE, None, write));
         }
-
-        function.function_hoists_installed = true;
+        let body_scope = function.body_scope;
+        let (bb_idx, pos) = function
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.ops
+                    .iter()
+                    .position(|insn| insn.op == HirOp::EnterScope(body_scope))
+                    .map(|p| (bi, p + 1))
+            })
+            .ok_or_else(|| Error::internal("function body has no scope entry"))?;
+        function.blocks[bb_idx].ops.splice(pos..pos, body_hoists);
     }
+
+    if !prefix.is_empty() {
+        function.blocks[BlockId::ENTRY.index()]
+            .ops
+            .splice(0..0, prefix);
+    }
+
+    if let Some(rest) = guarded_rest {
+        let (bb_idx, guard) = function
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.ops
+                    .iter()
+                    .position(|insn| insn.op == HirOp::CheckCtor)
+                    .map(|p| (bi, p))
+            })
+            .ok_or_else(|| Error::internal("class rest constructor lost its call guard"))?;
+        // Base constructors emit CheckCtor, This, ActiveFunction, InitFields (4 ops).
+        // Derived constructors emit CheckCtor (1 op).
+        let after_guard = if derived_class_constructor {
+            guard + 1
+        } else {
+            guard + 4
+        };
+        let v = function.fresh_vreg();
+        let rest_ops = [
+            HirInsn::new(v, None, HirOp::Rest(rest)),
+            HirInsn::new(VReg::NONE, None, HirOp::PutArg { arg: rest, val: v }),
+        ];
+        function.blocks[bb_idx]
+            .ops
+            .splice(after_guard..after_guard, rest_ops);
+    }
+
+    function.function_hoists_installed = true;
     Ok(())
 }
 
@@ -656,6 +882,7 @@ struct ScopeLifecycle {
 /// Compute captured locals across the tree, build per-local `LocalInfo`, and
 /// expand `EnterScope`, `PrepareCatchScope`, and `LeaveScope` markers in every
 /// function.
+#[cfg(test)]
 fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
     let mut captured_locals = tree
         .functions
@@ -685,168 +912,173 @@ fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
     }
 
     for (function_id, captured) in captured_locals.iter().enumerate() {
-        let function = tree.func_mut(function_id);
+        expand_scopes_and_build_local_info_single(tree.func_mut(function_id), captured)?;
+    }
+    Ok(())
+}
 
-        // Build compact `LocalInfo` table for the backend.
-        let mut local_info = vec![
-            LocalInfo {
-                name: None,
-                is_lexical: false,
-                is_parameter_initializer: false,
-                kind: ClosureVariableKind::Normal,
-            };
-            function.locals.len()
-        ];
-        for binding in &function.bindings {
-            let BindingStorage::Local(index) = binding.storage else {
-                continue;
-            };
-            let info = local_info
-                .get_mut(usize::from(index))
-                .ok_or_else(|| Error::internal("local binding info is out of bounds"))?;
-            let storage_scope = function
-                .scopes
-                .get(binding.storage_scope.index())
-                .ok_or_else(|| Error::internal("local binding scope is out of bounds"))?;
-            let is_parameter_initializer = storage_scope.is_parameter_initializer
-                && storage_scope.kind
-                    != crate::engine::compiler::model::scope::ScopeKind::Parameter;
-            let (is_lexical, kind) = match binding.kind {
-                BindingKind::Lexical { .. } => (true, ClosureVariableKind::Normal),
-                BindingKind::Normal | BindingKind::FunctionName { .. } => {
-                    (false, ClosureVariableKind::Normal)
-                }
-                BindingKind::PrivateField { .. } => (true, ClosureVariableKind::PrivateField),
-                BindingKind::PrivateMethod { .. } => (true, ClosureVariableKind::PrivateMethod),
-                BindingKind::PrivateGetter { .. } => (true, ClosureVariableKind::PrivateGetter),
-                BindingKind::PrivateSetter { .. } => (true, ClosureVariableKind::PrivateSetter),
-                BindingKind::PrivateGetterSetter { .. } => {
-                    (true, ClosureVariableKind::PrivateGetterSetter)
-                }
-            };
-            *info = LocalInfo {
-                name: Some(binding.name),
-                is_lexical,
-                is_parameter_initializer,
-                kind,
-            };
-        }
-        function.local_info = local_info;
-
-        // Build per-scope enter/leave lifecycles.
-        let mut scoped_constants = vec![None; function.bindings.len()];
-        for scoped in &function.scoped_functions {
-            let slot = scoped_constants
-                .get_mut(scoped.binding.0)
-                .ok_or_else(|| Error::internal("scoped function binding is out of bounds"))?;
-            if slot.replace(scoped.constant).is_some() {
-                return Err(Error::internal(
-                    "scoped function binding has more than one child record",
-                ));
-            }
-        }
-        let lifecycles = function
+fn expand_scopes_and_build_local_info_single(
+    function: &mut HirFunction,
+    captured: &[bool],
+) -> Result<(), Error> {
+    // Build compact `LocalInfo` table for the backend.
+    let mut local_info = vec![
+        LocalInfo {
+            name: None,
+            is_lexical: false,
+            is_parameter_initializer: false,
+            kind: ClosureVariableKind::Normal,
+        };
+        function.locals.len()
+    ];
+    for binding in &function.bindings {
+        let BindingStorage::Local(index) = binding.storage else {
+            continue;
+        };
+        let info = local_info
+            .get_mut(usize::from(index))
+            .ok_or_else(|| Error::internal("local binding info is out of bounds"))?;
+        let storage_scope = function
             .scopes
-            .iter()
-            .map(|scope| {
-                let mut lc = ScopeLifecycle::default();
-                for &binding_id in scope.bindings.iter().rev() {
-                    let binding = function
-                        .bindings
-                        .get(binding_id.0)
-                        .ok_or_else(|| Error::internal("scope binding is out of bounds"))?;
-                    let is_lexical = matches!(
-                        binding.kind,
-                        BindingKind::Lexical { .. }
-                            | BindingKind::PrivateField { .. }
-                            | BindingKind::PrivateMethod { .. }
-                            | BindingKind::PrivateGetter { .. }
-                            | BindingKind::PrivateSetter { .. }
-                            | BindingKind::PrivateGetterSetter { .. }
-                    );
-                    if !is_lexical {
-                        continue;
-                    }
-                    let BindingStorage::Local(index) = binding.storage else {
-                        continue;
-                    };
-                    if let Some(constant) = scoped_constants[binding_id.0] {
-                        lc.function_entries.push((constant, index));
-                    } else {
-                        lc.tdz_locals.push(index);
-                    }
-                    if captured[usize::from(index)] {
-                        lc.close_locals.push(index);
-                    }
-                }
-                Ok(lc)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .get(binding.storage_scope.index())
+            .ok_or_else(|| Error::internal("local binding scope is out of bounds"))?;
+        let is_parameter_initializer = storage_scope.is_parameter_initializer
+            && storage_scope.kind != crate::engine::compiler::model::scope::ScopeKind::Parameter;
+        let (is_lexical, kind) = match binding.kind {
+            BindingKind::Lexical { .. } => (true, ClosureVariableKind::Normal),
+            BindingKind::Normal | BindingKind::FunctionName { .. } => {
+                (false, ClosureVariableKind::Normal)
+            }
+            BindingKind::PrivateField { .. } => (true, ClosureVariableKind::PrivateField),
+            BindingKind::PrivateMethod { .. } => (true, ClosureVariableKind::PrivateMethod),
+            BindingKind::PrivateGetter { .. } => (true, ClosureVariableKind::PrivateGetter),
+            BindingKind::PrivateSetter { .. } => (true, ClosureVariableKind::PrivateSetter),
+            BindingKind::PrivateGetterSetter { .. } => {
+                (true, ClosureVariableKind::PrivateGetterSetter)
+            }
+        };
+        *info = LocalInfo {
+            name: Some(binding.name),
+            is_lexical,
+            is_parameter_initializer,
+            kind,
+        };
+    }
+    function.local_info = local_info;
 
-        // Expand scope markers in every block.
-        for bi in 0..function.blocks.len() {
-            let has_marker = function.blocks[bi].ops.iter().any(|insn| {
-                matches!(
-                    insn.op,
-                    HirOp::EnterScope(_) | HirOp::PrepareCatchScope(_) | HirOp::LeaveScope(_)
-                )
-            });
-            if !has_marker {
-                continue;
-            }
-            let old_ops = std::mem::take(&mut function.blocks[bi].ops);
-            let mut new_ops = Vec::with_capacity(old_ops.len());
-            for insn in old_ops {
-                match insn.op {
-                    HirOp::EnterScope(scope) => {
-                        let lc = lifecycles
-                            .get(scope.index())
-                            .ok_or_else(|| Error::internal("scope entry is out of bounds"))?;
-                        for &local in &lc.tdz_locals {
-                            new_ops.push(HirInsn::new(VReg::NONE, None, HirOp::ClearLocal(local)));
-                        }
-                        for &(constant, local) in &lc.function_entries {
-                            let val = function.fresh_vreg();
-                            new_ops.push(HirInsn::new(val, None, HirOp::MakeClosure(constant)));
-                            new_ops.push(HirInsn::new(
-                                VReg::NONE,
-                                None,
-                                HirOp::InitLocal { local, val },
-                            ));
-                        }
-                    }
-                    HirOp::PrepareCatchScope(scope) => {
-                        let lc = lifecycles.get(scope.index()).ok_or_else(|| {
-                            Error::internal("catch scope preparation is out of bounds")
-                        })?;
-                        if !lc.function_entries.is_empty() {
-                            return Err(Error::internal(
-                                "catch parameter scope contains a function entry",
-                            ));
-                        }
-                        for &local in &lc.tdz_locals {
-                            let val = function.fresh_vreg();
-                            new_ops.push(HirInsn::new(val, None, HirOp::Undefined));
-                            new_ops.push(HirInsn::new(
-                                VReg::NONE,
-                                None,
-                                HirOp::InitLocal { local, val },
-                            ));
-                        }
-                    }
-                    HirOp::LeaveScope(scope) => {
-                        let lc = lifecycles
-                            .get(scope.index())
-                            .ok_or_else(|| Error::internal("scope exit is out of bounds"))?;
-                        for &local in &lc.close_locals {
-                            new_ops.push(HirInsn::new(VReg::NONE, None, HirOp::CloseLocal(local)));
-                        }
-                    }
-                    _ => new_ops.push(insn),
+    // Build per-scope enter/leave lifecycles.
+    let mut scoped_constants = vec![None; function.bindings.len()];
+    for scoped in &function.scoped_functions {
+        let slot = scoped_constants
+            .get_mut(scoped.binding.0)
+            .ok_or_else(|| Error::internal("scoped function binding is out of bounds"))?;
+        if slot.replace(scoped.constant).is_some() {
+            return Err(Error::internal(
+                "scoped function binding has more than one child record",
+            ));
+        }
+    }
+    let lifecycles = function
+        .scopes
+        .iter()
+        .map(|scope| {
+            let mut lc = ScopeLifecycle::default();
+            for &binding_id in scope.bindings.iter().rev() {
+                let binding = function
+                    .bindings
+                    .get(binding_id.0)
+                    .ok_or_else(|| Error::internal("scope binding is out of bounds"))?;
+                let is_lexical = matches!(
+                    binding.kind,
+                    BindingKind::Lexical { .. }
+                        | BindingKind::PrivateField { .. }
+                        | BindingKind::PrivateMethod { .. }
+                        | BindingKind::PrivateGetter { .. }
+                        | BindingKind::PrivateSetter { .. }
+                        | BindingKind::PrivateGetterSetter { .. }
+                );
+                if !is_lexical {
+                    continue;
+                }
+                let BindingStorage::Local(index) = binding.storage else {
+                    continue;
+                };
+                if let Some(constant) = scoped_constants[binding_id.0] {
+                    lc.function_entries.push((constant, index));
+                } else {
+                    lc.tdz_locals.push(index);
+                }
+                if captured[usize::from(index)] {
+                    lc.close_locals.push(index);
                 }
             }
-            function.blocks[bi].ops = new_ops;
+            Ok(lc)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    // Expand scope markers in every block.
+    for bi in 0..function.blocks.len() {
+        let has_marker = function.blocks[bi].ops.iter().any(|insn| {
+            matches!(
+                insn.op,
+                HirOp::EnterScope(_) | HirOp::PrepareCatchScope(_) | HirOp::LeaveScope(_)
+            )
+        });
+        if !has_marker {
+            continue;
         }
+        let old_ops = std::mem::take(&mut function.blocks[bi].ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        for insn in old_ops {
+            match insn.op {
+                HirOp::EnterScope(scope) => {
+                    let lc = lifecycles
+                        .get(scope.index())
+                        .ok_or_else(|| Error::internal("scope entry is out of bounds"))?;
+                    for &local in &lc.tdz_locals {
+                        new_ops.push(HirInsn::new(VReg::NONE, None, HirOp::ClearLocal(local)));
+                    }
+                    for &(constant, local) in &lc.function_entries {
+                        let val = function.fresh_vreg();
+                        new_ops.push(HirInsn::new(val, None, HirOp::MakeClosure(constant)));
+                        new_ops.push(HirInsn::new(
+                            VReg::NONE,
+                            None,
+                            HirOp::InitLocal { local, val },
+                        ));
+                    }
+                }
+                HirOp::PrepareCatchScope(scope) => {
+                    let lc = lifecycles.get(scope.index()).ok_or_else(|| {
+                        Error::internal("catch scope preparation is out of bounds")
+                    })?;
+                    if !lc.function_entries.is_empty() {
+                        return Err(Error::internal(
+                            "catch parameter scope contains a function entry",
+                        ));
+                    }
+                    for &local in &lc.tdz_locals {
+                        let val = function.fresh_vreg();
+                        new_ops.push(HirInsn::new(val, None, HirOp::Undefined));
+                        new_ops.push(HirInsn::new(
+                            VReg::NONE,
+                            None,
+                            HirOp::InitLocal { local, val },
+                        ));
+                    }
+                }
+                HirOp::LeaveScope(scope) => {
+                    let lc = lifecycles
+                        .get(scope.index())
+                        .ok_or_else(|| Error::internal("scope exit is out of bounds"))?;
+                    for &local in &lc.close_locals {
+                        new_ops.push(HirInsn::new(VReg::NONE, None, HirOp::CloseLocal(local)));
+                    }
+                }
+                _ => new_ops.push(insn),
+            }
+        }
+        function.blocks[bi].ops = new_ops;
     }
     Ok(())
 }

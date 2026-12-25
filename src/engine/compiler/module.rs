@@ -8,6 +8,7 @@
 use crate::engine::api::error::Error;
 use crate::engine::api::error::ErrorKind;
 use crate::engine::api::error::NativeErrorMessage;
+use crate::engine::compiler::hir::FunctionId;
 use crate::engine::compiler::hir::FunctionKind;
 use crate::engine::compiler::hir::HirConstant;
 use crate::engine::compiler::hir::HirOp;
@@ -111,6 +112,7 @@ pub enum ModuleLinkInitializerValue {
     Undefined,
     Function {
         constant: u32,
+        child: FunctionId,
         inferred_name: Option<u32>,
     },
 }
@@ -188,6 +190,7 @@ pub(super) enum ModuleDeclarationOrigin {
     },
     Function {
         constant: u32,
+        child: FunctionId,
         inferred_name: Option<u32>,
     },
 }
@@ -859,11 +862,13 @@ impl<'source> Parser<'source> {
                 matches!(declaration, ModuleDeclarationOrigin::Function { .. });
             if let ModuleDeclarationOrigin::Function {
                 constant,
+                child,
                 inferred_name,
             } = declaration
             {
                 module.binding_mut(id)?.declaration = Some(ModuleDeclarationOrigin::Function {
                     constant,
+                    child,
                     inferred_name,
                 });
             } else if first_declaration {
@@ -1027,6 +1032,12 @@ impl<'source> Parser<'source> {
             ));
         }
         let inferred_name = if source_name.is_none() {
+            if self.is_summary() {
+                self.record_child_inferred_name(
+                    parsed.child,
+                    Some(JsString::from_static("default")),
+                );
+            }
             let name = self.add_constant(HirConstant::Primitive(Value::String(
                 JsString::from_static("default"),
             )))?;
@@ -1044,6 +1055,7 @@ impl<'source> Parser<'source> {
             name,
             ModuleDeclarationOrigin::Function {
                 constant: parsed.constant,
+                child: parsed.child,
                 inferred_name,
             },
         )?;
@@ -1162,9 +1174,11 @@ pub(super) fn finish_module_tables(
             }
             ModuleDeclarationOrigin::Function {
                 constant,
+                child,
                 inferred_name,
             } => Some(ModuleLinkInitializerValue::Function {
                 constant,
+                child,
                 inferred_name,
             }),
             ModuleDeclarationOrigin::Var | ModuleDeclarationOrigin::Lexical { .. } => None,

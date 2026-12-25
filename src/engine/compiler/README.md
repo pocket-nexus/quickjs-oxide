@@ -5,36 +5,44 @@ Scripts, ES modules, `eval`, the `Function` constructor, and `qjsc` (`.oxc` and
 `--rust` static images) all follow the same pipeline:
 
 ```text
-source -> lexer -> parser -> HirTree (Register HIR) -> resolution -> backend -> oxide_core::CodeUnit
+source -> lexer -> Pass 1 outline & capture summary (zero HIR blocks)
+       -> Pass 2 per-function HIR -> resolution -> backend -> oxide_core::CodeUnit (immediate drop)
 ```
 
 There is no legacy stack-IR representation or stack-to-HIR conversion path.
 Changes to syntax, declaration/scoping rules, or early errors start in
-`parser/` and `resolution.rs`; changes to Register HIR structure or on-demand
-SSA live in [`hir/`](hir/mod.rs); changes to pre-lowering optimizations,
-register allocation, or emitted VM bytecode live in [`backend/`](backend/mod.rs).
+`parser/` and `resolution.rs`; changes to Register HIR structure, outlines, or
+on-demand SSA live in [`hir/`](hir/mod.rs); changes to pre-lowering
+optimizations, register allocation, or emitted VM bytecode live in
+[`backend/`](backend/mod.rs).
 
 ## Pipeline overview
 
-- `lexer/` and `parser/`: tokenize and parse ECMAScript directly into
-  `HirFunction` basic blocks (`HirBlock`, `HirInsn`, `HirTerminator`,
-  `HirRegion`), using only a parser-private expression stack to connect nested
-  subexpressions. Computed values are single-assignment virtual registers
-  (`VReg`); writable bindings (`local`, `arg`, `capture`, `global`, `private`,
-  `IterVar`, `RetVar`) retain explicit identities.
-- `resolution.rs`: resolves identifiers and private names across the `HirTree`,
-  installs global/function/module hoists and pseudo-binding prologues, expands
-  scopes into per-local `LocalInfo`, checks QuickJS-compatible stack-depth
-  limits, folds constant branches, and releases parse/resolution-only tables
-  (`HirFunction::release_post_resolution_tables`) before backend lowering.
-- `hir/`: defines the Register HIR types (`op.rs`, `mod.rs`), an on-demand
-  dominance/SSA construction and cross-block constant propagation module
-  (`ssa.rs`, currently exercised by tests and reserved for future optimizer /
-  JIT / AOT passes), and a structural + SSA dominance verifier (`verify.rs`,
-  invoked under `#[cfg(test)]`).
-- `backend/`: lowers each `HirFunction` child-first directly into
-  `oxide_core::CodeUnit` and drops each `HirFunction` immediately via
-  `HirTree::take_func` once its `CodeUnit` is published.
+- `lexer/` and `parser/` (Pass 1, `ParseMode::Summary`): tokenize and parse the
+  entire ECMAScript source once to validate syntax and early errors in QuickJS
+  order, build scopes, bindings, module tables, and compact per-function
+  [`FunctionOutline`](hir/outline.rs) checkpoints without retaining `HirBlock`,
+  `HirInsn`, `arg_pool`, `HirRegion`, cold tables, or literal constants.
+- `resolution.rs` (cross-function summary pass): seeds global/module
+  declarations, resolves module exports, and runs child-first capture,
+  pseudo-binding, and private-name resolution over compact `SummaryRef`s, then
+  immediately releases `summary_refs`.
+- `parser/` + `resolution.rs` + `backend/` (Pass 2, `ParseMode::SingleFunction`):
+  walks functions child-first, materializing ONLY one full `HirFunction` at a
+  time by seeking to its `LexerCheckpoint` and skipping direct children in O(1),
+  resolving its identifiers/hoists/scopes, folding constant branches, checking
+  QuickJS-compatible stack-depth limits (`MAX_BYTECODE_STACK`, including outer
+  live values held across nested expressions), verifying HIR under
+  `#[cfg(test)]`, lowering directly to `oxide_core::CodeUnit`, and immediately
+  dropping that `HirFunction` before moving to the next function. Peak
+  simultaneous live full `HirFunction`s is 1 for all ordinary functions
+  (independent of sibling count).
+- `hir/`: defines the Register HIR types (`op.rs`, `mod.rs`), streaming
+  outlines and lifecycle tracking (`outline.rs`), an on-demand dominance/SSA
+  construction and cross-block constant propagation module (`ssa.rs`, currently
+  exercised by tests and reserved for future optimizer / JIT / AOT passes), and
+  a structural + SSA dominance verifier (`verify.rs`, invoked under
+  `#[cfg(test)]`).
 
 ## Backend lowering
 

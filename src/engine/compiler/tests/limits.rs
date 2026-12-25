@@ -180,3 +180,103 @@ fn quickjs_closure_slot_limit_is_65534_and_uses_internal_error() {
     assert_eq!(error.kind(), ErrorKind::JsInternal);
     assert_eq!(error.message(), "too many closure variables");
 }
+
+#[test]
+fn quickjs_outer_live_values_count_toward_bytecode_stack_limit() {
+    let template = |n: usize| format!("`{}`", "${0}".repeat(n));
+    let assert_boundary = |make_source: &dyn Fn(usize) -> String, max_ok: usize| {
+        let ok_source = make_source(max_ok);
+        let tree = compile_script_for_test(&ok_source)
+            .unwrap_or_else(|e| panic!("expected ok at n={max_ok}: {e:?}"));
+        assert_eq!(
+            tree.func(1).max_compat_stack,
+            MAX_BYTECODE_STACK as u16,
+            "expected exact peak at n={max_ok}"
+        );
+        let (_, context) = test_context();
+        context
+            .compile(&ok_source)
+            .unwrap_or_else(|e| panic!("public compile failed at n={max_ok}: {e:?}"));
+
+        let overflow_source = make_source(max_ok + 1);
+        let error = compile_script_for_test(&overflow_source)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::JsInternal);
+        assert_eq!(error.message(), "stack overflow");
+        let (runtime, context) = test_context();
+        let Err(RuntimeError::Exception(Value::Object(exc))) = context.compile(&overflow_source)
+        else {
+            panic!(
+                "public compile must materialize InternalError at n={}",
+                max_ok + 1
+            );
+        };
+        let name = runtime.intern_property_key("name").unwrap();
+        let message = runtime.intern_property_key("message").unwrap();
+        assert_eq!(
+            context.get_property(&exc, &name).unwrap(),
+            Value::String(JsString::from_static("InternalError"))
+        );
+        assert_eq!(
+            context.get_property(&exc, &message).unwrap(),
+            Value::String(JsString::from_static("stack overflow"))
+        );
+    };
+
+    // f(0, T): callee (1) + arg0 (1) + template (2 + n) = n + 4
+    assert_boundary(
+        &|n| format!("function test(f) {{ return f(0, {}); }}", template(n)),
+        MAX_BYTECODE_STACK - 4,
+    );
+    // o.m(0, T): recv (1) + callee (1) + arg0 (1) + template (2 + n) = n + 5
+    assert_boundary(
+        &|n| format!("function test(o) {{ return o.m(0, {}); }}", template(n)),
+        MAX_BYTECODE_STACK - 5,
+    );
+    // new F(0, T): callee (1) + new.target (1) + arg0 (1) + template (2 + n) = n + 5
+    assert_boundary(
+        &|n| format!("function test(F) {{ return new F(0, {}); }}", template(n)),
+        MAX_BYTECODE_STACK - 5,
+    );
+    // [0, 1, T]: elem0 (1) + elem1 (1) + template (2 + n) = n + 4
+    assert_boundary(
+        &|n| format!("function test() {{ return [0, 1, {}]; }}", template(n)),
+        MAX_BYTECODE_STACK - 4,
+    );
+    // f(0, g(0, T)): outer (2) + inner (2) + template (2 + n) = n + 6
+    assert_boundary(
+        &|n| {
+            format!(
+                "function test(f, g) {{ return f(0, g(0, {})); }}",
+                template(n)
+            )
+        },
+        MAX_BYTECODE_STACK - 6,
+    );
+    // o[T]: obj (1) + template (2 + n) = n + 3
+    assert_boundary(
+        &|n| format!("function test(o) {{ return o[{}]; }}", template(n)),
+        MAX_BYTECODE_STACK - 3,
+    );
+    // { [0]: T }: obj (1) + key (1) + template (2 + n) = n + 4
+    assert_boundary(
+        &|n| format!("function test() {{ return {{ [0]: {} }}; }}", template(n)),
+        MAX_BYTECODE_STACK - 4,
+    );
+
+    // Unreachable nested overflow must still be ignored (matches QuickJS reachability).
+    let overflow_t = template(MAX_BYTECODE_STACK - 3);
+    let unreachable = format!("function test(f) {{ return 1; f(0, {overflow_t}); }}");
+    compile_script_for_test(&unreachable).unwrap();
+    let (_, context) = test_context();
+    context.compile(&unreachable).unwrap();
+
+    // Subsequent syntax error must still win over deferred stack-limit validation.
+    let trailing_syntax = format!("function test(f) {{ return f(0, {overflow_t}); }} function (");
+    let error = compile_script_for_test(&trailing_syntax)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Syntax);
+    assert_eq!(error.message(), "function name expected");
+}

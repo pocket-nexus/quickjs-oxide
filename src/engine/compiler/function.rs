@@ -3,8 +3,9 @@ use crate::engine::compiler::parser::diagnostics::source_offset;
 
 use crate::engine::api::error::Error;
 use crate::engine::compiler::hir::{
-    BlockId, DefineMethodKind, ExecutionKind, FunctionHirOptions, FunctionId, FunctionKind,
-    FunctionSourceInfo, HirConstant, HirInsn, HirOp, ParentLink, SuperCapabilities, VReg,
+    BlockId, DefineMethodKind, ExecutionKind, FunctionBodyKind, FunctionHirOptions, FunctionId,
+    FunctionKind, FunctionSourceInfo, HirConstant, HirInsn, HirOp, ParentLink, SuperCapabilities,
+    VReg,
 };
 use crate::engine::compiler::lexer::Identifier;
 use crate::engine::compiler::lexer::LexContext;
@@ -32,12 +33,12 @@ pub(super) struct FunctionDefinitionHeader<'source> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FunctionDefinitionOptions {
-    kind: FunctionKind,
-    execution_kind: ExecutionKind,
-    private_name_binding: bool,
-    class_constructor: bool,
-    derived_class_constructor: bool,
+pub(in crate::engine::compiler) struct FunctionDefinitionOptions {
+    pub(in crate::engine::compiler) kind: FunctionKind,
+    pub(in crate::engine::compiler) execution_kind: ExecutionKind,
+    pub(in crate::engine::compiler) private_name_binding: bool,
+    pub(in crate::engine::compiler) class_constructor: bool,
+    pub(in crate::engine::compiler) derived_class_constructor: bool,
     reject_duplicate_parameters: bool,
     allow_trailing_parameter_comma: bool,
     object_method_kind: Option<DefineMethodKind>,
@@ -411,6 +412,22 @@ impl<'source> Parser<'source> {
         let function_name = function_name_token
             .as_ref()
             .map(|(identifier, _)| self.intern_identifier(identifier));
+
+        if self.is_single_function() {
+            let (child, resume_cp) = self.next_skipped_child()?;
+            let resume_cp = resume_cp.ok_or_else(|| {
+                Error::internal("skipped function child has no resume checkpoint")
+            })?;
+            self.restore_checkpoint(resume_cp)?;
+            let constant = self.add_constant(HirConstant::Child(child))?;
+            return Ok(ParsedFunctionDefinition {
+                constant,
+                child,
+                name: function_name_token
+                    .map(|(identifier, span)| (self.intern_identifier(&identifier), span)),
+            });
+        }
+
         let child = self.functions.len();
         let parent_scope = self.functions[parent].context.current_scope;
         let super_capabilities = match options.kind {
@@ -425,36 +442,100 @@ impl<'source> Parser<'source> {
                 ));
             }
         };
+        let hir_options = FunctionHirOptions {
+            function_name,
+            private_name_binding: options.private_name_binding && function_name_token.is_some(),
+            class_constructor: options.class_constructor,
+            derived_class_constructor: options.derived_class_constructor,
+            defined_argument_count: 0,
+            has_simple_parameter_list: true,
+            rest_parameter: None,
+            parameters: Vec::new(),
+            strict: parent_strict,
+            super_capabilities,
+        };
+        let source_info = FunctionSourceInfo {
+            span: function_span,
+            definition: source_offset(function_span)?,
+            range: None,
+        };
         // Parameter initializers are function code. Establish the child before
         // consuming `(` so every initializer, nested closure and pseudo-binding
         // reference is authored in the callee rather than its parent.
-        self.functions.push(FunctionBuilder::new(
-            Some(ParentLink {
-                function: parent,
-                definition_scope: parent_scope,
-            }),
-            options.kind,
-            FunctionSourceInfo {
-                span: function_span,
-                definition: source_offset(function_span)?,
-                range: None,
-            },
-            FunctionHirOptions {
-                function_name,
-                private_name_binding: options.private_name_binding && function_name_token.is_some(),
-                class_constructor: options.class_constructor,
-                derived_class_constructor: options.derived_class_constructor,
-                defined_argument_count: 0,
-                has_simple_parameter_list: true,
-                rest_parameter: None,
-                parameters: Vec::new(),
-                strict: parent_strict,
-                super_capabilities,
-            },
-            &mut self.names,
-        )?);
+        let builder = if self.is_summary() {
+            let entry = self.checkpoint();
+            let name_span = function_name_token
+                .as_ref()
+                .map(|(_, span)| (function_name.expect("name interned"), *span));
+            FunctionBuilder::new_summary(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                options.kind,
+                source_info,
+                hir_options,
+                &mut self.names,
+                FunctionBodyKind::Function {
+                    entry,
+                    options,
+                    function_span,
+                    function_name: name_span,
+                    parent_context,
+                    parent_strict,
+                },
+            )?
+        } else {
+            FunctionBuilder::new(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                options.kind,
+                source_info,
+                hir_options,
+                &mut self.names,
+            )?
+        };
+        self.functions.push(builder);
+        self.record_direct_child(parent, child);
         self.functions[child].execution_kind = options.execution_kind;
         self.current_function = child;
+        self.parse_function_body_inner(
+            child,
+            options,
+            function_span,
+            function_name_token.as_ref(),
+            parent_context,
+            parent_strict,
+        )?;
+        if self.is_summary() {
+            let resume = self.checkpoint();
+            if let Some(outline) = self.functions[child].hir.outline.as_deref_mut() {
+                outline.resume_checkpoint = Some(resume);
+            }
+        }
+        self.functions[child].finish_parsing()?;
+        self.current_function = parent;
+
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        Ok(ParsedFunctionDefinition {
+            constant,
+            child,
+            name: function_name_token
+                .map(|(identifier, span)| (self.intern_identifier(&identifier), span)),
+        })
+    }
+
+    pub(in crate::engine::compiler) fn parse_function_body_inner(
+        &mut self,
+        child: FunctionId,
+        options: FunctionDefinitionOptions,
+        function_span: Span,
+        function_name_token: Option<&(Identifier<'source>, Span)>,
+        parent_context: LexContext,
+        parent_strict: bool,
+    ) -> Result<(), Error> {
         let mut child_context = parent_context;
         child_context.strict = parent_strict;
         child_context.generator = matches!(
@@ -644,7 +725,7 @@ impl<'source> Parser<'source> {
         if options.derived_class_constructor {
             self.functions[child].allocate_derived_constructor_pseudo_bindings(&mut self.names)?;
         }
-        if options.class_constructor {
+        if options.class_constructor && !self.is_summary() {
             let parameter_scope = self.functions[child].parameter_scope;
             let entry_ops = &mut self.functions[child].hir.blocks[BlockId::ENTRY.index()].ops;
             let guard_at = if let Some(parameter_scope) = parameter_scope {
@@ -694,15 +775,6 @@ impl<'source> Parser<'source> {
                 ..SourceOffset::try_from_usize(closing_brace.end.byte_offset)
                     .map_err(|error| Error::internal(error.to_string()))?,
         );
-        self.functions[child].finish_parsing()?;
-        self.current_function = parent;
-
-        let constant = self.add_constant(HirConstant::Child(child))?;
-        Ok(ParsedFunctionDefinition {
-            constant,
-            child,
-            name: function_name_token
-                .map(|(identifier, span)| (self.intern_identifier(&identifier), span)),
-        })
+        Ok(())
     }
 }

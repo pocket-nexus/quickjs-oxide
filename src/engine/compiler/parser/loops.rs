@@ -685,15 +685,20 @@ impl<'source> Parser<'source> {
                 key,
                 site,
             } => {
-                let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len())
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many compiler operands"))?;
-                self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
-                    recv,
-                    base,
-                    key,
-                    val,
-                });
-                self.emit_void_at(HirOp::PutSuperValue(idx), Some(site));
+                if self.is_summary() {
+                    self.emit_void_at(HirOp::PutSuperValue(0), Some(site));
+                } else {
+                    let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len()).map_err(
+                        |_| Error::new(ErrorKind::JsInternal, "too many compiler operands"),
+                    )?;
+                    self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
+                        recv,
+                        base,
+                        key,
+                        val,
+                    });
+                    self.emit_void_at(HirOp::PutSuperValue(idx), Some(site));
+                }
             }
             MemberReference::Private {
                 obj,

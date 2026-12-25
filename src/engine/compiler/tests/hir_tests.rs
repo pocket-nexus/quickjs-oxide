@@ -244,20 +244,294 @@ fn module_early_errors_preserve_quickjs_diagnostics() {
 }
 
 #[test]
-fn per_function_take_func_drops_children_before_parent() {
-    let mut tree =
-        compile_script_for_test("function a() { function b() { return 1; } return b(); } a();")
-            .unwrap();
-    assert_eq!(tree.functions.len(), 3);
-    let b = tree.take_func(2);
-    assert!(tree.functions[2].is_none());
-    drop(b);
-    let a = tree.take_func(1);
-    assert!(tree.functions[1].is_none());
-    drop(a);
-    let root = tree.take_func(0);
-    assert!(tree.functions[0].is_none());
-    drop(root);
-    // Keep unused BlockId / HirInsn imports exercised if needed.
+fn streaming_hir_lifecycle_bounds_peak_across_scaling_siblings() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+
+    let mut peaks_blocks = Vec::new();
+    let mut peaks_insns = Vec::new();
+    for sibling_count in [10_usize, 100, 500] {
+        let mut source = String::with_capacity(sibling_count * 160 + 128);
+        for i in 0..sibling_count {
+            source.push_str(&format!(
+                "function f{i}(x) {{ let a = x + {i}; let b = a > 0 ? a * 2 + 1 : a * 3 - 1; let c = b + x; return c - {i}; }}\n"
+            ));
+        }
+        source.push_str(&format!(
+            "let sum = 0; sum += f0(1) + f{}(2); sum;",
+            sibling_count - 1
+        ));
+
+        let (_, context) = test_context();
+        let (compile_res, snap) = lifecycle::track(|| context.compile(&source));
+        let script =
+            compile_res.unwrap_or_else(|e| panic!("compile {sibling_count} failed: {e:?}"));
+
+        // Every function (root + all siblings) really materialized through the full HIR path.
+        assert_eq!(
+            snap.total_materialized_functions,
+            sibling_count + 1,
+            "expected root + {sibling_count} siblings materialized"
+        );
+        // Peak simultaneous live full `HirFunction`s stays strictly 1 in default
+        // mode (or 2 under `register-stress`, where root takes the spilled
+        // parent-before-child path) — NEVER scaling with sibling width!
+        let expected_peak = if cfg!(feature = "register-stress") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            snap.peak_live_functions, expected_peak,
+            "sibling_count={sibling_count}: peak live functions grew to {}",
+            snap.peak_live_functions
+        );
+        // Zero leaked HIR functions, blocks, or instructions after compilation.
+        assert_eq!(snap.live_functions, 0);
+        assert_eq!(snap.live_blocks, 0);
+        assert_eq!(snap.live_insns, 0);
+        // Peak live blocks/insns must stay far below the cumulative total across siblings.
+        if sibling_count >= 100 {
+            assert!(
+                snap.peak_live_blocks * 20 < snap.total_materialized_blocks,
+                "peak_live_blocks={} too close to total_materialized_blocks={}",
+                snap.peak_live_blocks,
+                snap.total_materialized_blocks
+            );
+            assert!(
+                snap.peak_live_insns * 5 < snap.total_materialized_insns,
+                "peak_live_insns={} too close to total_materialized_insns={}",
+                snap.peak_live_insns,
+                snap.total_materialized_insns
+            );
+        }
+        peaks_blocks.push(snap.peak_live_blocks);
+        peaks_insns.push(snap.peak_live_insns);
+
+        // Execute the compiled script to confirm behavioral correctness.
+        let val = context.execute(&script).unwrap();
+        let eval_f = |i: i32, x: i32| {
+            let a = x + i;
+            let b = if a > 0 { a * 2 + 1 } else { a * 3 - 1 };
+            (b + x) - i
+        };
+        let expected = eval_f(0, 1) + eval_f(sibling_count as i32 - 1, 2);
+        assert_eq!(val, Value::number(f64::from(expected)));
+    }
+    // Scaling sibling width 50x (10 -> 500) must not scale peak live blocks!
+    assert_eq!(peaks_blocks[0], peaks_blocks[2]);
+    let _ = peaks_insns;
+}
+
+#[test]
+fn streaming_hir_lifecycle_nested_closures_classes_modules_eval_and_function_ctor() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+
+    // 1. Nested closures, classes with public/computed/private fields, static blocks,
+    //    arrows inside field initializers, eval, and Function constructor.
+    let nested_source = r#"
+        (function outer(base) {
+            let shared = base + 1;
+            let k = 'dyn';
+            class Box {
+                #secret = () => shared + base;
+                [k] = (() => shared * 2)();
+                static count = 0;
+                static { this.count += 10; }
+                read() {
+                    const arrow = () => this.#secret() + this.dyn + Box.count;
+                    return arrow();
+                }
+            }
+            const b = new Box();
+            const fromEval = (0, eval)('100 + 23');
+            const fromCtor = new Function('a', 'b', 'return a * b')(6, 7);
+            return b.read() + fromEval + fromCtor;
+        })(4)
+    "#;
+    let (_, context) = test_context();
+    let (eval_res, snap) = lifecycle::track(|| context.eval(nested_source));
+    // shared=5, #secret()=9, dyn=10, count=10 -> read()=29; +123 +42 = 194
+    assert_eq!(eval_res.unwrap(), Value::number(194.0));
+    assert!(snap.total_materialized_functions >= 8);
+    let expected_nested_peak = if cfg!(feature = "register-stress") {
+        4
+    } else {
+        1
+    };
+    assert_eq!(snap.peak_live_functions, expected_nested_peak);
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+
+    // 2. ES Module with 40 sibling exported functions + default anonymous function + import.meta.
+    let mut mod_src = String::new();
+    for i in 0..40 {
+        mod_src.push_str(&format!("export function m{i}(v) {{ return v + {i}; }}\n"));
+    }
+    mod_src.push_str("export default function() { return typeof import.meta; }\n");
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+    let (mod_res, mod_snap) = lifecycle::track(|| {
+        crate::engine::compiler::compile_module_bytes_into(
+            &mut runtime.compiler(),
+            mod_src.as_bytes(),
+            JsString::from_static("stream.mjs"),
+            DebugInfoMode::Full,
+        )
+    });
+    mod_res.unwrap();
+    assert_eq!(mod_snap.total_materialized_functions, 42);
+    let expected_mod_peak = if cfg!(feature = "register-stress") {
+        2
+    } else {
+        1
+    };
+    assert_eq!(mod_snap.peak_live_functions, expected_mod_peak);
+    assert_eq!(mod_snap.live_functions, 0);
+    assert_eq!(mod_snap.live_blocks, 0);
+    assert_eq!(mod_snap.live_insns, 0);
+}
+
+#[test]
+fn streaming_hir_lifecycle_releases_cleanly_on_error_and_early_exit_paths() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+
+    let template_overflow = format!(
+        "function a() {{ return 1; }} function b(f) {{ return f(0, `{}`); }}",
+        "${0}".repeat(MAX_BYTECODE_STACK - 3)
+    );
+    let cases = [
+        // Syntax error mid-program after earlier valid functions.
+        "function ok1() { return 1; } function ok2() { return 2; } function (",
+        // Undefined private field caught during Pass-1 cross-function summary resolution.
+        "function ok() { return 1; } class C { m() { return this.#missing; } }",
+        // Unsupported `with` statement rejected during streaming lowering.
+        "function ok() { return 1; } function bad(o) { with (o) { return x; } }",
+        // Deferred QuickJS bytecode stack overflow during Pass-2 per-function validation.
+        &template_overflow,
+    ];
+
+    let max_error_peak = if cfg!(feature = "register-stress") {
+        2
+    } else {
+        1
+    };
+    for source in cases {
+        let (_, context) = test_context();
+        let (res, snap) = lifecycle::track(|| context.compile(source));
+        assert!(res.is_err(), "expected error for {source:.60}");
+        assert!(snap.peak_live_functions <= max_error_peak);
+        assert_eq!(snap.live_functions, 0);
+        assert_eq!(snap.live_blocks, 0);
+        assert_eq!(snap.live_insns, 0);
+    }
+
+    // Duplicate module export error path.
+    let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+    let (mod_err, snap) = lifecycle::track(|| {
+        crate::engine::compiler::compile_module_bytes_into(
+            &mut runtime.compiler(),
+            b"export function a() {} export const a = 1;",
+            JsString::from_static("err.mjs"),
+            DebugInfoMode::Full,
+        )
+    });
+    assert!(mod_err.is_err());
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+}
+
+#[test]
+fn streaming_hir_lifecycle_wide_parent_bounds_sibling_children() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+
+    // 200-param + 60-local parent triggers the spilled-parent slow path
+    // (`fast_prefix == None`, > 256 total slots), yet its 20 sibling closures
+    // still materialize one child at a time (peak <= 2, NOT 22).
+    let params = (0..200)
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut body = String::new();
+    for i in 0..60 {
+        body.push_str(&format!("let l{i} = {i};\n"));
+    }
+    for i in 0..20 {
+        body.push_str(&format!(
+            "function c{i}() {{ return p0 + p199 + l59 + {i}; }}\n"
+        ));
+    }
+    body.push_str("return c0() + c19();\n");
+    let args = (0..200)
+        .map(|i| {
+            if i == 0 {
+                "10"
+            } else if i == 199 {
+                "32"
+            } else {
+                "0"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!("function wide({params}) {{\n{body}}}\nwide({args});");
+
+    let (_, context) = test_context();
+    let (res, snap) = lifecycle::track(|| context.eval(&source));
+    // c0() = 10+32+59+0 = 101, c19() = 10+32+59+19 = 120 -> 221
+    assert_eq!(res.unwrap(), Value::number(221.0));
+    assert_eq!(snap.total_materialized_functions, 22);
+    let max_wide_peak = if cfg!(feature = "register-stress") {
+        3
+    } else {
+        2
+    };
+    assert!(
+        snap.peak_live_functions <= max_wide_peak,
+        "expected peak <= {max_wide_peak} (spilled ancestor chain + 1 child), got {}",
+        snap.peak_live_functions
+    );
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
+
     let _ = (BlockId::ENTRY, HirInsn::NO_SITE);
+}
+
+#[test]
+#[ignore = "diagnostic probe: set OXIDE_LIFECYCLE_PROBE_FILE=/path/to/script.js"]
+fn streaming_hir_lifecycle_env_probe() {
+    use crate::engine::compiler::hir::outline::lifecycle;
+
+    let path = std::env::var("OXIDE_LIFECYCLE_PROBE_FILE")
+        .expect("set OXIDE_LIFECYCLE_PROBE_FILE to a JS file path");
+    let source =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
+    let (_, context) = test_context();
+    let (res, snap) = lifecycle::track(|| context.compile(&source));
+    res.unwrap_or_else(|e| panic!("compile failed for {path}: {e:?}"));
+    let vm_hwm = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    println!(
+        "file={path} bytes={} total_funcs={} total_blocks={} total_insns={} peak_live_funcs={} peak_live_blocks={} peak_live_insns={} live_after=({},{},{}) {vm_hwm}",
+        source.len(),
+        snap.total_materialized_functions,
+        snap.total_materialized_blocks,
+        snap.total_materialized_insns,
+        snap.peak_live_functions,
+        snap.peak_live_blocks,
+        snap.peak_live_insns,
+        snap.live_functions,
+        snap.live_blocks,
+        snap.live_insns,
+    );
+    assert_eq!(snap.live_functions, 0);
+    assert_eq!(snap.live_blocks, 0);
+    assert_eq!(snap.live_insns, 0);
 }

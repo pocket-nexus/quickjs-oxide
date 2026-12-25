@@ -2,13 +2,15 @@
 //! parser state immediately on finish.
 
 use super::context::{
-    AnonymousFunctionDefinition, FunctionParseContext, Parser, PendingIdentRef, PendingMemberRef,
+    AnonymousFunctionDefinition, FunctionParseContext, ParseMode, Parser, PendingIdentRef,
+    PendingMemberRef,
 };
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::hir::{
-    BlockId, FunctionHirOptions, FunctionKind, FunctionSourceInfo, HirConstant, HirFunction,
-    HirInsn, HirOp, HirTerminator, IdentAccess, IterVar, ParentLink, PrivateAccess, RegionId,
-    RetVar, UnresolvedIdentOp, UnresolvedPrivateOp, VReg,
+    BlockId, FunctionBodyKind, FunctionHirOptions, FunctionId, FunctionKind, FunctionSourceInfo,
+    HirConstant, HirFunction, HirInsn, HirOp, HirTerminator, IdentAccess, IterVar, LexerCheckpoint,
+    ParentLink, PrivateAccess, RegionId, RetVar, SummaryRef, UnresolvedIdentOp,
+    UnresolvedPrivateOp, VReg,
 };
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::model::scope::ScopeId;
@@ -39,6 +41,22 @@ impl FunctionBuilder {
         })
     }
 
+    pub(in crate::engine::compiler) fn new_summary(
+        parent: Option<ParentLink>,
+        kind: FunctionKind,
+        source: FunctionSourceInfo,
+        options: FunctionHirOptions,
+        names: &mut NameTable,
+        body_kind: FunctionBodyKind,
+    ) -> Result<Self, Error> {
+        let hir = HirFunction::new_summary(parent, kind, source, options, names, body_kind)?;
+        let context = FunctionParseContext::new(hir.body_scope);
+        Ok(Self {
+            hir: Box::new(hir),
+            context: ParseContextStorage(Some(Box::new(context))),
+        })
+    }
+
     /// Release construction-only state as soon as a function body is complete.
     pub(in crate::engine::compiler) fn finish_parsing(&mut self) -> Result<(), Error> {
         let Some(context) = self.context.0.take() else {
@@ -51,7 +69,13 @@ impl FunctionBuilder {
             return Err(Error::internal("function parser controls are not closed"));
         }
         self.hir.body_parsed = context.in_function_body;
-        self.hir.release_growth();
+        if let Some(outline) = self.hir.outline.as_deref_mut() {
+            outline.parsed_local_count = self.hir.locals.len();
+            outline.parsed_binding_count = self.hir.bindings.len();
+        } else {
+            self.hir.release_growth();
+            self.hir.sync_live_counts();
+        }
         Ok(())
     }
 
@@ -94,6 +118,94 @@ impl DerefMut for FunctionBuilder {
 
 impl<'source> Parser<'source> {
     #[inline]
+    pub(in crate::engine::compiler) fn is_summary(&self) -> bool {
+        self.parse_mode == ParseMode::Summary
+    }
+
+    #[inline]
+    pub(in crate::engine::compiler) fn is_single_function(&self) -> bool {
+        self.parse_mode == ParseMode::SingleFunction
+    }
+
+    #[inline]
+    pub(in crate::engine::compiler) fn current_op_len(&self) -> usize {
+        if self.is_summary() {
+            self.current_ir().context.summary_op_len
+        } else {
+            let bb = self.current_block();
+            self.current_ir().hir.blocks[bb.index()].ops.len()
+        }
+    }
+
+    pub(in crate::engine::compiler) fn next_skipped_child(
+        &mut self,
+    ) -> Result<(FunctionId, Option<LexerCheckpoint>), Error> {
+        let skip = self
+            .single_skip
+            .as_mut()
+            .ok_or_else(|| Error::internal("SingleFunction parser has no skip state"))?;
+        let entry = skip
+            .direct_children
+            .get(skip.next_child)
+            .copied()
+            .ok_or_else(|| Error::internal("SingleFunction direct child cursor exhausted"))?;
+        skip.next_child += 1;
+        Ok(entry)
+    }
+
+    pub(in crate::engine::compiler) fn next_skipped_class_init(
+        &mut self,
+    ) -> Result<LexerCheckpoint, Error> {
+        let skip = self
+            .single_skip
+            .as_mut()
+            .ok_or_else(|| Error::internal("SingleFunction parser has no skip state"))?;
+        let cp = skip
+            .skipped_class_inits
+            .get(skip.next_class_init)
+            .copied()
+            .ok_or_else(|| Error::internal("SingleFunction class-init skip cursor exhausted"))?;
+        skip.next_class_init += 1;
+        Ok(cp)
+    }
+
+    pub(in crate::engine::compiler) fn record_direct_child(
+        &mut self,
+        parent: FunctionId,
+        child: FunctionId,
+    ) {
+        if self.is_summary()
+            && let Some(outline) = self.functions[parent].hir.outline.as_deref_mut()
+        {
+            outline.direct_children.push(child);
+        }
+    }
+
+    pub(in crate::engine::compiler) fn record_skipped_class_init(
+        &mut self,
+        parent: FunctionId,
+        resume: LexerCheckpoint,
+    ) {
+        if self.is_summary()
+            && let Some(outline) = self.functions[parent].hir.outline.as_deref_mut()
+        {
+            outline.skipped_class_inits.push(resume);
+        }
+    }
+
+    pub(in crate::engine::compiler) fn record_child_inferred_name(
+        &mut self,
+        child: FunctionId,
+        name: Option<JsString>,
+    ) {
+        if self.is_summary()
+            && let Some(outline) = self.functions[child].hir.outline.as_deref_mut()
+        {
+            outline.record_inferred_name(name);
+        }
+    }
+
+    #[inline]
     pub(in crate::engine::compiler) fn current_block(&self) -> BlockId {
         self.current_ir().context.current_block
     }
@@ -106,6 +218,12 @@ impl<'source> Parser<'source> {
     /// Allocate a new block in the current exception/iterator region.
     #[inline]
     pub(in crate::engine::compiler) fn alloc_block(&mut self) -> BlockId {
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            let id = BlockId(f.context.summary_block_count);
+            f.context.summary_block_count += 1;
+            return id;
+        }
         let region = self.current_region();
         self.current_ir_mut().hir.alloc_block(region)
     }
@@ -113,6 +231,12 @@ impl<'source> Parser<'source> {
     /// Allocate a new block in an explicit region.
     #[inline]
     pub(in crate::engine::compiler) fn alloc_block_in(&mut self, region: RegionId) -> BlockId {
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            let id = BlockId(f.context.summary_block_count);
+            f.context.summary_block_count += 1;
+            return id;
+        }
         self.current_ir_mut().hir.alloc_block(region)
     }
 
@@ -167,17 +291,30 @@ impl<'source> Parser<'source> {
     /// Switch emission to `block` (and synchronize `current_region`).
     #[inline]
     pub(in crate::engine::compiler) fn switch_to_block(&mut self, block: BlockId) {
+        let is_summary = self.is_summary();
         let f = self.current_ir_mut();
-        let region = f.hir.blocks[block.index()].region;
+        let region = if is_summary {
+            RegionId::NONE
+        } else {
+            f.hir.blocks[block.index()].region
+        };
         f.context.current_block = block;
         f.context.current_region = region;
         f.context.last_member_ref = None;
         f.context.last_ident_ref = None;
         f.context.last_optional_chain = None;
+        if is_summary {
+            f.context.summary_op_len = 0;
+            f.context.summary_last_make_closure = None;
+            f.context.summary_last_ident_ref_idx = None;
+        }
     }
 
     /// If the current block is not terminated, emit `Goto { target, args }`.
     pub(in crate::engine::compiler) fn seal_with_goto(&mut self, target: BlockId, args: &[VReg]) {
+        if self.is_summary() {
+            return;
+        }
         let f = self.current_ir_mut();
         let bb = f.context.current_block;
         if !f.hir.blocks[bb.index()].is_terminated() {
@@ -195,6 +332,9 @@ impl<'source> Parser<'source> {
         term: HirTerminator,
         site: Option<SourceOffset>,
     ) {
+        if self.is_summary() {
+            return;
+        }
         let f = self.current_ir_mut();
         let bb = f.context.current_block;
         if !f.hir.blocks[bb.index()].is_terminated() {
@@ -212,6 +352,31 @@ impl<'source> Parser<'source> {
         let bb = f.context.current_block;
         let peak = f.context.compat_depth.saturating_add(extra);
         f.hir.record_compat_peak(bb, peak);
+    }
+
+    /// Pin `delta` logical stack slots for outer values popped out of
+    /// `expr_stack` while parsing inner sub-expressions.
+    #[inline]
+    pub(in crate::engine::compiler) fn add_compat_depth(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let f = self.current_ir_mut();
+        f.context.compat_depth = f.context.compat_depth.saturating_add(delta);
+        let bb = f.context.current_block;
+        let peak = f.context.compat_depth;
+        f.hir.record_compat_peak(bb, peak);
+    }
+
+    /// Release `delta` logical stack slots previously pinned by
+    /// `add_compat_depth`.
+    #[inline]
+    pub(in crate::engine::compiler) fn sub_compat_depth(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let f = self.current_ir_mut();
+        f.context.compat_depth = f.context.compat_depth.saturating_sub(delta);
     }
 
     /// Push a computed `VReg` onto the parser's internal expression stack.
@@ -255,12 +420,35 @@ impl<'source> Parser<'source> {
         op: HirOp,
         site: Option<SourceOffset>,
     ) -> (usize, VReg) {
+        let is_summary = self.is_summary();
         let f = self.current_ir_mut();
         if matches!(op, HirOp::EvalCall { .. } | HirOp::EvalCallSpread { .. }) {
             f.hir.has_direct_eval = true;
         }
-        let bb = f.context.current_block;
         let dst = f.hir.fresh_vreg();
+        if is_summary {
+            if let Some(outline) = f.hir.outline.as_deref_mut() {
+                if matches!(op, HirOp::NewTarget) {
+                    outline.has_new_target = true;
+                } else if matches!(op, HirOp::Await(_)) {
+                    outline.has_await = true;
+                } else if matches!(op, HirOp::ImportMeta { .. }) {
+                    outline.summary_refs.push(SummaryRef::ImportMeta);
+                }
+            }
+            if let HirOp::MakeClosure(cid) = op {
+                f.context.summary_last_make_closure = f
+                    .context
+                    .summary_last_child
+                    .and_then(|(last_cid, child_id)| (last_cid == cid).then_some((dst, child_id)));
+            } else {
+                f.context.summary_last_make_closure = None;
+            }
+            let idx = f.context.summary_op_len;
+            f.context.summary_op_len += 1;
+            return (idx, dst);
+        }
+        let bb = f.context.current_block;
         let idx = f.hir.blocks[bb.index()].ops.len();
         f.hir.blocks[bb.index()]
             .ops
@@ -285,6 +473,13 @@ impl<'source> Parser<'source> {
         op: HirOp,
         site: Option<SourceOffset>,
     ) -> usize {
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            f.context.summary_last_make_closure = None;
+            let idx = f.context.summary_op_len;
+            f.context.summary_op_len += 1;
+            return idx;
+        }
         let f = self.current_ir_mut();
         let bb = f.context.current_block;
         let idx = f.hir.blocks[bb.index()].ops.len();
@@ -305,6 +500,23 @@ impl<'source> Parser<'source> {
         &mut self,
         constant: HirConstant,
     ) -> Result<u32, Error> {
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            let id = f.context.summary_const_count;
+            f.context.summary_const_count = id
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::JsInternal, "too many constants"))?;
+            match constant {
+                HirConstant::Primitive(Value::String(s)) => {
+                    f.context.summary_last_string = Some((id, s));
+                }
+                HirConstant::Child(child_id) => {
+                    f.context.summary_last_child = Some((id, child_id));
+                }
+                _ => {}
+            }
+            return Ok(id);
+        }
         self.current_ir_mut().hir.append_constant(constant)
     }
 
@@ -359,6 +571,37 @@ impl<'source> Parser<'source> {
         func: VReg,
         name_const: u32,
     ) -> Result<(), Error> {
+        if self.is_summary() {
+            if matches!(definition, AnonymousFunctionDefinition::Function) {
+                let maybe_inferred = {
+                    let ctx = &self.current_ir().context;
+                    match (ctx.summary_last_make_closure, &ctx.summary_last_string) {
+                        (Some((mc_vreg, child_id)), Some((cid, s)))
+                            if mc_vreg == func && *cid == name_const =>
+                        {
+                            Some((child_id, s.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((child_id, name)) = maybe_inferred {
+                    let is_anon = self.functions[child_id]
+                        .function_name
+                        .is_none_or(|nid| self.names.name(nid).is_empty());
+                    if is_anon {
+                        self.record_child_inferred_name(child_id, Some(name));
+                    }
+                }
+            }
+            self.emit_void_at(
+                HirOp::SetName {
+                    func,
+                    name: name_const,
+                },
+                None,
+            );
+            return Ok(());
+        }
         match definition {
             AnonymousFunctionDefinition::Function => {
                 self.emit_void_at(
@@ -414,6 +657,10 @@ impl<'source> Parser<'source> {
         func: VReg,
         key: VReg,
     ) -> Result<(), Error> {
+        if self.is_summary() {
+            self.emit_void_at(HirOp::SetNameComputed { func, key }, None);
+            return Ok(());
+        }
         match definition {
             AnonymousFunctionDefinition::Function => {
                 self.emit_void_at(HirOp::SetNameComputed { func, key }, None);
@@ -456,6 +703,36 @@ impl<'source> Parser<'source> {
         env: VReg,
         site: Option<SourceOffset>,
     ) -> Result<(usize, VReg), Error> {
+        let produces_value = matches!(
+            access,
+            IdentAccess::Get
+                | IdentAccess::GetOrUndefined
+                | IdentAccess::Delete
+                | IdentAccess::PrepareRef
+        );
+        if self.is_summary() {
+            let bb = self.current_block();
+            let (op_idx, dst) = if produces_value {
+                self.emit_val_op_at(HirOp::UnresolvedIdent(0), site)
+            } else {
+                (
+                    self.emit_void_at(HirOp::UnresolvedIdent(0), site),
+                    VReg::NONE,
+                )
+            };
+            let f = self.current_ir_mut();
+            if let Some(outline) = f.hir.outline.as_deref_mut() {
+                let ref_idx = outline.summary_refs.len();
+                outline.summary_refs.push(SummaryRef::Ident {
+                    scope,
+                    name,
+                    span,
+                    access,
+                });
+                f.context.summary_last_ident_ref_idx = Some((bb, op_idx, ref_idx));
+            }
+            return Ok((op_idx, dst));
+        }
         let f = self.current_ir_mut();
         let span_id = f.hir.cold.add_span(span)?;
         let idx = u32::try_from(f.hir.cold.unresolved_idents.len())
@@ -468,13 +745,6 @@ impl<'source> Parser<'source> {
             val,
             env,
         });
-        let produces_value = matches!(
-            access,
-            IdentAccess::Get
-                | IdentAccess::GetOrUndefined
-                | IdentAccess::Delete
-                | IdentAccess::PrepareRef
-        );
         if produces_value {
             let (op_idx, dst) = self.emit_val_op_at(HirOp::UnresolvedIdent(idx), site);
             Ok((op_idx, dst))
@@ -540,6 +810,23 @@ impl<'source> Parser<'source> {
         val: VReg,
         site: Option<SourceOffset>,
     ) -> Result<(usize, VReg), Error> {
+        let produces_value = matches!(access, PrivateAccess::Get | PrivateAccess::In);
+        if self.is_summary() {
+            let f = self.current_ir_mut();
+            if let Some(outline) = f.hir.outline.as_deref_mut() {
+                outline.summary_refs.push(SummaryRef::Private {
+                    scope,
+                    name,
+                    access,
+                });
+            }
+            return if produces_value {
+                Ok(self.emit_val_op_at(HirOp::UnresolvedPrivate(0), site))
+            } else {
+                let op_idx = self.emit_void_at(HirOp::UnresolvedPrivate(0), site);
+                Ok((op_idx, VReg::NONE))
+            };
+        }
         let f = self.current_ir_mut();
         let span_id = f.hir.cold.add_span(span)?;
         let idx = u32::try_from(f.hir.cold.unresolved_privates.len())
@@ -552,7 +839,6 @@ impl<'source> Parser<'source> {
             obj,
             val,
         });
-        let produces_value = matches!(access, PrivateAccess::Get | PrivateAccess::In);
         if produces_value {
             Ok(self.emit_val_op_at(HirOp::UnresolvedPrivate(idx), site))
         } else {

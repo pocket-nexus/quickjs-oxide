@@ -76,8 +76,10 @@ impl<'source> Parser<'source> {
         let site = source_offset(member_span)?;
         if self.is_punctuator(Punctuator::LeftBracket) {
             self.advance_expression_start()?;
+            self.add_compat_depth(1);
             self.parse_recursion(ParserStackFrame::MemberAccess, Self::parse_expression)?;
             let key = self.pop_val()?;
+            self.sub_compat_depth(1);
             self.expect_punctuator(Punctuator::RightBracket)?;
             let bb = self.current_block();
             let (insn_index, result) = self.emit_push_at(HirOp::GetElem { obj, key }, Some(site));
@@ -148,9 +150,7 @@ impl<'source> Parser<'source> {
         let non_nullish_block = self.current_block();
         let final_val = self.pop_val()?;
         let terminal_member = self.current_ir().context.last_member_ref.and_then(|m| {
-            let block_len = self.current_ir().hir.blocks[non_nullish_block.index()]
-                .ops
-                .len();
+            let block_len = self.current_op_len();
             if m.block == non_nullish_block
                 && m.insn_index + 1 == block_len
                 && m.result == final_val
@@ -167,12 +167,14 @@ impl<'source> Parser<'source> {
         let join_val = self.current_ir_mut().hir.add_block_param(join_block);
         self.seal_with_goto(join_block, &[final_val]);
 
-        for sc in &chain.short_circuits {
-            let range = self.current_ir_mut().hir.push_args(&[sc.fallback_vreg]);
-            self.current_ir_mut().hir.blocks[sc.block.index()].term = HirTerminator::Goto {
-                target: join_block,
-                args: range,
-            };
+        if !self.is_summary() {
+            for sc in &chain.short_circuits {
+                let range = self.current_ir_mut().hir.push_args(&[sc.fallback_vreg]);
+                self.current_ir_mut().hir.blocks[sc.block.index()].term = HirTerminator::Goto {
+                    target: join_block,
+                    args: range,
+                };
+            }
         }
 
         self.switch_to_block(join_block);
@@ -210,21 +212,23 @@ impl<'source> Parser<'source> {
         self.current_ir_mut().context.last_optional_chain = None;
         let _ = self.pop_val()?;
         let join_recv = self.current_ir_mut().hir.add_block_param(chain.join_block);
-        let non_nullish_args = self.current_ir_mut().hir.push_args(&[member.result, obj]);
-        self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].term =
-            HirTerminator::Goto {
-                target: chain.join_block,
-                args: non_nullish_args,
-            };
-        for sc in &chain.short_circuits {
-            let sc_args = self
-                .current_ir_mut()
-                .hir
-                .push_args(&[sc.fallback_vreg, sc.fallback_vreg]);
-            self.current_ir_mut().hir.blocks[sc.block.index()].term = HirTerminator::Goto {
-                target: chain.join_block,
-                args: sc_args,
-            };
+        if !self.is_summary() {
+            let non_nullish_args = self.current_ir_mut().hir.push_args(&[member.result, obj]);
+            self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].term =
+                HirTerminator::Goto {
+                    target: chain.join_block,
+                    args: non_nullish_args,
+                };
+            for sc in &chain.short_circuits {
+                let sc_args = self
+                    .current_ir_mut()
+                    .hir
+                    .push_args(&[sc.fallback_vreg, sc.fallback_vreg]);
+                self.current_ir_mut().hir.blocks[sc.block.index()].term = HirTerminator::Goto {
+                    target: chain.join_block,
+                    args: sc_args,
+                };
+            }
         }
         Ok(Some((join_recv, chain.join_val)))
     }
@@ -251,22 +255,25 @@ impl<'source> Parser<'source> {
             MemberReference::Field { site, .. } | MemberReference::Computed { site, .. } => site,
             _ => unreachable!(),
         };
-        // Replace the terminal GetField/GetElem in `non_nullish_block` in-place
-        // with DeleteField/DeleteElem writing the same `member.result` VReg!
-        {
-            let ops = &mut self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].ops;
-            ops[member.insn_index] = HirInsn::new(member.result, Some(site), delete_op);
-        }
-        // Rewrite each nullish short-circuit fallback `Undefined` -> `True`.
-        for sc in &chain.short_circuits {
-            let insn =
-                &mut self.current_ir_mut().hir.blocks[sc.block.index()].ops[sc.fallback_insn];
-            if insn.op != HirOp::Undefined {
-                return Err(Error::internal(
-                    "optional chain delete fallback was already rewritten",
-                ));
+        if !self.is_summary() {
+            // Replace the terminal GetField/GetElem in `non_nullish_block` in-place
+            // with DeleteField/DeleteElem writing the same `member.result` VReg!
+            {
+                let ops =
+                    &mut self.current_ir_mut().hir.blocks[chain.non_nullish_block.index()].ops;
+                ops[member.insn_index] = HirInsn::new(member.result, Some(site), delete_op);
             }
-            insn.op = HirOp::True;
+            // Rewrite each nullish short-circuit fallback `Undefined` -> `True`.
+            for sc in &chain.short_circuits {
+                let insn =
+                    &mut self.current_ir_mut().hir.blocks[sc.block.index()].ops[sc.fallback_insn];
+                if insn.op != HirOp::Undefined {
+                    return Err(Error::internal(
+                        "optional chain delete fallback was already rewritten",
+                    ));
+                }
+                insn.op = HirOp::True;
+            }
         }
         self.clear_tail_refs();
         Ok(true)

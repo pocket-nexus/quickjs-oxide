@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use crate::engine::api::error::Error;
 use crate::engine::compiler::hir::EvalKind;
 use crate::engine::compiler::hir::FunctionKind;
+use crate::engine::compiler::hir::LexerCheckpoint;
 
 use crate::engine::compiler::lexer::Identifier;
 use crate::engine::compiler::lexer::Keyword;
@@ -567,6 +568,13 @@ impl<'source> Parser<'source> {
     /// parents. A direct-eval root authenticates the inherited capability by
     /// carrying the hidden imported binding in its root environment.
     pub(in crate::engine::compiler) fn current_new_target_allowed(&self) -> bool {
+        if let Some(allowed) = self
+            .single_skip
+            .as_ref()
+            .and_then(|skip| skip.new_target_allowed)
+        {
+            return allowed;
+        }
         let mut function_id = self.current_function;
         loop {
             let function = &self.functions[function_id];
@@ -676,6 +684,34 @@ impl<'source> Parser<'source> {
         let mut context = self.lexer.context();
         context.strict = strict;
         self.relex_current_with_context(context)
+    }
+
+    pub(in crate::engine::compiler) fn checkpoint(&self) -> LexerCheckpoint {
+        LexerCheckpoint {
+            token_start: self.token.span.start,
+            token_lex_context: self.token_context.0,
+            token_goal: self.token_context.1,
+            future_lex_context: self.lexer.context(),
+            line_terminator_before: self.token.line_terminator_before,
+            previous_end: self.previous_end,
+        }
+    }
+
+    pub(in crate::engine::compiler) fn restore_checkpoint(
+        &mut self,
+        cp: LexerCheckpoint,
+    ) -> Result<(), Error> {
+        self.lookahead_invalidate_from(0);
+        self.lexer.seek(cp.token_start);
+        self.lexer.set_context(cp.token_lex_context);
+        self.lexer
+            .next_token_into(cp.token_goal, &mut self.token)
+            .map_err(lex_error)?;
+        self.token.line_terminator_before = cp.line_terminator_before;
+        self.token_context = (cp.token_lex_context, cp.token_goal);
+        self.lexer.set_context(cp.future_lex_context);
+        self.previous_end = cp.previous_end;
+        Ok(())
     }
 
     /// Rescan the current token and all future tokens under one complete
