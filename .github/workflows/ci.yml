@@ -71,6 +71,11 @@ jobs:
           cargo check --locked -p quickjs-oxide-core --lib --target thumbv7em-none-eabi
           cargo check --locked -p quickjs-oxide-core --lib --all-features --target thumbv7em-none-eabi
 
+      - name: Check the WebAssembly site crate compiles
+        run: |
+          rustup target add --toolchain "${RUST_VERSION}" wasm32-unknown-unknown
+          cargo check --locked --target wasm32-unknown-unknown -p quickjs-oxide-web
+
       - name: Check formatting and architecture gates
         run: |
           cargo fmt --all -- --check
