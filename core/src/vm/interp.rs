@@ -1858,6 +1858,20 @@ fn global_site(insn: Insn) -> usize {
 /// reserved past `top`, so the window can be taken at any frame's base.
 type Window = [Value; SPAN];
 
+/// Commit the arithmetic result even when the consumer writes elsewhere.
+/// The hint in the unused byte is optional. Check the actual instruction
+/// and dependency too, since images and hand-built code can omit or carry
+/// stale hints. Overflow and coercion never enter this path.
+#[inline(always)]
+fn store_int(regs: &mut Window, dst: u8, value: i32, next: &Insn) -> usize {
+    regs[dst as usize] = Value::int32(value);
+    if next.op == Opcode::BitOrI && next.c == 1 && next.b == dst {
+        regs[next.a as usize] = Value::int32(value | next.int());
+        return 1;
+    }
+    0
+}
+
 #[inline(always)]
 fn window(registers: &mut [Value], base: usize) -> &mut Window {
     (&mut registers[base..base + SPAN])
@@ -2227,23 +2241,31 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         }};
     }
 
-    // Every taken conditional back-edge polls too. Conversions finish before
-    // polling, and an interrupt is attributed to the original branch PC.
+    // On entry pc is one past the branch, even for Inc followed by JmpBack.
+    macro_rules! jump_back {
+        ($failure:lifetime, $target:expr) => {{
+            let target: usize = $target;
+            let poll = &mut cx.heap.vm.poll;
+            *poll -= 1;
+            if *poll == 0 {
+                if let Err(throw) = error::poll_interrupts(cx) {
+                    break $failure Err(throw);
+                }
+                pc = target;
+                break $failure Ok(());
+            }
+            pc = target;
+        }};
+    }
+    // Conversions finish before polling a taken conditional back-edge.
     macro_rules! branch {
         ($failure:lifetime, $target:expr) => {{
             let target: usize = $target;
             if target < pc {
-                let poll = &mut cx.heap.vm.poll;
-                *poll -= 1;
-                if *poll == 0 {
-                    if let Err(throw) = error::poll_interrupts(cx) {
-                        break $failure Err(throw);
-                    }
-                    pc = target;
-                    break $failure Ok(());
-                }
+                jump_back!($failure, target);
+            } else {
+                pc = target;
             }
-            pc = target;
         }};
     }
 
@@ -2343,6 +2365,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::CheckInit => {
                         if !reg!(insn.a).is_empty() {
+                            let next = &code[pc];
+                            if next.op == Opcode::Mov && next.c == 1 && next.b == insn.a {
+                                reg!(next.a) = reg!(insn.a);
+                                pc += 1;
+                            }
                             continue 'dispatch;
                         }
                         Err(local_binding_error(cx, unit.resolve(*insn)))
@@ -2357,6 +2384,11 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             && let Some(value) = i.checked_add(1)
                         {
                             reg!(insn.a) = Value::int32(value);
+                            let next = &code[pc];
+                            if next.op == Opcode::JmpBack && next.c == 1 {
+                                pc += 1;
+                                jump_back!('op, next.imm as usize);
+                            }
                             continue 'dispatch;
                         }
                         write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
@@ -2474,7 +2506,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32())
                             && let Some(sum) = i.checked_add(j)
                         {
-                            reg!(insn.a) = Value::int32(sum);
+                            pc += store_int(regs, insn.a, sum, &code[pc]);
                             continue 'dispatch;
                         }
                         if let (Some(f), Some(g)) = (x.as_f64(), y.as_f64()) {
@@ -2493,7 +2525,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         if let (Some(i), Some(j)) = (x.as_int32(), y.as_int32())
                             && let Some(difference) = i.checked_sub(j)
                         {
-                            reg!(insn.a) = Value::int32(difference);
+                            pc += store_int(regs, insn.a, difference, &code[pc]);
                             continue 'dispatch;
                         }
                         if let (Some(f), Some(g)) = (x.as_f64(), y.as_f64()) {
@@ -2562,16 +2594,7 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         continue 'dispatch;
                     }
                     Opcode::JmpBack => {
-                        let poll = &mut cx.heap.vm.poll;
-                        *poll -= 1;
-                        if *poll == 0 {
-                            if let Err(throw) = error::poll_interrupts(cx) {
-                                break 'op Err(throw);
-                            }
-                            pc = insn.imm as usize;
-                            break 'op Ok(());
-                        }
-                        pc = insn.imm as usize;
+                        jump_back!('op, insn.imm as usize);
                         continue 'dispatch;
                     }
                     Opcode::JTrue | Opcode::JFalse => {

@@ -44,6 +44,29 @@ fn run_with(source: &str, setup: impl FnOnce(&mut Runtime)) -> (String, u64) {
 }
 
 #[test]
+fn dispatch_hints_preserve_overflow_coercions_and_tdz_errors() {
+    let source = r#"
+        function add(x, y) { return (x + y) | 0; }
+        function sub(x) { return (x - 1) | 4; }
+        print(add(2, 3), add(2147483647, 1), sub(-2147483648), sub(1));
+        print(add("1", 2), add(-0, -0), add(Infinity, 0), add(NaN, 1));
+        var order = "";
+        function arg(mark, value) {
+            return { valueOf() { order += mark; return value; } };
+        }
+        try { add(arg("a", 1n), arg("b", 2n)); }
+        catch (e) { print(e instanceof TypeError, order); }
+        function lexical(early) { if (early) return n; let n = 7; return n; }
+        try { lexical(true); } catch (e) { print(e instanceof ReferenceError); }
+        print(lexical(false), add(3, 4));
+    "#;
+    assert_eq!(
+        run_on_core(source),
+        "5 -2147483648 2147483647 4\n12 0 0 0\ntrue ab\ntrue\n7 7\n"
+    );
+}
+
+#[test]
 fn smoke() {
     assert_eq!(run_on_core("print(1 + 2)"), "3\n");
     assert_eq!(
