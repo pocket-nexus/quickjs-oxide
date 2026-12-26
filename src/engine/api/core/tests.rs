@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::{EvalOptions, QjsHelpers, Runtime, RuntimeError, RuntimeOptions, Value};
 use crate::engine::compiler::CompileOptions;
-use crate::engine::compiler::register::run_tests::{corpus, run_on_core};
+use crate::engine::compiler::backend::run_tests::{corpus, run_on_core};
 
 #[derive(Default)]
 struct Capture(Rc<RefCell<String>>);

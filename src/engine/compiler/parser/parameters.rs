@@ -1,32 +1,19 @@
-//! Formal parameter bindings and initializer environments.
+//! Formal parameter bindings and initializer environments emitting Register HIR.
 
-use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::ParameterDefaultSource;
+use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::MAX_LOCAL_VARIABLES;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::model::bindings::BindingKind;
-use crate::engine::compiler::model::bindings::BindingStorage;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::SpannedIrOp;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::IrParameterPatternBinding;
-use crate::engine::compiler::model::scope::IrScope;
-use crate::engine::compiler::model::scope::ScopeId;
-use crate::engine::compiler::model::scope::ScopeKind;
+use crate::engine::compiler::hir::{
+    BlockId, CmpOp, FunctionKind, HirConstant, HirInsn, HirOp, HirParameterPatternBinding,
+    HirTerminator, VReg, VRegRange,
+};
+use crate::engine::compiler::lexer::{Punctuator, Span};
+use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage};
+use crate::engine::compiler::model::scope::{IrScope, ScopeId, ScopeKind};
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::Parser;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 impl<'source> Parser<'source> {
-    /// Add one physical argument input without deciding where authored reads
-    /// resolve. A later default may promote every source binding to the
-    /// independent parameter environment while retaining these slots as the
-    /// call-frame input ABI.
     pub(in crate::engine::compiler) fn append_identifier_parameter(
         &mut self,
         name: NameId,
@@ -52,9 +39,9 @@ impl<'source> Parser<'source> {
         function.parameters.push(Some(name));
         function.parameter_argument_locals.push(None);
         function.parameter_names.push(name);
-        function.ir.add_binding(
-            function.ir.var_scope,
-            function.ir.var_scope,
+        function.hir.add_binding(
+            function.hir.var_scope,
+            function.hir.var_scope,
             name,
             BindingStorage::Argument(index),
             BindingKind::Normal,
@@ -63,10 +50,6 @@ impl<'source> Parser<'source> {
         Ok(index)
     }
 
-    /// Reserve QuickJS's unnamed physical argument slot for one authored
-    /// BindingPattern. Its BoundNames are registered separately as ordinary
-    /// function-root variables while the raw call input remains inaccessible
-    /// after the entry destructuring phase.
     pub(in crate::engine::compiler) fn append_pattern_parameter(
         &mut self,
         span: Span,
@@ -83,10 +66,6 @@ impl<'source> Parser<'source> {
         Ok(index)
     }
 
-    /// Move the body scope entry behind non-default parameter destructuring.
-    /// QuickJS evaluates these patterns in FunctionRoot: body `var` bindings
-    /// exist as undefined, while body lexicals and function initializers have
-    /// not been installed yet.
     pub(in crate::engine::compiler) fn activate_pattern_parameter_initialization(
         &mut self,
     ) -> Result<(), Error> {
@@ -103,22 +82,21 @@ impl<'source> Parser<'source> {
             function.pattern_parameter_initialization = true;
             return Ok(());
         }
-        if function.context.stack_depth != 0
-            || function.ops.len() != 1
-            || !matches!(
-                function.ops.first(),
-                Some(SpannedIrOp {
-                    op: IrOp::EnterScope(scope),
-                    pc_site: None,
-                }) if *scope == function.body_scope
-            )
-        {
-            return Err(Error::internal(
-                "pattern parameter initialization started after function body bytecode",
-            ));
+        let body_scope = function.body_scope;
+        let current_block = function.context.current_block;
+        if !function.hir.is_summary() {
+            let entry_ops = &mut function.hir.blocks[BlockId::ENTRY.index()].ops;
+            if current_block != BlockId::ENTRY
+                || entry_ops.len() != 1
+                || entry_ops[0].op != HirOp::EnterScope(body_scope)
+            {
+                return Err(Error::internal(
+                    "pattern parameter initialization started after function body bytecode",
+                ));
+            }
+            entry_ops.clear();
         }
-        function.ops.clear();
-        function.context.current_scope = function.ir.var_scope;
+        function.context.current_scope = function.hir.var_scope;
         function.pattern_parameter_initialization = true;
         Ok(())
     }
@@ -154,7 +132,7 @@ impl<'source> Parser<'source> {
         let parameter_local = self.allocate_parameter_binding_local(name, declaration_span)?;
         self.current_ir_mut()
             .parameter_pattern_bindings
-            .push(IrParameterPatternBinding {
+            .push(HirParameterPatternBinding {
                 name,
                 parameter_local,
                 body_local: None,
@@ -194,7 +172,7 @@ impl<'source> Parser<'source> {
             local
         };
         function.parameter_locals.push(local);
-        function.ir.add_binding(
+        function.hir.add_binding(
             parameter_scope,
             parameter_scope,
             name,
@@ -232,16 +210,21 @@ impl<'source> Parser<'source> {
         Ok(local)
     }
 
-    /// Create QuickJS's parentless argument scope. Valid source reaches this
-    /// from the whole-list standalone-`=` pre-scan, before the first formal is
-    /// parsed; the lazy caller remains as a defensive fallback for malformed
-    /// or scanner-limit input which later exposes an identifier default.
     pub(in crate::engine::compiler) fn activate_parameter_environment_from_scan(
         &mut self,
         bound_name_count: Option<usize>,
     ) -> Result<(), Error> {
         if self.current_ir().parameter_scope.is_some() {
             return Ok(());
+        }
+        if self.is_summary() {
+            let param_scan = self.lookahead.get_mut().parameter_scan;
+            if let Some((start, ctx, scan)) = param_scan
+                && let Ok(start_u32) = u32::try_from(start)
+                && let Some(outline) = self.current_ir().hir.outline.as_deref()
+            {
+                outline.set_entry_param_scan((start_u32, ctx, scan));
+            }
         }
         let scan_span = self.current().span;
         let function = &mut self.functions[self.current_function];
@@ -251,14 +234,11 @@ impl<'source> Parser<'source> {
         ) || !function.parameters.is_empty()
             || !function.parameter_names.is_empty()
             || function.pattern_parameter_initialization
-            || function.ops.len() != 1
-            || !matches!(
-                function.ops.first(),
-                Some(SpannedIrOp {
-                    op: IrOp::EnterScope(scope),
-                    pc_site: None,
-                }) if *scope == function.body_scope
-            )
+            || function.context.current_block != BlockId::ENTRY
+            || (!function.hir.is_summary()
+                && (function.hir.blocks[BlockId::ENTRY.index()].ops.len() != 1
+                    || function.hir.blocks[BlockId::ENTRY.index()].ops[0].op
+                        != HirOp::EnterScope(function.body_scope)))
         {
             return Err(Error::internal(
                 "parameter environment pre-scan ran after formal parsing",
@@ -278,7 +258,9 @@ impl<'source> Parser<'source> {
             function.locals.resize(bound_name_count, reserved);
             function.parameter_local_reservation_count = Some(bound_name_count);
         }
-        function.ops.clear();
+        if !function.hir.is_summary() {
+            function.hir.blocks[BlockId::ENTRY.index()].ops.clear();
+        }
         let parameter_scope = ScopeId::new(function.scopes.len());
         function.scopes.push(IrScope {
             parent: None,
@@ -289,10 +271,15 @@ impl<'source> Parser<'source> {
         });
         function.parameter_scope = Some(parameter_scope);
         function.context.current_scope = parameter_scope;
-        function.ops.push(SpannedIrOp {
-            op: IrOp::EnterScope(parameter_scope),
-            pc_site: None,
-        });
+        if !function.hir.is_summary() {
+            function.hir.blocks[BlockId::ENTRY.index()]
+                .ops
+                .push(HirInsn::new(
+                    VReg::NONE,
+                    None,
+                    HirOp::EnterScope(parameter_scope),
+                ));
+        }
         Ok(())
     }
 
@@ -313,20 +300,19 @@ impl<'source> Parser<'source> {
             ) || usize::from(current) + 1 != function.parameters.len()
                 || function.pattern_parameter_initialization
                 || function.parameters.iter().any(Option::is_none)
-                || function.ops.len() != 1
-                || !matches!(
-                    function.ops.first(),
-                    Some(SpannedIrOp {
-                        op: IrOp::EnterScope(scope),
-                        pc_site: None,
-                    }) if *scope == function.body_scope
-                )
+                || function.context.current_block != BlockId::ENTRY
+                || (!function.hir.is_summary()
+                    && (function.hir.blocks[BlockId::ENTRY.index()].ops.len() != 1
+                        || function.hir.blocks[BlockId::ENTRY.index()].ops[0].op
+                            != HirOp::EnterScope(function.body_scope)))
             {
                 return Err(Error::internal(
                     "parameter environment was activated after body bytecode",
                 ));
             }
-            function.ops.clear();
+            if !function.hir.is_summary() {
+                function.hir.blocks[BlockId::ENTRY.index()].ops.clear();
+            }
             let parameter_scope = ScopeId::new(function.scopes.len());
             function.scopes.push(IrScope {
                 parent: None,
@@ -337,10 +323,15 @@ impl<'source> Parser<'source> {
             });
             function.parameter_scope = Some(parameter_scope);
             function.context.current_scope = parameter_scope;
-            function.ops.push(SpannedIrOp {
-                op: IrOp::EnterScope(parameter_scope),
-                pc_site: None,
-            });
+            if !function.hir.is_summary() {
+                function.hir.blocks[BlockId::ENTRY.index()]
+                    .ops
+                    .push(HirInsn::new(
+                        VReg::NONE,
+                        None,
+                        HirOp::EnterScope(parameter_scope),
+                    ));
+            }
             function.parameters.len()
         };
 
@@ -349,8 +340,8 @@ impl<'source> Parser<'source> {
                 .map_err(|_| Error::new(ErrorKind::JsInternal, "too many arguments"))?;
             let local = self.allocate_parameter_local(argument, span)?;
             if argument < current {
-                self.emit_instruction(Instruction::GetArg(argument))?;
-                self.emit_instruction(Instruction::InitializeLocal(local))?;
+                let (_, arg_v) = self.emit_val_op_at(HirOp::GetArg(argument), None);
+                self.emit_void_at(HirOp::InitLocal { local, val: arg_v }, None);
             }
         }
         self.current_ir()
@@ -372,8 +363,8 @@ impl<'source> Parser<'source> {
         }
         if self.current_ir().parameter_scope.is_some() {
             let local = self.allocate_parameter_local(argument, span)?;
-            self.emit_instruction(Instruction::GetArg(argument))?;
-            self.emit_instruction(Instruction::InitializeLocal(local))?;
+            let (_, arg_v) = self.emit_val_op_at(HirOp::GetArg(argument), None);
+            self.emit_void_at(HirOp::InitLocal { local, val: arg_v }, None);
         }
         Ok(())
     }
@@ -385,30 +376,60 @@ impl<'source> Parser<'source> {
     ) -> Result<(), Error> {
         let argument = self.append_identifier_parameter(name, span)?;
         self.current_ir_mut().has_simple_parameter_list = false;
-        self.current_ir_mut()
-            .parameter_default_sources
-            .push(ParameterDefaultSource::Argument(argument));
         let local = self.activate_identifier_parameter_environment(argument, span)?;
 
         self.expect_punctuator(Punctuator::Equal)?;
-        self.emit_instruction(Instruction::GetArg(argument))?;
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::Undefined)?;
-        self.emit_instruction(Instruction::StrictEq)?;
-        let has_value = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-        self.emit_instruction(Instruction::Drop)?;
+        let (_, arg_v) = self.emit_val_op_at(HirOp::GetArg(argument), None);
+        let (_, undef_v) = self.emit_val_op_at(HirOp::Undefined, None);
+        let (_, is_undef) = self.emit_val_op_at(
+            HirOp::Compare {
+                op: CmpOp::StrictEq,
+                lhs: arg_v,
+                rhs: undef_v,
+            },
+            None,
+        );
+        let default_bb = self.alloc_block();
+        let join_bb = self.alloc_block();
+        let final_v = self.current_ir_mut().hir.add_block_param(join_bb);
+        let keep_args = self.current_ir_mut().hir.push_args(&[arg_v]);
+        self.terminate(
+            HirTerminator::Branch {
+                cond: is_undef,
+                then_block: default_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: join_bb,
+                else_args: keep_args,
+            },
+            None,
+        );
+
+        self.switch_to_block(default_bb);
         self.anonymous_function_definition = None;
         self.parse_assignment_allow_in()?;
+        let def_v = self.pop_val()?;
         if let Some(definition) = self.take_anonymous_function_definition() {
             let js_name = JsString::try_from_utf8(self.names.name(name))?;
-            let name = self.add_constant(IrConstant::Primitive(Value::String(js_name)))?;
-            self.emit_anonymous_set_name(definition, Instruction::SetName(name))?;
+            let name_const = self.add_constant(HirConstant::Primitive(Value::String(js_name)))?;
+            self.emit_anonymous_set_name_fixed(definition, def_v, name_const)?;
         }
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::PutArg(argument))?;
-        let has_value_target = self.current_ir().ops.len();
-        self.patch_jump(has_value, has_value_target)?;
-        self.emit_instruction(Instruction::InitializeLocal(local))?;
+        self.emit_void_at(
+            HirOp::PutArg {
+                arg: argument,
+                val: def_v,
+            },
+            None,
+        );
+        self.seal_with_goto(join_bb, &[def_v]);
+
+        self.switch_to_block(join_bb);
+        self.emit_void_at(
+            HirOp::InitLocal {
+                local,
+                val: final_v,
+            },
+            None,
+        );
         Ok(())
     }
 
@@ -422,13 +443,24 @@ impl<'source> Parser<'source> {
         self.current_ir_mut().rest_parameter = Some(argument);
         if self.current_ir().parameter_scope.is_some() {
             let local = self.allocate_parameter_local(argument, span)?;
-            self.emit_instruction(Instruction::Rest(argument))?;
-            self.emit_instruction(Instruction::Dup)?;
-            self.emit_instruction(Instruction::PutArg(argument))?;
-            self.emit_instruction(Instruction::InitializeLocal(local))?;
+            let (_, rest_v) = self.emit_val_op_at(HirOp::Rest(argument), None);
+            self.emit_void_at(
+                HirOp::PutArg {
+                    arg: argument,
+                    val: rest_v,
+                },
+                None,
+            );
+            self.emit_void_at(HirOp::InitLocal { local, val: rest_v }, None);
         } else if self.current_ir().pattern_parameter_initialization {
-            self.emit_instruction(Instruction::Rest(argument))?;
-            self.emit_instruction(Instruction::PutArg(argument))?;
+            let (_, rest_v) = self.emit_val_op_at(HirOp::Rest(argument), None);
+            self.emit_void_at(
+                HirOp::PutArg {
+                    arg: argument,
+                    val: rest_v,
+                },
+                None,
+            );
         }
         Ok(())
     }
@@ -458,16 +490,6 @@ impl<'source> Parser<'source> {
         has_initializer: bool,
     ) -> Result<(), Error> {
         let function = self.current_ir_mut();
-        if has_initializer {
-            let source = if function.rest_pattern_start == Some(argument)
-                && usize::from(argument) == function.parameters.len()
-            {
-                ParameterDefaultSource::RestPattern(argument)
-            } else {
-                ParameterDefaultSource::Argument(argument)
-            };
-            function.parameter_default_sources.push(source);
-        }
         if !has_initializer && function.defined_argument_count == usize::from(argument) {
             function.defined_argument_count = function
                 .defined_argument_count
@@ -492,7 +514,7 @@ impl<'source> Parser<'source> {
                 )
             };
             if function
-                .binding_in_scope(function.ir.var_scope, name)
+                .binding_in_scope(function.hir.var_scope, name)
                 .is_some()
             {
                 return Err(Error::internal(
@@ -508,9 +530,9 @@ impl<'source> Parser<'source> {
             let body_local = u16::try_from(function.locals.len())
                 .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
             function.locals.push(name);
-            function.ir.add_binding(
-                function.ir.var_scope,
-                function.ir.var_scope,
+            function.hir.add_binding(
+                function.hir.var_scope,
+                function.hir.var_scope,
                 name,
                 BindingStorage::Local(body_local),
                 BindingKind::Normal,
@@ -526,52 +548,47 @@ impl<'source> Parser<'source> {
         &mut self,
     ) -> Result<(), Error> {
         if let Some(parameter_scope) = self.current_ir().parameter_scope {
-            if self.current_ir().context.current_scope != parameter_scope
-                || self.current_ir().context.stack_depth != 0
-            {
+            if self.current_ir().context.current_scope != parameter_scope {
                 return Err(Error::internal(
                     "parameter environment finished with unbalanced parser state",
                 ));
             }
             let copies = self.allocate_parameter_pattern_body_bindings()?;
             for (parameter_local, body_local) in copies.into_iter().rev() {
-                self.emit_instruction(Instruction::GetLocalCheck(parameter_local))?;
-                self.emit_instruction(Instruction::PutLocal(body_local))?;
+                let (_, v) = self.emit_val_op_at(
+                    HirOp::GetLocal {
+                        local: parameter_local,
+                        check: true,
+                    },
+                    None,
+                );
+                self.emit_void_at(
+                    HirOp::PutLocal {
+                        local: body_local,
+                        val: v,
+                        check: false,
+                    },
+                    None,
+                );
             }
-            self.emit(IrOp::ParameterInitializationEnd)?;
+            self.emit_void_at(HirOp::ParameterInitializationEnd, None);
             let body_scope = self.current_ir().body_scope;
-            let function = self.current_ir_mut();
-            function.ops.push(SpannedIrOp {
-                op: IrOp::LeaveScope(parameter_scope),
-                pc_site: None,
-            });
-            function.context.current_scope = body_scope;
-            function.ops.push(SpannedIrOp {
-                op: IrOp::EnterScope(body_scope),
-                pc_site: None,
-            });
+            self.emit_void_at(HirOp::LeaveScope(parameter_scope), None);
+            self.current_ir_mut().context.current_scope = body_scope;
+            self.emit_void_at(HirOp::EnterScope(body_scope), None);
             return Ok(());
         }
 
         if self.current_ir().pattern_parameter_initialization {
-            if self.current_ir().context.current_scope != self.current_ir().var_scope
-                || self.current_ir().context.stack_depth != 0
-            {
+            if self.current_ir().context.current_scope != self.current_ir().var_scope {
                 return Err(Error::internal(
                     "pattern parameter initialization finished with unbalanced parser state",
                 ));
             }
             let body_scope = self.current_ir().body_scope;
-            let function = self.current_ir_mut();
-            function.ops.push(SpannedIrOp {
-                op: IrOp::ParameterInitializationEnd,
-                pc_site: None,
-            });
-            function.context.current_scope = body_scope;
-            function.ops.push(SpannedIrOp {
-                op: IrOp::EnterScope(body_scope),
-                pc_site: None,
-            });
+            self.emit_void_at(HirOp::ParameterInitializationEnd, None);
+            self.current_ir_mut().context.current_scope = body_scope;
+            self.emit_void_at(HirOp::EnterScope(body_scope), None);
         }
         Ok(())
     }

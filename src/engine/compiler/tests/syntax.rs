@@ -10,7 +10,7 @@ fn strict_and_escaped_reserved_binding_names_are_rejected_late() {
         "(function(\\u0069f) { return \\u0069f; })(1)",
     ] {
         assert!(
-            compile_unlinked_script(source).is_err(),
+            compile_script_for_test(source).is_err(),
             "accepted {source:?}"
         );
     }
@@ -39,7 +39,7 @@ fn always_reserved_words_use_quickjs_syntax_diagnostics() {
         ("void export;", "unexpected token in expression: 'export'"),
         ("1 + extends;", "unexpected token in expression: 'extends'"),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(error.message(), message, "{source:?}");
     }
@@ -52,7 +52,7 @@ fn always_reserved_words_use_quickjs_syntax_diagnostics() {
         ("try{}catch(enum){}", "identifier expected"),
         ("let { enum: export } = {};", "invalid destructuring target"),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(error.message(), message, "{source:?}");
     }
@@ -63,7 +63,7 @@ fn always_reserved_words_use_quickjs_syntax_diagnostics() {
         (r"var ext\u0065nds;", "extends"),
         (r"imp\u006frt;", "import"),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(
             error.message(),
@@ -88,7 +88,7 @@ fn statement_and_binary_keywords_in_expression_position_are_syntax_errors() {
         "with",
     ] {
         let source = format!("var x = {keyword};");
-        let error = compile_unlinked_script(&source).unwrap_err();
+        let error = compile_script_for_test(&source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(
             error.message(),
@@ -109,7 +109,7 @@ fn statement_keywords_in_primary_expression_use_quickjs_syntax_diagnostics() {
         ("({[if (0) 0;]})", "if", 4),
         ("[for (x of [1]) x]", "for", 2),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(
             error.message(),
@@ -144,7 +144,7 @@ fn reserved_property_names_and_import_calls_remain_distinct() {
         "new (import('module'))",
         "new C(import('module'))",
     ] {
-        compile_unlinked_script(source)
+        compile_script_for_test(source)
             .unwrap_or_else(|error| panic!("valid ImportCall {source:?} failed: {error}"));
     }
 
@@ -199,13 +199,14 @@ fn reserved_property_names_and_import_calls_remain_distinct() {
             "undefined private field '#missing'",
         ),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(error.message(), message, "{source:?}");
     }
 
     let detached_error =
-        compile_script("import('module'); class C { method(){ return this.#missing; } }")
+        compile_script_for_test("import('module'); class C { method(){ return this.#missing; } }")
+            .map(|_| ())
             .unwrap_err();
     assert_eq!(detached_error.kind(), ErrorKind::Syntax);
     assert_eq!(
@@ -360,7 +361,7 @@ fn parser_driven_lexing_preserves_quickjs_error_priority_and_locations() {
     ];
 
     for (source, message, line, column) in cases {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(error.message(), message, "{source}");
         let span = error
@@ -373,13 +374,16 @@ fn parser_driven_lexing_preserves_quickjs_error_priority_and_locations() {
         );
     }
 
-    let reached_lex_error =
-        compile_unlinked_script("(function(){ throw\n'unterminated })()").unwrap_err();
+    let reached_lex_error = compile_script_for_test("(function(){ throw\n'unterminated })()")
+        .map(|_| ())
+        .unwrap_err();
     assert_eq!(reached_lex_error.message(), "unexpected end of string");
     let reached_span = reached_lex_error.span().unwrap();
     assert_eq!((reached_span.start.line, reached_span.start.column), (2, 1));
 
-    let raw_token_error = compile_unlinked_script("(function(){ throw\n\\u{}; })()").unwrap_err();
+    let raw_token_error = compile_script_for_test("(function(){ throw\n\\u{}; })()")
+        .map(|_| ())
+        .unwrap_err();
     assert_eq!(
         raw_token_error.message(),
         "line terminator not allowed after throw"
@@ -404,20 +408,24 @@ fn primary_expression_slashes_are_rescanned_as_complete_regexp_tokens() {
         "false || /logical/d;",
         "1 / /denominator/u;",
     ] {
-        compile_unlinked_script(source)
+        compile_script_for_test(source)
             .unwrap_or_else(|error| panic!("RegExp literal {source:?} failed: {error}"));
     }
-    let script = compile_unlinked_script("/start/g;").unwrap();
-    assert!(matches!(script.code()[0], Instruction::RegExp(0)));
+    let tree = compile_script_for_test("/start/g;").unwrap();
+    assert!(tree.func(0).blocks.iter().any(|b| {
+        b.ops
+            .iter()
+            .any(|insn| matches!(insn.op, HirOp::NewRegExp(0)))
+    }));
 
-    let invalid_pattern = compile_unlinked_script("/(/").unwrap_err();
+    let invalid_pattern = compile_script_for_test("/(/").map(|_| ()).unwrap_err();
     assert_eq!(invalid_pattern.kind(), ErrorKind::Syntax);
     assert_eq!(invalid_pattern.message(), "expecting ')'");
     let span = invalid_pattern.span().expect("literal SyntaxError span");
     assert_eq!((span.start.line, span.start.column), (1, 1));
     assert_eq!((span.start.byte_offset, span.end.byte_offset), (0, 3));
 
-    let invalid_flags = compile_unlinked_script("/a/gg").unwrap_err();
+    let invalid_flags = compile_script_for_test("/a/gg").map(|_| ()).unwrap_err();
     assert_eq!(invalid_flags.kind(), ErrorKind::Syntax);
     assert_eq!(invalid_flags.message(), "invalid regular expression flags");
 
@@ -426,14 +434,14 @@ fn primary_expression_slashes_are_rescanned_as_complete_regexp_tokens() {
         ("/a\n/", "unexpected line terminator in regexp"),
         ("/a\\\n/", "unexpected line terminator in regexp"),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}");
         assert_eq!(error.message(), expected, "{source:?}");
     }
 
-    compile_unlinked_script("/(?=a)/").expect("forward lookahead literal should compile");
-    compile_unlinked_script("/(?<=a)/").expect("backward lookaround literal should compile");
-    compile_unlinked_script("1 / /denominator/v;")
+    compile_script_for_test("/(?=a)/").expect("forward lookahead literal should compile");
+    compile_script_for_test("/(?<=a)/").expect("backward lookaround literal should compile");
+    compile_script_for_test("1 / /denominator/v;")
         .expect("Unicode Sets RegExp literal should compile after slash rescanning");
 
     // The same slash tokens remain operators when the expression parser
@@ -468,7 +476,7 @@ fn declined_arrow_probes_keep_the_arrow_parameter_diagnostic() {
         ("(}) => 1", "unexpected token in expression: '}'", 2),
         ("(function(){} => 1)", "expecting ')'", 15),
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).map(|_| ()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source:?}: {error}");
         assert_eq!(error.message(), message, "{source:?}");
         assert_eq!(error.span().unwrap().start.column, column, "{source:?}");

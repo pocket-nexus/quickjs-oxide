@@ -8,9 +8,13 @@
 use crate::engine::api::error::Error;
 use crate::engine::api::error::ErrorKind;
 use crate::engine::api::error::NativeErrorMessage;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::UnlinkedFunction;
-use crate::engine::code::module::ModuleImportAttribute;
+use crate::engine::compiler::hir::FunctionId;
+use crate::engine::compiler::hir::FunctionKind;
+use crate::engine::compiler::hir::HirConstant;
+use crate::engine::compiler::hir::HirOp;
+use crate::engine::compiler::hir::HirTerminator;
+use crate::engine::compiler::hir::HirTree;
+use crate::engine::compiler::hir::IdentAccess;
 use crate::engine::compiler::lexer::Keyword;
 use crate::engine::compiler::lexer::LexicalGoal;
 use crate::engine::compiler::lexer::Punctuator;
@@ -18,10 +22,6 @@ use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::lexer::TokenKind;
 use crate::engine::compiler::model::bindings::BindingKind;
 use crate::engine::compiler::model::bindings::BindingStorage;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionTree;
 use crate::engine::compiler::model::scope::ScopeId;
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::ModuleDeclarationExport;
@@ -34,12 +34,150 @@ use crate::engine::value::JsString;
 use crate::engine::value::PrimitiveValue as Value;
 use oxide_core::FxHashMap;
 
-use crate::engine::code::module::{
-    MODULE_DEFAULT_BINDING_NAME, MODULE_IMPORT_META_BINDING_NAME, ModuleExport, ModuleExportTarget,
-    ModuleImport, ModuleImportAttributes, ModuleImportCollision, ModuleImportCollisionDeclaration,
-    ModuleImportName, ModuleLinkInitializer, ModuleLinkInitializerValue, ModuleRequest,
-    ModuleStarExport, UnlinkedModule, UnlinkedModuleTables,
-};
+/// Rust spelling of QuickJS's private `JS_ATOM__default_` module binding.
+/// Source text cannot name this cell.
+pub const MODULE_DEFAULT_BINDING_NAME: &str = "<module-default>";
+
+/// Unspellable compiler/runtime cell which caches one module's `import.meta`.
+pub const MODULE_IMPORT_META_BINDING_NAME: &str = "<import.meta>";
+
+/// Source-order index into [`ModuleTables::requested_modules`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleRequestIndex(pub u32);
+
+/// One decoded entry from a static import declaration's `with` clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleImportAttribute {
+    /// Decoded property key, after identifier and string-literal escapes.
+    pub key: JsString,
+    /// Decoded StringLiteral value.
+    pub value: JsString,
+}
+
+/// Syntactic import-attribute state for one requested module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleImportAttributes {
+    /// No `with` clause was authored.
+    Absent,
+    /// An authored `with` clause, possibly empty.
+    Present(Box<[ModuleImportAttribute]>),
+}
+
+impl ModuleImportAttributes {
+    /// Attributes exposed to QuickJS-compatible host hooks.
+    #[must_use]
+    pub fn effective(&self) -> Option<&[ModuleImportAttribute]> {
+        match self {
+            Self::Present(attributes) if !attributes.is_empty() => Some(attributes),
+            Self::Absent | Self::Present(_) => None,
+        }
+    }
+
+    /// Entries from an authored `with` clause, including an empty clause.
+    #[must_use]
+    pub fn syntactic(&self) -> Option<&[ModuleImportAttribute]> {
+        match self {
+            Self::Absent => None,
+            Self::Present(attributes) => Some(attributes),
+        }
+    }
+}
+
+/// One normalized-later module specifier from an import or re-export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleRequest {
+    pub specifier: JsString,
+    pub attributes: ModuleImportAttributes,
+}
+
+/// One imported binding linked to a root closure slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleImport {
+    pub request: ModuleRequestIndex,
+    pub import_name: ModuleImportName,
+    pub closure_index: u16,
+}
+
+/// The target selected from one requested module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleImportName {
+    Name(JsString),
+    Namespace,
+}
+
+/// Compiler-authored value installed into one hoisted module declaration
+/// during the synthetic link entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleLinkInitializerValue {
+    Undefined,
+    Function {
+        constant: u32,
+        child: FunctionId,
+        inferred_name: Option<u32>,
+    },
+}
+
+/// One exact link-entry write to a non-lexical module declaration cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleLinkInitializer {
+    pub closure_index: u16,
+    pub value: ModuleLinkInitializerValue,
+}
+
+/// One pinned QuickJS import/declaration name collision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleImportCollision {
+    pub closure_index: u16,
+    pub declaration: ModuleImportCollisionDeclaration,
+}
+
+/// Declaration flavor sharing an import's effective closure slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleImportCollisionDeclaration {
+    Var,
+    Lexical,
+    Function,
+}
+
+/// Resolved target of one exported name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleExportTarget {
+    /// Exact root closure slot for a local declaration or imported binding.
+    Local { closure_index: u16 },
+    /// Named re-export resolved through a requested module.
+    Indirect {
+        request: ModuleRequestIndex,
+        import_name: ModuleImportName,
+    },
+}
+
+/// One non-star export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleExport {
+    pub export_name: JsString,
+    pub target: ModuleExportTarget,
+}
+
+/// One `export * from` edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleStarExport {
+    pub request: ModuleRequestIndex,
+}
+
+/// Sealed compiler-owned module tables consumed directly by the HIR backend.
+#[derive(Debug)]
+pub(crate) struct ModuleTables {
+    pub(crate) has_top_level_await: bool,
+    #[allow(dead_code)]
+    pub(crate) declaration_order: Box<[u16]>,
+    pub(crate) link_initializers: Box<[ModuleLinkInitializer]>,
+    #[allow(dead_code)]
+    pub(crate) import_collisions: Box<[ModuleImportCollision]>,
+    pub(crate) requested_modules: Box<[ModuleRequest]>,
+    pub(crate) imports: Box<[ModuleImport]>,
+    pub(crate) exports: Box<[ModuleExport]>,
+    pub(crate) star_exports: Box<[ModuleStarExport]>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ModuleBindingId(pub(super) usize);
@@ -52,6 +190,7 @@ pub(super) enum ModuleDeclarationOrigin {
     },
     Function {
         constant: u32,
+        child: FunctionId,
         inferred_name: Option<u32>,
     },
 }
@@ -82,7 +221,7 @@ pub(super) struct IrModuleLocalExport {
 
 #[derive(Clone, Debug)]
 struct IrModuleImport {
-    request: crate::engine::code::module::ModuleRequestIndex,
+    request: ModuleRequestIndex,
     import_name: ModuleImportName,
     binding: ModuleBindingId,
 }
@@ -91,6 +230,7 @@ struct IrModuleImport {
 pub(super) struct IrModule {
     pub(super) bindings: Vec<IrModuleBinding>,
     pub(super) declaration_order: Vec<ModuleBindingId>,
+    pub(super) has_import_meta: bool,
     requested_modules: Vec<ModuleRequest>,
     imports: Vec<IrModuleImport>,
     local_exports: Vec<IrModuleLocalExport>,
@@ -182,6 +322,13 @@ impl IrModule {
 
 impl<'source> Parser<'source> {
     pub(super) fn parse_module_body(&mut self) -> Result<(), Error> {
+        self.parse_module_body_with_import_meta(false)
+    }
+
+    pub(super) fn parse_module_body_with_import_meta(
+        &mut self,
+        force_import_meta: bool,
+    ) -> Result<(), Error> {
         while !self.at_eof() {
             if matches!(self.current().kind, TokenKind::Keyword(Keyword::Export)) {
                 self.parse_module_export()?;
@@ -196,8 +343,9 @@ impl<'source> Parser<'source> {
                 )?;
             }
         }
-        self.emit_instruction(Instruction::Undefined)?;
-        self.emit_instruction(Instruction::Return)?;
+        self.finalize_module_import_meta_binding(force_import_meta)?;
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+        self.terminate(HirTerminator::Return(undef), None);
         Ok(())
     }
 
@@ -325,23 +473,18 @@ impl<'source> Parser<'source> {
         self.consume_statement_terminator()
     }
 
-    fn add_module_request(
-        &mut self,
-        request: ModuleRequest,
-    ) -> Result<crate::engine::code::module::ModuleRequestIndex, Error> {
+    fn add_module_request(&mut self, request: ModuleRequest) -> Result<ModuleRequestIndex, Error> {
         let index = {
             let module = self.module_ir_mut()?;
             let index = u32::try_from(module.requested_modules.len())
                 .map_err(|_| Error::new(ErrorKind::JsInternal, "too many requested modules"))?;
             module.requested_modules.push(request);
-            crate::engine::code::module::ModuleRequestIndex(index)
+            ModuleRequestIndex(index)
         };
         Ok(index)
     }
 
-    fn parse_module_from_clause(
-        &mut self,
-    ) -> Result<crate::engine::code::module::ModuleRequestIndex, Error> {
+    fn parse_module_from_clause(&mut self) -> Result<ModuleRequestIndex, Error> {
         if !self.is_contextual_keyword("from") {
             return Err(self.syntax_here("from clause expected"));
         }
@@ -349,9 +492,7 @@ impl<'source> Parser<'source> {
         self.parse_module_request()
     }
 
-    fn parse_module_request(
-        &mut self,
-    ) -> Result<crate::engine::code::module::ModuleRequestIndex, Error> {
+    fn parse_module_request(&mut self) -> Result<ModuleRequestIndex, Error> {
         let mut request = self.parse_module_specifier()?;
         request.attributes = self.parse_module_import_attributes()?;
         let has_closing_brace = matches!(request.attributes, ModuleImportAttributes::Present(_));
@@ -513,7 +654,7 @@ impl<'source> Parser<'source> {
             record.kind = BindingKind::Lexical { is_const: true };
         } else {
             let function = self.current_ir_mut();
-            function.ir.add_binding(
+            function.hir.add_binding(
                 scope,
                 scope,
                 name,
@@ -607,11 +748,12 @@ impl<'source> Parser<'source> {
         }
 
         self.parse_assignment_allow_in()?;
+        let val = self.pop_val()?;
         if let Some(definition) = self.take_anonymous_function_definition() {
-            let name = self.add_constant(IrConstant::Primitive(Value::String(
+            let name = self.add_constant(HirConstant::Primitive(Value::String(
                 JsString::try_from_utf8("default")?,
             )))?;
-            self.emit_anonymous_set_name(definition, Instruction::SetName(name))?;
+            self.emit_anonymous_set_name_fixed(definition, val, name)?;
         }
 
         let default_name = self.pseudo_name(MODULE_DEFAULT_BINDING_NAME);
@@ -623,7 +765,15 @@ impl<'source> Parser<'source> {
                 .binding_id(default_name)
                 .ok_or_else(|| Error::internal("default module binding was not registered"))?
         };
-        self.emit_identifier(default_name, default_span, IdentifierAccess::Initialize)?;
+        let scope = self.current_ir().context.current_scope;
+        self.emit_ident_write(
+            default_name,
+            default_span,
+            scope,
+            IdentAccess::Initialize,
+            val,
+            None,
+        )?;
         let actual_name = self.module_ir_mut()?.binding(binding)?.name;
         self.module_ir_mut()?.add_local_export(
             actual_name,
@@ -721,11 +871,13 @@ impl<'source> Parser<'source> {
                 matches!(declaration, ModuleDeclarationOrigin::Function { .. });
             if let ModuleDeclarationOrigin::Function {
                 constant,
+                child,
                 inferred_name,
             } = declaration
             {
                 module.binding_mut(id)?.declaration = Some(ModuleDeclarationOrigin::Function {
                     constant,
+                    child,
                     inferred_name,
                 });
             } else if first_declaration {
@@ -761,6 +913,20 @@ impl<'source> Parser<'source> {
     }
 
     pub(super) fn ensure_module_import_meta_binding(&mut self) -> Result<(), Error> {
+        // Defer appending `<import.meta>` to `finalize_module_import_meta_binding`
+        // at the end of module parsing so nested child functions parsed in Pass 1
+        // (and skipped in Pass 2) never shift `ModuleBindingId` indices for
+        // subsequent top-level declarations.
+        self.module_ir_mut()?.has_import_meta = true;
+        Ok(())
+    }
+
+    pub(super) fn finalize_module_import_meta_binding(&mut self, force: bool) -> Result<(), Error> {
+        let needs_import_meta = force || self.module_ir_mut()?.has_import_meta;
+        if !needs_import_meta {
+            return Ok(());
+        }
+        self.module_ir_mut()?.has_import_meta = true;
         let import_meta_name = self.pseudo_name(MODULE_IMPORT_META_BINDING_NAME);
         let binding = if let Some((index, _)) = self
             .module
@@ -889,7 +1055,13 @@ impl<'source> Parser<'source> {
             ));
         }
         let inferred_name = if source_name.is_none() {
-            let name = self.add_constant(IrConstant::Primitive(Value::String(
+            if self.is_summary() {
+                self.record_child_inferred_name(
+                    parsed.child,
+                    Some(JsString::from_static("default")),
+                );
+            }
+            let name = self.add_constant(HirConstant::Primitive(Value::String(
                 JsString::from_static("default"),
             )))?;
             Some(name)
@@ -906,6 +1078,7 @@ impl<'source> Parser<'source> {
             name,
             ModuleDeclarationOrigin::Function {
                 constant: parsed.constant,
+                child: parsed.child,
                 inferred_name,
             },
         )?;
@@ -933,9 +1106,11 @@ impl<'source> Parser<'source> {
             }
         } else {
             let function = self.current_ir_mut();
-            function.ir.add_binding(
-                function.ir.var_scope,
-                function.context.current_scope,
+            let var_scope = function.hir.var_scope;
+            let current_scope = function.context.current_scope;
+            function.hir.add_binding(
+                var_scope,
+                current_scope,
                 name,
                 BindingStorage::Module(binding),
                 BindingKind::Normal,
@@ -961,7 +1136,7 @@ impl<'source> Parser<'source> {
     }
 }
 
-pub(super) fn resolve_module_exports(tree: &mut FunctionTree) -> Result<(), Error> {
+pub(super) fn resolve_module_exports(tree: &mut HirTree) -> Result<(), Error> {
     let Some(module) = tree.module.as_mut() else {
         return Ok(());
     };
@@ -989,14 +1164,14 @@ pub(super) fn resolve_module_exports(tree: &mut FunctionTree) -> Result<(), Erro
     Ok(())
 }
 
-pub(super) fn finish_module(
-    function: UnlinkedFunction,
+pub(super) fn finish_module_tables(
     has_top_level_await: bool,
     module: IrModule,
-) -> Result<UnlinkedModule, Error> {
+) -> Result<ModuleTables, Error> {
     let IrModule {
         bindings,
         declaration_order,
+        has_import_meta: _,
         requested_modules,
         imports,
         local_exports,
@@ -1023,9 +1198,11 @@ pub(super) fn finish_module(
             }
             ModuleDeclarationOrigin::Function {
                 constant,
+                child,
                 inferred_name,
             } => Some(ModuleLinkInitializerValue::Function {
                 constant,
+                child,
                 inferred_name,
             }),
             ModuleDeclarationOrigin::Var | ModuleDeclarationOrigin::Lexical { .. } => None,
@@ -1079,17 +1256,14 @@ pub(super) fn finish_module(
             target: ModuleExportTarget::Local { closure_index },
         });
     }
-    Ok(UnlinkedModule::new(
-        function,
+    Ok(ModuleTables {
         has_top_level_await,
-        UnlinkedModuleTables {
-            declaration_order: published_declaration_order,
-            link_initializers,
-            import_collisions,
-            requested_modules,
-            imports,
-            exports,
-            star_exports,
-        },
-    ))
+        declaration_order: published_declaration_order.into_boxed_slice(),
+        link_initializers: link_initializers.into_boxed_slice(),
+        import_collisions: import_collisions.into_boxed_slice(),
+        requested_modules: requested_modules.into_boxed_slice(),
+        imports: imports.into_boxed_slice(),
+        exports: exports.into_boxed_slice(),
+        star_exports: star_exports.into_boxed_slice(),
+    })
 }

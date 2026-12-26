@@ -7,10 +7,11 @@ fn string_constant_lookup_preserves_first_literal_and_append_ordinals() {
     let other = tree.names.intern("other");
     let name_string = tree.names.js_string(name).unwrap();
     let other_string = tree.names.js_string(other).unwrap();
-    let function = &mut tree.functions[0];
+    let other_string_2 = tree.names.js_string(other).unwrap();
+    let function = tree.func_mut(0);
     let start = function.constants.len() as u32;
     let literal = || {
-        IrConstant::Primitive(crate::engine::value::PrimitiveValue::String(
+        HirConstant::Primitive(crate::engine::value::PrimitiveValue::String(
             JsString::from_static("name"),
         ))
     };
@@ -25,7 +26,7 @@ fn string_constant_lookup_preserves_first_literal_and_append_ordinals() {
         start + 2
     );
     assert_eq!(
-        ensure_string_constant(function, tree.names.js_string(other).unwrap()).unwrap(),
+        ensure_string_constant(function, other_string_2).unwrap(),
         start + 2
     );
     assert_eq!(function.constants.len(), start as usize + 3);
@@ -38,7 +39,7 @@ fn scope_name_lookup_selects_the_last_duplicate_parameter() {
         JsString::from_static("<scope-index>"),
     )
     .unwrap();
-    let function = &tree.functions[1];
+    let function = tree.func(1);
     let scope = &function.scopes[function.var_scope.index()];
     let binding = scope
         .binding_named(tree.names.lookup("value").unwrap(), &function.bindings)
@@ -80,7 +81,7 @@ fn parser_records_quickjs_scope_boundaries_and_child_definition_sites() {
         }
     "#;
     let tree = Parser::parse(source, JsString::from_static("<scope-test>")).unwrap();
-    let root = &tree.functions[0];
+    let root = tree.func(0);
     assert_eq!(
         root.scopes
             .iter()
@@ -99,6 +100,7 @@ fn parser_records_quickjs_scope_boundaries_and_child_definition_sites() {
     let parent_scope_kind = |name: &str| {
         let function = tree.functions[1..]
             .iter()
+            .filter_map(|f| f.as_deref())
             .find(|function| {
                 function
                     .function_name
@@ -125,7 +127,7 @@ fn parser_records_quickjs_scope_boundaries_and_child_definition_sites() {
 fn var_bindings_keep_root_storage_and_first_declaration_scope() {
     let source = "(function(a,a){{var x=1;}{var x;}(function child(){return a;});return a+x;})";
     let mut tree = Parser::parse(source, JsString::from_static("<scope-test>")).unwrap();
-    let function = &tree.functions[1];
+    let function = tree.func(1);
     assert_eq!(function.scopes[0].kind, ScopeKind::FunctionRoot);
     assert_eq!(function.scopes[1].kind, ScopeKind::FunctionBody);
     assert_eq!(function.scopes[2].kind, ScopeKind::Block);
@@ -151,19 +153,20 @@ fn var_bindings_keep_root_storage_and_first_declaration_scope() {
     assert_eq!(x.storage, BindingStorage::Local(0));
     assert_eq!(x.kind, BindingKind::Normal);
 
-    resolve_identifiers(&mut tree).unwrap();
+    resolve_hir_tree(&mut tree).unwrap();
     assert!(
-        tree.functions[1]
-            .ops
+        tree.func(1)
+            .blocks
             .iter()
-            .any(|operation| matches!(operation.op, super::IrOp::Bytecode(Instruction::GetArg(1))))
+            .any(|b| { b.ops.iter().any(|insn| matches!(insn.op, HirOp::GetArg(1))) })
     );
-    assert!(tree.functions[1].ops.iter().any(|operation| matches!(
-        operation.op,
-        super::IrOp::Bytecode(Instruction::GetLocal(0))
-    )));
+    assert!(tree.func(1).blocks.iter().any(|b| {
+        b.ops
+            .iter()
+            .any(|insn| matches!(insn.op, HirOp::GetLocal { local: 0, .. }))
+    }));
     assert_eq!(
-        tree.functions[2].closure_variables[0].source,
+        tree.func(2).closure_variables[0].source,
         ClosureSource::ParentArgument(1)
     );
 }
@@ -172,12 +175,12 @@ fn var_bindings_keep_root_storage_and_first_declaration_scope() {
 fn definition_scope_selects_same_named_sibling_bindings() {
     let source = "{(function left(){return shadow;});}{(function right(){return shadow;});}";
     let mut tree = Parser::parse(source, JsString::from_static("<scope-test>")).unwrap();
-    let left_scope = tree.functions[1].parent.unwrap().definition_scope;
-    let right_scope = tree.functions[2].parent.unwrap().definition_scope;
+    let left_scope = tree.func(1).parent.unwrap().definition_scope;
+    let right_scope = tree.func(2).parent.unwrap().definition_scope;
     assert_ne!(left_scope, right_scope);
 
     let shadow = tree.names.intern("shadow");
-    let root = &mut tree.functions[0];
+    let root = tree.func_mut(0);
     let left_local = u16::try_from(root.locals.len()).unwrap();
     root.locals.push(shadow);
     root.add_binding(
@@ -199,13 +202,13 @@ fn definition_scope_selects_same_named_sibling_bindings() {
         None,
     );
 
-    resolve_identifiers(&mut tree).unwrap();
+    resolve_hir_tree(&mut tree).unwrap();
     assert_eq!(
-        tree.functions[1].closure_variables[0].source,
+        tree.func(1).closure_variables[0].source,
         ClosureSource::ParentLocal(left_local)
     );
     assert_eq!(
-        tree.functions[2].closure_variables[0].source,
+        tree.func(2).closure_variables[0].source,
         ClosureSource::ParentLocal(right_local)
     );
 }
@@ -214,15 +217,15 @@ fn definition_scope_selects_same_named_sibling_bindings() {
 fn ancestor_lookup_uses_each_function_definition_scope() {
     let source = "{(function middle(){return (function leaf(){return shadow;});});}";
     let mut tree = Parser::parse(source, JsString::from_static("<scope-test>")).unwrap();
-    let middle_definition_scope = tree.functions[1].parent.unwrap().definition_scope;
-    let leaf_definition_scope = tree.functions[2].parent.unwrap().definition_scope;
+    let middle_definition_scope = tree.func(1).parent.unwrap().definition_scope;
+    let leaf_definition_scope = tree.func(2).parent.unwrap().definition_scope;
     assert_eq!(
-        tree.functions[1].scopes[leaf_definition_scope.index()].kind,
+        tree.func(1).scopes[leaf_definition_scope.index()].kind,
         ScopeKind::FunctionBody
     );
 
     let shadow = tree.names.intern("shadow");
-    let root = &mut tree.functions[0];
+    let root = tree.func_mut(0);
     let local = u16::try_from(root.locals.len()).unwrap();
     root.locals.push(shadow);
     root.add_binding(
@@ -234,60 +237,31 @@ fn ancestor_lookup_uses_each_function_definition_scope() {
         None,
     );
 
-    resolve_identifiers(&mut tree).unwrap();
+    resolve_hir_tree(&mut tree).unwrap();
     assert_eq!(
-        tree.functions[1].closure_variables[0].source,
+        tree.func(1).closure_variables[0].source,
         ClosureSource::ParentLocal(local)
     );
     assert_eq!(
-        tree.functions[2].closure_variables[0].source,
+        tree.func(2).closure_variables[0].source,
         ClosureSource::ParentClosure(0)
     );
-}
-
-#[test]
-fn identifier_rewrites_preserve_the_original_use_scope() {
-    let source = "(function(value){{typeof value;delete value;value=1;value+=2;value||=3;++value;value++;}for(;;value+=1){break;}})";
-    let tree = Parser::parse(source, JsString::from_static("<scope-test>")).unwrap();
-    let function = &tree.functions[1];
-    let scope_kinds = function
-        .ops
-        .iter()
-        .filter_map(|operation| match operation.op {
-            super::IrOp::Identifier { scope, .. } => Some(function.scopes[scope.index()].kind),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        scope_kinds
-            .iter()
-            .filter(|kind| **kind == ScopeKind::Block)
-            .count(),
-        11
-    );
-    assert_eq!(
-        scope_kinds
-            .iter()
-            .filter(|kind| **kind == ScopeKind::For)
-            .count(),
-        2
-    );
-    assert_eq!(scope_kinds.len(), 13);
 }
 
 #[test]
 fn resolver_uses_source_order_dfs_postorder_for_sibling_relays() {
     let source = "(function outer(a,b){return (function middle(){(function childA(){return a;});(function childB(){return b;});});})";
     let mut tree = Parser::parse(source, JsString::from_static("<scope-test>")).unwrap();
-    resolve_identifiers(&mut tree).unwrap();
+    resolve_hir_tree(&mut tree).unwrap();
 
     let function_id = |name: &str| {
         tree.functions
             .iter()
             .position(|function| {
-                function
-                    .function_name
-                    .is_some_and(|id| tree.names.name(id) == name)
+                function.as_deref().is_some_and(|f| {
+                    f.function_name
+                        .is_some_and(|id| tree.names.name(id) == name)
+                })
             })
             .unwrap_or_else(|| panic!("missing parsed function {name}"))
     };
@@ -295,7 +269,7 @@ fn resolver_uses_source_order_dfs_postorder_for_sibling_relays() {
     let child_a = function_id("childA");
     let child_b = function_id("childB");
     assert_eq!(
-        tree.functions[middle]
+        tree.func(middle)
             .closure_variables
             .iter()
             .map(|binding| binding.source)
@@ -306,11 +280,11 @@ fn resolver_uses_source_order_dfs_postorder_for_sibling_relays() {
         ]
     );
     assert_eq!(
-        tree.functions[child_a].closure_variables[0].source,
+        tree.func(child_a).closure_variables[0].source,
         ClosureSource::ParentClosure(0)
     );
     assert_eq!(
-        tree.functions[child_b].closure_variables[0].source,
+        tree.func(child_b).closure_variables[0].source,
         ClosureSource::ParentClosure(1)
     );
 }
@@ -319,7 +293,7 @@ fn resolver_uses_source_order_dfs_postorder_for_sibling_relays() {
 fn closure_slots_deduplicate_by_storage_identity_and_reject_metadata_conflicts() {
     let span = Span::new(Position::new(0, 1, 1), Position::new(0, 1, 1));
     let mut names = NameTable::new();
-    let mut function = FunctionIr::new(
+    let mut function = HirFunction::new(
         None,
         FunctionKind::Ordinary,
         FunctionSourceInfo {
@@ -327,7 +301,7 @@ fn closure_slots_deduplicate_by_storage_identity_and_reject_metadata_conflicts()
             definition: SourceOffset::try_from_usize(0).unwrap(),
             range: None,
         },
-        FunctionIrOptions {
+        FunctionHirOptions {
             function_name: None,
             private_name_binding: false,
             class_constructor: false,
@@ -396,7 +370,7 @@ fn scope_lookup_keeps_declaration_order_across_small_scope_index_promotion() {
         parameters.push("value".to_owned());
         let source = format!("(function({}) {{ return value; }})", parameters.join(","));
         let tree = Parser::parse(&source, JsString::from_static("<scope-index>")).unwrap();
-        let function = &tree.functions[1];
+        let function = tree.func(1);
         let binding = function
             .binding_in_scope(function.var_scope, tree.names.lookup("value").unwrap())
             .unwrap();

@@ -1,70 +1,48 @@
-//! Resolve lexical names, declaration hoists, eval environments, and closure captures in the IR.
-use crate::engine::compiler::model::bindings::{
-    BindingKind, BindingStorage, EvalDeclarationTarget, EvalDeclarationValue, IrBinding,
-    IrHoistedFunction, binding_kind_from_closure_flags, binding_kinds_compatible,
-};
-use crate::engine::compiler::model::ir::function::ClosureKey;
-use crate::engine::compiler::model::ir::function::FunctionIr;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionTree;
-use crate::engine::compiler::model::ir::{
-    FunctionId, IdentifierAccess, IdentifierReferenceAccess, IrConstant, IrOp, PrivateFieldAccess,
-    SpannedIrOp,
-};
-use crate::engine::compiler::model::scope::{ScopeId, ScopeKind};
-use crate::engine::compiler::names::NameId;
-use crate::engine::compiler::names::NameTable;
-use crate::engine::compiler::relocation::{insert_hoist_fragment, prepend_hoist_prefix};
+//! Resolve lexical names, declaration hoists, scope lifecycles, and closure
+//! captures directly on Register HIR ([`HirTree`] / [`HirFunction`]).
 
-use super::{
-    ARG_EVAL_VARIABLE_OBJECT_LOCAL_NAME, EVAL_VARIABLE_OBJECT_LOCAL_NAME, MAX_LOCAL_VARIABLES,
-    WITH_OBJECT_LOCAL_NAME, module, private_reference,
+mod reuse;
+
+pub(in crate::engine::compiler) use reuse::ResolvedRefCache;
+#[cfg(test)]
+pub(crate) use reuse::stats as reuse_stats;
+
+use reuse::{
+    CompactBindingKind, ResolvedIdentTarget, ReuseBuilder, can_cache_ident_access,
+    is_parameter_scope, materialize_ident_op, target_valid_for_function,
 };
-use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::ArgumentsKind;
-use crate::engine::code::bytecode::DynamicEnvironmentSource;
-use crate::engine::code::bytecode::EvalVariableSource;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::bytecode::WithObjectSource;
-use crate::engine::code::function::metadata::ClosureSource;
-use crate::engine::code::function::metadata::ClosureVariable;
-use crate::engine::code::function::metadata::ClosureVariableKind;
-use crate::engine::code::function::metadata::ClosureVariableName;
-use crate::engine::code::function::metadata::EvalBinding;
-use crate::engine::code::function::metadata::EvalBindingSource;
-use crate::engine::code::function::metadata::EvalCallerVariableTarget;
-use crate::engine::code::function::metadata::EvalEnvironment;
-use crate::engine::code::function::metadata::EvalKind;
-use crate::engine::code::function::metadata::EvalScope;
-use crate::engine::code::function::metadata::EvalScopeKind;
-use crate::engine::code::function::metadata::EvalVariableEnvironment;
+
+use crate::engine::api::error::{Error, ErrorKind};
+use crate::engine::compiler::hir::{
+    BlockId, ClosureKey, ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName,
+    FunctionId, FunctionKind, HirConstant, HirFunction, HirInsn, HirOp, HirRegionKind,
+    HirTerminator, HirTree, IdentAccess, LocalInfo, RegionId, SummaryRef, VReg, VRegRange,
+};
 use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::pseudo_binding::PseudoBinding;
-use crate::engine::compiler::pseudo_binding::ensure_eval_visible_pseudo_bindings;
-use crate::engine::compiler::pseudo_binding::find_or_create_own_pseudo_binding;
+use crate::engine::compiler::model::bindings::{
+    BindingKind, BindingStorage, IrBinding, IrHoistedFunction, ResolvedBinding,
+    binding_kind_from_closure_flags, binding_kinds_compatible,
+};
+use crate::engine::compiler::model::scope::ScopeId;
+use crate::engine::compiler::names::{NameId, NameTable};
+#[cfg(test)]
 use crate::engine::compiler::pseudo_binding::install_pseudo_binding_prologues;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
-use oxide_core::FxHashMap;
+use crate::engine::compiler::pseudo_binding::{
+    PseudoBinding, find_or_create_own_pseudo_binding, install_pseudo_binding_prologues_single,
+};
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
-use crate::engine::compiler::model::bindings::ResolvedBinding;
+use super::{MAX_BYTECODE_STACK, MAX_LOCAL_VARIABLES, module, private_reference};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FunctionResolutionEvent {
-    Enter(FunctionId),
-    Resolve(FunctionId),
-}
-
-fn function_resolution_events(tree: &FunctionTree) -> Result<Vec<FunctionResolutionEvent>, Error> {
+/// Post-order DFS over the function tree (children before parents).
+fn function_resolution_order(tree: &HirTree) -> Result<Vec<FunctionId>, Error> {
     if tree.functions.is_empty() {
         return Err(Error::internal("compiler produced no root function"));
     }
-    // Each function's children, in arena order, as one flat table: `first[f]`
-    // indexes the children of `f` in `children`.
     let mut first = vec![0_usize; tree.functions.len() + 1];
-    for (function_id, function) in tree.functions.iter().enumerate().skip(1) {
-        let parent = function
+    for function_id in 1..tree.functions.len() {
+        let parent = tree
+            .func(function_id)
             .parent
             .ok_or_else(|| Error::internal("non-root function has no parent"))?
             .function;
@@ -80,23 +58,22 @@ fn function_resolution_events(tree: &FunctionTree) -> Result<Vec<FunctionResolut
     }
     let mut children = vec![0_usize; tree.functions.len().saturating_sub(1)];
     let mut next = first.clone();
-    for (function_id, function) in tree.functions.iter().enumerate().skip(1) {
-        let parent = function.parent.map_or(0, |parent| parent.function);
+    for function_id in 1..tree.functions.len() {
+        let parent = tree.func(function_id).parent.map_or(0, |p| p.function);
         children[next[parent]] = function_id;
         next[parent] += 1;
     }
-    if tree.functions[0].parent.is_some() {
+    if tree.func(0).parent.is_some() {
         return Err(Error::internal("root function unexpectedly has a parent"));
     }
 
-    let mut events = Vec::with_capacity(tree.functions.len().saturating_mul(2));
+    let mut order = Vec::with_capacity(tree.functions.len());
     let mut stack = vec![(0_usize, false)];
     while let Some((function_id, visited)) = stack.pop() {
         if visited {
-            events.push(FunctionResolutionEvent::Resolve(function_id));
+            order.push(function_id);
             continue;
         }
-        events.push(FunctionResolutionEvent::Enter(function_id));
         stack.push((function_id, true));
         for &child in children[first[function_id]..first[function_id + 1]]
             .iter()
@@ -105,930 +82,653 @@ fn function_resolution_events(tree: &FunctionTree) -> Result<Vec<FunctionResolut
             stack.push((child, false));
         }
     }
-    if events.len() != tree.functions.len().saturating_mul(2) {
+    if order.len() != tree.functions.len() {
         return Err(Error::internal("function arena is not one rooted tree"));
     }
-    Ok(events)
+    Ok(order)
 }
 
-pub(super) fn resolve_identifiers(tree: &mut FunctionTree) -> Result<(), Error> {
-    #[derive(Clone, Copy)]
-    enum UnresolvedAccess {
-        Identifier(IdentifierAccess),
-        IdentifierReference(IdentifierReferenceAccess),
-        ImportMeta,
-        PrivateField(PrivateFieldAccess),
-    }
-
-    install_eval_variable_objects(tree)?;
+/// Cross-function summary resolution on a Pass-1 outline [`HirTree`].
+///
+/// Seeds global & module declarations, resolves module exports, and runs
+/// child-first capture / pseudo-binding / private-name resolution purely over
+/// each function's compact `summary_refs` while retaining zero `HirBlock`s or
+/// `HirInsn`s. Clears `summary_refs` immediately after each function finishes.
+pub(super) fn resolve_outline_tree(tree: &mut HirTree) -> Result<(), Error> {
     seed_global_declarations(tree)?;
     seed_module_bindings(tree)?;
     module::resolve_module_exports(tree)?;
-    // QuickJS enters each function by pre-populating its direct-eval closure
-    // table, then creates children depth-first in source order, and only then
-    // resolves the parent's ordinary identifiers. The entry event matters:
-    // `get_closure_var` is first-slot-wins, so a descendant eval can establish
-    // an ancestor relay before that ancestor's own bytecode is resolved.
-    let import_meta_name = tree
-        .names
-        .lookup(crate::engine::code::module::MODULE_IMPORT_META_BINDING_NAME);
-    let mut unresolved = Vec::new();
-    for event in function_resolution_events(tree)? {
-        match event {
-            FunctionResolutionEvent::Enter(function_id) => {
-                link_eval_environments(tree, function_id)?;
+
+    let order = function_resolution_order(tree)?;
+    let mut has_eval_chain = vec![false; tree.functions.len()];
+    for (id, slot) in tree.functions.iter().enumerate() {
+        if let Some(func) = slot.as_deref() {
+            let parent_eval = func.parent.is_some_and(|p| has_eval_chain[p.function]);
+            has_eval_chain[id] = func.has_direct_eval || parent_eval;
+        }
+    }
+
+    #[cfg(test)]
+    {
+        if reuse::stats::is_active() {
+            let mut sum_bytes: u64 = 0;
+            for slot in &tree.functions {
+                if let Some(func) = slot.as_deref()
+                    && let Some(outline) = func.outline.as_deref()
+                {
+                    sum_bytes += (outline.summary_refs.len() * size_of::<SummaryRef>()) as u64;
+                }
             }
-            FunctionResolutionEvent::Resolve(function_id) => {
-                unresolved.clear();
-                for (index, operation) in tree.functions[function_id].ops.iter().enumerate() {
-                    match &operation.op {
-                        IrOp::Identifier {
-                            name,
+            reuse::stats::update(|s| {
+                s.total_summary_ref_bytes += sum_bytes;
+                if sum_bytes > s.peak_summary_ref_bytes {
+                    s.peak_summary_ref_bytes = sum_bytes;
+                }
+            });
+        }
+    }
+
+    let mut builder = ReuseBuilder::new();
+    for function_id in order {
+        builder.reset();
+        let (refs, has_param_scope) = {
+            let func = tree.func_mut(function_id);
+            let has_param_scope = func.parameter_scope.is_some();
+            let outline = func
+                .outline
+                .as_deref_mut()
+                .ok_or_else(|| Error::internal("outline resolution missing FunctionOutline"))?;
+            (std::mem::take(&mut outline.summary_refs), has_param_scope)
+        };
+        let func_has_eval = has_eval_chain[function_id];
+        for item in refs {
+            match item {
+                SummaryRef::Ident {
+                    scope,
+                    name,
+                    span,
+                    access,
+                } => {
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_ident_total += 1);
+                    let cacheable = can_cache_ident_access(access)
+                        && (!has_param_scope
+                            || !is_parameter_scope(&tree.func(function_id).scopes, scope));
+                    if cacheable
+                        && let Some(target) = builder.lookup(scope, name)
+                        && materialize_ident_op(target, access, VReg::NONE, func_has_eval).is_some()
+                    {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass1_ident_reused += 1);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_ident_full += 1);
+                    let (_, target) = resolve_identifier_with_target(
+                        tree,
+                        function_id,
+                        scope,
+                        name,
+                        span,
+                        access,
+                        VReg::NONE,
+                        VReg::NONE,
+                    )?;
+                    if cacheable && let Some(target) = target {
+                        builder.insert(scope, name, target);
+                    }
+                }
+                SummaryRef::ImportMeta => {
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_import_meta_total += 1);
+                    if builder.import_meta_slot().is_some() {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass1_import_meta_reused += 1);
+                        continue;
+                    }
+                    let op = resolve_import_meta(tree, function_id)?;
+                    if let HirOp::GetCapture { slot, check: true } = op {
+                        builder.set_import_meta_slot(slot);
+                    }
+                }
+                SummaryRef::Private {
+                    scope,
+                    name,
+                    access,
+                } => {
+                    #[cfg(test)]
+                    reuse::stats::update(|s| s.pass1_private_total += 1);
+                    let _ = private_reference::resolve_private_field_operation(
+                        tree,
+                        function_id,
+                        scope,
+                        name,
+                        access,
+                        VReg::NONE,
+                        VReg::NONE,
+                    )?;
+                }
+            }
+        }
+        let func = tree.func_mut(function_id);
+        let cache = builder.finish(
+            func.scopes.len(),
+            func.closure_variables.len(),
+            func_has_eval,
+        );
+        #[cfg(test)]
+        if reuse::stats::is_active() {
+            let bytes = cache.heap_bytes() as u64;
+            let active = cache.is_active();
+            let hash_mode = cache.is_hash_table();
+            reuse::stats::update(|s| {
+                s.functions_total += 1;
+                if active {
+                    s.functions_with_cache += 1;
+                }
+                if hash_mode {
+                    s.functions_hash_mode += 1;
+                }
+                s.total_cache_bytes += bytes;
+            });
+        }
+        func.resolved_refs = cache;
+    }
+
+    for slot in &mut tree.functions {
+        if let Some(func) = slot.as_deref_mut() {
+            let count = func.constants.len();
+            if let Some(outline) = func.outline.as_deref_mut() {
+                outline.resolution_constant_count = count;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify Pass-2 re-parsed module bindings align 1-to-1 with Pass-1's resolved
+/// module table before trusting cached `ModuleLocal` / `ImportMeta` slots on
+/// the module root. Any index or identity divergence conservatively disables
+/// reuse for the module root so Pass 2 falls back to the authoritative full
+/// resolver.
+pub(super) fn module_bindings_aligned(
+    resolved_mod: &module::IrModule,
+    parsed_mod: &module::IrModule,
+) -> bool {
+    resolved_mod.bindings.len() == parsed_mod.bindings.len()
+        && resolved_mod
+            .bindings
+            .iter()
+            .zip(&parsed_mod.bindings)
+            .all(|(r, p)| {
+                r.name == p.name
+                    && r.is_import_meta == p.is_import_meta
+                    && r.import == p.import
+                    && r.declaration.is_some() == p.declaration.is_some()
+            })
+}
+
+/// Resolve, hoist, expand scopes, fold constant branches, validate QuickJS
+/// logical stack depth, and verify ONE materialized [`HirFunction`] at a time
+/// using ancestor skeletons in `tree`.
+pub(super) fn resolve_single_function_hir(
+    tree: &mut HirTree,
+    func_id: FunctionId,
+    mut hir_fn: Box<HirFunction>,
+    parsed_module: Option<&module::IrModule>,
+    captured_locals: &[bool],
+) -> Result<Box<HirFunction>, Error> {
+    #[derive(Clone, Copy)]
+    enum UnresolvedSlot {
+        Ident {
+            block: BlockId,
+            insn: usize,
+            op_index: u32,
+        },
+        ImportMeta {
+            block: BlockId,
+            insn: usize,
+        },
+        Private {
+            block: BlockId,
+            insn: usize,
+            op_index: u32,
+        },
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    enum DiffCheck {
+        Ident { op_index: u32, cached: HirOp },
+        ImportMeta { cached: HirOp },
+    }
+
+    // Take the compact Pass-1 cache off the skeleton up front so it is always
+    // dropped on completion OR error.
+    let cache = tree.functions[func_id]
+        .as_deref_mut()
+        .map(|skel| std::mem::take(&mut skel.resolved_refs))
+        .unwrap_or_default();
+    #[cfg(test)]
+    if cache.is_active() {
+        reuse::stats::update(|s| s.caches_consumed_by_pass2 += 1);
+    }
+
+    let module_aligned = if matches!(hir_fn.kind, FunctionKind::Module) {
+        match (tree.module.as_ref(), parsed_module) {
+            (Some(resolved_mod), Some(parsed_mod)) => {
+                module_bindings_aligned(resolved_mod, parsed_mod)
+            }
+            _ => false,
+        }
+    } else {
+        true
+    };
+    let cache_valid = module_aligned && cache.matches_function(&hir_fn);
+    let has_param_scope = hir_fn.parameter_scope.is_some();
+    let mut unresolved = Vec::new();
+    #[cfg(test)]
+    let mut diff_checks: Vec<DiffCheck> = Vec::new();
+    #[cfg(test)]
+    let diff_verify = reuse::stats::is_diff_verify();
+
+    {
+        let cold_idents = &hir_fn.cold.unresolved_idents;
+        let scopes = &hir_fn.scopes;
+        let param_len = hir_fn.parameters.len();
+        let local_len = hir_fn.locals.len();
+        let closure_vars = &hir_fn.closure_variables;
+        let hir_kind = hir_fn.kind;
+        for (bi, block) in hir_fn.blocks.iter_mut().enumerate() {
+            let bb = BlockId(bi as u32);
+            for (ii, insn) in block.ops.iter_mut().enumerate() {
+                match insn.op {
+                    HirOp::UnresolvedIdent(op_index) => {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_ident_total += 1);
+                        let entry = cold_idents[op_index as usize];
+                        let is_param = has_param_scope && is_parameter_scope(scopes, entry.scope);
+                        if cache_valid && !is_param && can_cache_ident_access(entry.access) {
+                            if let Some(target) = cache.lookup_ident(entry.scope, entry.name)
+                                && target_valid_for_function(
+                                    target,
+                                    param_len,
+                                    local_len,
+                                    closure_vars,
+                                )
+                                && let Some(op) = materialize_ident_op(
+                                    target,
+                                    entry.access,
+                                    entry.val,
+                                    cache.has_direct_eval_chain(),
+                                )
+                            {
+                                #[cfg(test)]
+                                {
+                                    reuse::stats::record_hit_source(target);
+                                    if diff_verify {
+                                        diff_checks.push(DiffCheck::Ident {
+                                            op_index,
+                                            cached: op,
+                                        });
+                                    }
+                                }
+                                insn.op = op;
+                                continue;
+                            }
+                            #[cfg(test)]
+                            reuse::stats::record_fallback_reason(
+                                cache_valid,
+                                module_aligned,
+                                is_param,
+                                entry.access,
+                                cache.lookup_ident(entry.scope, entry.name),
+                                cache.has_direct_eval_chain(),
+                            );
+                        } else {
+                            #[cfg(test)]
+                            reuse::stats::record_fallback_reason(
+                                cache_valid,
+                                module_aligned,
+                                is_param,
+                                entry.access,
+                                None,
+                                cache.has_direct_eval_chain(),
+                            );
+                        }
+                        unresolved.push(UnresolvedSlot::Ident {
+                            block: bb,
+                            insn: ii,
+                            op_index,
+                        });
+                    }
+                    HirOp::ImportMeta { .. } => {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_import_meta_total += 1);
+                        if cache_valid
+                            && let Some(op) =
+                                cache.resolve_import_meta_checked(hir_kind, closure_vars)
+                        {
+                            #[cfg(test)]
+                            {
+                                reuse::stats::update(|s| s.pass2_import_meta_reused += 1);
+                                if diff_verify {
+                                    diff_checks.push(DiffCheck::ImportMeta { cached: op });
+                                }
+                            }
+                            insn.op = op;
+                            continue;
+                        }
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_import_meta_fallback += 1);
+                        unresolved.push(UnresolvedSlot::ImportMeta {
+                            block: bb,
+                            insn: ii,
+                        });
+                    }
+                    HirOp::UnresolvedPrivate(op_index) => {
+                        #[cfg(test)]
+                        reuse::stats::update(|s| s.pass2_private_total += 1);
+                        unresolved.push(UnresolvedSlot::Private {
+                            block: bb,
+                            insn: ii,
+                            op_index,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Release the compact Pass-1 cache immediately before fallback/hoists/scope expansion.
+    drop(cache);
+
+    #[cfg(test)]
+    let need_tree_swap = !unresolved.is_empty() || !diff_checks.is_empty();
+    #[cfg(not(test))]
+    let need_tree_swap = !unresolved.is_empty();
+
+    if need_tree_swap {
+        let saved_skeleton = tree.functions[func_id].replace(hir_fn);
+        let resolve_res: Result<(), Error> = (|| {
+            #[cfg(test)]
+            for check in diff_checks {
+                match check {
+                    DiffCheck::Ident { op_index, cached } => {
+                        let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
+                        let span = tree.func(func_id).cold.span(entry.span);
+                        let full_op = resolve_identifier(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
                             span,
-                            scope,
-                            access,
-                        } => unresolved.push((
-                            index,
-                            *name,
-                            tree.functions[function_id].operands.span(*span),
-                            *scope,
-                            UnresolvedAccess::Identifier(*access),
-                        )),
-                        IrOp::IdentifierReference {
-                            name,
+                            entry.access,
+                            entry.val,
+                            entry.env,
+                        )?;
+                        reuse::stats::update(|s| {
+                            s.diff_checked += 1;
+                            if full_op != cached {
+                                s.diff_mismatches += 1;
+                            }
+                        });
+                        if full_op != cached {
+                            return Err(Error::internal(format!(
+                                "resolution reuse mismatch for {:?} (access {:?}): cached {:?} != full {:?}",
+                                tree.names.name(entry.name),
+                                entry.access,
+                                cached,
+                                full_op
+                            )));
+                        }
+                    }
+                    DiffCheck::ImportMeta { cached } => {
+                        let full_op = resolve_import_meta(tree, func_id)?;
+                        reuse::stats::update(|s| {
+                            s.diff_import_meta_checked += 1;
+                            if full_op != cached {
+                                s.diff_import_meta_mismatches += 1;
+                            }
+                        });
+                        if full_op != cached {
+                            return Err(Error::internal(format!(
+                                "import.meta reuse mismatch: cached {:?} != full {:?}",
+                                cached, full_op
+                            )));
+                        }
+                    }
+                }
+            }
+            for slot in unresolved {
+                match slot {
+                    UnresolvedSlot::Ident {
+                        block,
+                        insn,
+                        op_index,
+                    } => {
+                        let entry = tree.func(func_id).cold.unresolved_idents[op_index as usize];
+                        let span = tree.func(func_id).cold.span(entry.span);
+                        let op = resolve_identifier(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
                             span,
-                            scope,
-                            access,
-                        } => unresolved.push((
-                            index,
-                            *name,
-                            tree.functions[function_id].operands.span(*span),
-                            *scope,
-                            UnresolvedAccess::IdentifierReference(*access),
-                        )),
-                        IrOp::ImportMeta { span, scope } => unresolved.push((
-                            index,
-                            import_meta_name.ok_or_else(|| {
-                                Error::internal("import.meta binding name was not interned")
-                            })?,
-                            tree.functions[function_id].operands.span(*span),
-                            *scope,
-                            UnresolvedAccess::ImportMeta,
-                        )),
-                        IrOp::PrivateField {
-                            name,
-                            span,
-                            scope,
-                            access,
-                        } => unresolved.push((
-                            index,
-                            *name,
-                            tree.functions[function_id].operands.span(*span),
-                            *scope,
-                            UnresolvedAccess::PrivateField(*access),
-                        )),
+                            entry.access,
+                            entry.val,
+                            entry.env,
+                        )?;
+                        tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                    }
+                    UnresolvedSlot::ImportMeta { block, insn } => {
+                        let op = resolve_import_meta(tree, func_id)?;
+                        tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                    }
+                    UnresolvedSlot::Private {
+                        block,
+                        insn,
+                        op_index,
+                    } => {
+                        let entry = tree.func(func_id).cold.unresolved_privates[op_index as usize];
+                        let op = private_reference::resolve_private_field_operation(
+                            tree,
+                            func_id,
+                            entry.scope,
+                            entry.name,
+                            entry.access,
+                            entry.obj,
+                            entry.val,
+                        )?;
+                        tree.func_mut(func_id).blocks[block.index()].ops[insn].op = op;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        hir_fn = match saved_skeleton {
+            Some(skel) => tree.functions[func_id]
+                .replace(skel)
+                .expect("materialized HIR present"),
+            None => tree.functions[func_id]
+                .take()
+                .expect("materialized HIR present"),
+        };
+        resolve_res?;
+    }
+
+    if func_id == 0 {
+        install_global_function_hoists_single(&mut hir_fn)?;
+    }
+    install_function_body_hoists_single(&mut hir_fn)?;
+    install_pseudo_binding_prologues_single(&mut hir_fn)?;
+    if func_id == 0
+        && let (Some(resolved_mod), Some(parsed_mod)) = (tree.module.as_ref(), parsed_module)
+    {
+        install_module_declaration_hoists_single(&mut hir_fn, resolved_mod, parsed_mod)?;
+    }
+    expand_scopes_and_build_local_info_single(&mut hir_fn, captured_locals)?;
+    fold_constant_branches(&mut hir_fn);
+    validate_compat_stack_limit(&mut hir_fn)?;
+    hir_fn.sync_live_counts();
+    #[cfg(test)]
+    if let Err(err) = crate::engine::compiler::hir::verify::verify_function(&hir_fn) {
+        return Err(Error::internal(format!("HIR verification failed: {err}")));
+    }
+    hir_fn.release_post_resolution_tables();
+    Ok(hir_fn)
+}
+
+/// Complete post-parse resolution on [`HirTree`]:
+/// 1. Seed global & module declarations and resolve module exports.
+/// 2. Resolve identifiers, `import.meta`, and private fields child-first.
+/// 3. Install global/function-body/pseudo-binding/module hoists.
+/// 4. Compute captured locals, build `LocalInfo`, and expand `EnterScope`,
+///    `PrepareCatchScope`, and `LeaveScope` markers.
+/// 5. Fold constant branches and validate the QuickJS compatibility stack bound.
+/// 6. Release cold resolution side tables and verify HIR invariants in tests.
+#[cfg(test)]
+pub(super) fn resolve_hir_tree(tree: &mut HirTree) -> Result<(), Error> {
+    seed_global_declarations(tree)?;
+    seed_module_bindings(tree)?;
+    module::resolve_module_exports(tree)?;
+
+    #[derive(Clone, Copy)]
+    enum UnresolvedSlot {
+        Ident {
+            block: BlockId,
+            insn: usize,
+            op_index: u32,
+        },
+        ImportMeta {
+            block: BlockId,
+            insn: usize,
+        },
+        Private {
+            block: BlockId,
+            insn: usize,
+            op_index: u32,
+        },
+    }
+
+    let mut unresolved = Vec::new();
+    for function_id in function_resolution_order(tree)? {
+        unresolved.clear();
+        {
+            let function = tree.func(function_id);
+            for (bi, block) in function.blocks.iter().enumerate() {
+                let bb = BlockId(bi as u32);
+                for (ii, insn) in block.ops.iter().enumerate() {
+                    match insn.op {
+                        HirOp::UnresolvedIdent(op_index) => {
+                            unresolved.push(UnresolvedSlot::Ident {
+                                block: bb,
+                                insn: ii,
+                                op_index,
+                            });
+                        }
+                        HirOp::ImportMeta { .. } => {
+                            unresolved.push(UnresolvedSlot::ImportMeta {
+                                block: bb,
+                                insn: ii,
+                            });
+                        }
+                        HirOp::UnresolvedPrivate(op_index) => {
+                            unresolved.push(UnresolvedSlot::Private {
+                                block: bb,
+                                insn: ii,
+                                op_index,
+                            });
+                        }
                         _ => {}
                     }
                 }
+            }
+        }
 
-                for (operation_index, name, span, scope, access) in unresolved.drain(..) {
-                    let operation = match access {
-                        UnresolvedAccess::Identifier(access) => {
-                            resolve_identifier(tree, function_id, scope, name, span, access)?
-                        }
-                        UnresolvedAccess::IdentifierReference(access) => {
-                            resolve_identifier_reference(
-                                tree,
-                                function_id,
-                                scope,
-                                name,
-                                span,
-                                access,
-                            )?
-                        }
-                        UnresolvedAccess::ImportMeta => resolve_import_meta(tree, function_id)?,
-                        UnresolvedAccess::PrivateField(access) => {
-                            private_reference::resolve_private_field_operation(
-                                tree,
-                                function_id,
-                                scope,
-                                name,
-                                access,
-                            )?
-                        }
-                    };
-                    tree.functions[function_id].ops[operation_index].op = operation;
+        for slot in unresolved.drain(..) {
+            match slot {
+                UnresolvedSlot::Ident {
+                    block,
+                    insn,
+                    op_index,
+                } => {
+                    let entry = tree.func(function_id).cold.unresolved_idents[op_index as usize];
+                    let span = tree.func(function_id).cold.span(entry.span);
+                    let op = resolve_identifier(
+                        tree,
+                        function_id,
+                        entry.scope,
+                        entry.name,
+                        span,
+                        entry.access,
+                        entry.val,
+                        entry.env,
+                    )?;
+                    tree.func_mut(function_id).blocks[block.index()].ops[insn].op = op;
                 }
-                finalize_eval_closure_suffixes(tree, function_id)?;
+                UnresolvedSlot::ImportMeta { block, insn } => {
+                    let op = resolve_import_meta(tree, function_id)?;
+                    tree.func_mut(function_id).blocks[block.index()].ops[insn].op = op;
+                }
+                UnresolvedSlot::Private {
+                    block,
+                    insn,
+                    op_index,
+                } => {
+                    let entry = tree.func(function_id).cold.unresolved_privates[op_index as usize];
+                    let op = private_reference::resolve_private_field_operation(
+                        tree,
+                        function_id,
+                        entry.scope,
+                        entry.name,
+                        entry.access,
+                        entry.obj,
+                        entry.val,
+                    )?;
+                    tree.func_mut(function_id).blocks[block.index()].ops[insn].op = op;
+                }
             }
         }
     }
+
     install_global_function_hoists(tree)?;
-    install_eval_declaration_hoists(tree)?;
     install_function_body_hoists(tree)?;
-    // Every prepend pass runs after identifier linking. Install ordinary
-    // pseudo activation cells after declaration hoists. A module's dual-entry
-    // link guard is then wrapped around that authored-evaluation entry so a
-    // link-time call never initializes `this`/direct-eval pseudo cells.
     install_pseudo_binding_prologues(tree)?;
     install_module_declaration_hoists(tree)?;
-    Ok(())
-}
+    expand_scopes_and_build_local_info(tree)?;
 
-/// QuickJS `add_eval_variables` allocates one hidden `<var>` local before
-/// resolving any identifier in sloppy authored function code which contains a
-/// syntactic direct-eval site. Keeping this as a separate prepass is essential:
-/// children authored before the eval call must resolve through the same object.
-fn install_eval_variable_objects(tree: &mut FunctionTree) -> Result<(), Error> {
-    let eval_object_name = tree
-        .names
-        .lookup(EVAL_VARIABLE_OBJECT_LOCAL_NAME)
-        .ok_or_else(|| Error::internal("eval variable object name was not interned"))?;
-    let arg_eval_object_name = tree
-        .names
-        .lookup(ARG_EVAL_VARIABLE_OBJECT_LOCAL_NAME)
-        .ok_or_else(|| Error::internal("arg eval variable object name was not interned"))?;
-    let arguments_name = tree
-        .names
-        .lookup("arguments")
-        .ok_or_else(|| Error::internal("arguments name was not interned"))?;
-    for function in &mut tree.functions {
-        let has_direct_eval = matches!(
-            function.kind,
-            FunctionKind::Ordinary | FunctionKind::Method | FunctionKind::Arrow
-        ) && function
-            .ops
-            .iter()
-            .any(|operation| matches!(operation.op, IrOp::EvalCall { .. }));
-        let needs_objects = has_direct_eval && !function.strict;
-        if !needs_objects {
-            if function.eval_variable_object_local.is_some()
-                || function.arg_eval_variable_object_local.is_some()
-                || function.synthetic_parameter_arguments_local.is_some()
-            {
-                return Err(Error::internal(
-                    "function retained unnecessary parameter-eval state",
-                ));
-            }
+    for slot in &mut tree.functions {
+        let Some(function) = slot.as_deref_mut() else {
             continue;
+        };
+        fold_constant_branches(function);
+        validate_compat_stack_limit(function)?;
+        #[cfg(test)]
+        if let Err(err) = crate::engine::compiler::hir::verify::verify_function(function) {
+            return Err(Error::internal(format!("HIR verification failed: {err}")));
         }
-        if function.eval_variable_object_local.is_some()
-            || function.arg_eval_variable_object_local.is_some()
-            || function.synthetic_parameter_arguments_local.is_some()
-        {
-            return Err(Error::internal(
-                "eval variable objects were installed more than once",
-            ));
-        }
-        function.eval_variable_object_local = Some(allocate_hidden_eval_object(
-            function,
-            eval_object_name,
-            BindingKind::EvalVariableObject,
-        )?);
-        if function.parameter_scope.is_some() {
-            function.arg_eval_variable_object_local = Some(allocate_hidden_eval_object(
-                function,
-                arg_eval_object_name,
-                BindingKind::ArgEvalVariableObject,
-            )?);
-            install_parameter_eval_arguments(function, arguments_name)?;
-        }
+        function.release_post_resolution_tables();
     }
+
     Ok(())
-}
-
-fn allocate_hidden_eval_object(
-    function: &mut FunctionIr,
-    name: NameId,
-    kind: BindingKind,
-) -> Result<u16, Error> {
-    if function.locals.len() >= MAX_LOCAL_VARIABLES {
-        return Err(Error::new(
-            ErrorKind::JsInternal,
-            "too many local variables",
-        ));
-    }
-    let index = u16::try_from(function.locals.len())
-        .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
-    function.locals.push(name);
-    function.add_binding(
-        function.var_scope,
-        function.var_scope,
-        name,
-        BindingStorage::Local(index),
-        kind,
-        None,
-    );
-    Ok(index)
-}
-
-/// QuickJS gives sloppy ordinary functions with parameter direct eval two
-/// bindings for one unmapped arguments object: the usual FunctionRoot binding
-/// and, when no authored parameter shadows it, a Parameter-scoped lexical
-/// alias. A named physical `arguments` parameter does not suppress the body
-/// object on this path; a BindingPattern body local is reused and later
-/// overwritten by the authenticated parameter copy.
-fn install_parameter_eval_arguments(
-    function: &mut FunctionIr,
-    arguments_name: NameId,
-) -> Result<(), Error> {
-    if !matches!(function.kind, FunctionKind::Ordinary | FunctionKind::Method) {
-        return Ok(());
-    }
-    let parameter_scope = function
-        .parameter_scope
-        .ok_or_else(|| Error::internal("parameter eval arguments has no parameter scope"))?;
-    if function.arguments_local.is_none() {
-        let reusable = function.scopes[function.var_scope.index()]
-            .bindings
-            .iter()
-            .rev()
-            .filter_map(|binding| function.bindings.get(binding.0))
-            .find_map(|binding| {
-                (binding.name == arguments_name
-                    && binding.kind == BindingKind::Normal
-                    && matches!(binding.storage, BindingStorage::Local(_)))
-                .then_some(binding.storage)
-            });
-        let local = match reusable {
-            Some(BindingStorage::Local(local)) => local,
-            Some(_) => unreachable!("reusable arguments storage is local"),
-            None => {
-                if function.locals.len() >= MAX_LOCAL_VARIABLES {
-                    return Err(Error::new(
-                        ErrorKind::JsInternal,
-                        "too many local variables",
-                    ));
-                }
-                let local = u16::try_from(function.locals.len())
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
-                function.locals.push(arguments_name);
-                function.add_binding(
-                    function.var_scope,
-                    function.var_scope,
-                    arguments_name,
-                    BindingStorage::Local(local),
-                    BindingKind::Normal,
-                    None,
-                );
-                local
-            }
-        };
-        function.arguments_local = Some(local);
-    }
-
-    if function.scopes[parameter_scope.index()]
-        .bindings
-        .iter()
-        .any(|binding| function.bindings[binding.0].name == arguments_name)
-    {
-        return Ok(());
-    }
-    if function.locals.len() >= MAX_LOCAL_VARIABLES {
-        return Err(Error::new(
-            ErrorKind::JsInternal,
-            "too many local variables",
-        ));
-    }
-    let local = u16::try_from(function.locals.len())
-        .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
-    function.locals.push(arguments_name);
-    function.add_binding(
-        parameter_scope,
-        parameter_scope,
-        arguments_name,
-        BindingStorage::Local(local),
-        BindingKind::Lexical { is_const: false },
-        None,
-    );
-    function.synthetic_parameter_arguments_local = Some(local);
-    Ok(())
-}
-
-const fn eval_scope_kind(kind: ScopeKind) -> EvalScopeKind {
-    match kind {
-        ScopeKind::FunctionRoot => EvalScopeKind::FunctionRoot,
-        ScopeKind::Parameter => EvalScopeKind::Parameter,
-        ScopeKind::FunctionBody => EvalScopeKind::FunctionBody,
-        ScopeKind::ProgramBody => EvalScopeKind::ProgramBody,
-        ScopeKind::Block | ScopeKind::ClassPrivate => EvalScopeKind::Block,
-        ScopeKind::If => EvalScopeKind::If,
-        ScopeKind::For => EvalScopeKind::For,
-        ScopeKind::Switch => EvalScopeKind::Switch,
-        ScopeKind::Catch => EvalScopeKind::Catch,
-        ScopeKind::With => EvalScopeKind::With,
-    }
-}
-
-/// Publish the immutable scope chains for one function at its QuickJS
-/// creation-entry event. Besides retaining names for later String compilation,
-/// this deliberately pre-populates closure slots before children and ordinary
-/// identifier resolution so source-order first-slot-wins behavior is stable.
-fn link_eval_environments(tree: &mut FunctionTree, function_id: FunctionId) -> Result<(), Error> {
-    let has_eval = tree.functions[function_id]
-        .ops
-        .iter()
-        .any(|operation| matches!(operation.op, IrOp::EvalCall { .. }));
-    if !has_eval {
-        return Ok(());
-    }
-
-    // Lazy pseudo-bindings must exist before any descriptor snapshots a scope.
-    // The nearest ordinary-function or method frame owns `arguments`;
-    // named-expression self bindings from every enclosing function are also
-    // visible even when no ordinary identifier opcode forced them first.
-    ensure_eval_visible_pseudo_bindings(tree, function_id)?;
-
-    let sites = tree.functions[function_id]
-        .ops
-        .iter()
-        .enumerate()
-        .filter_map(|(operation_index, operation)| match operation.op {
-            IrOp::EvalCall {
-                scope,
-                environment: None,
-                ..
-            } => Some((operation_index, scope)),
-            IrOp::EvalCall {
-                environment: Some(_),
-                ..
-            } => None,
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut by_scope = FxHashMap::<ScopeId, u16>::default();
-    let mut linked_sites = Vec::with_capacity(sites.len());
-    for (operation_index, scope) in sites {
-        let environment = if let Some(&environment) = by_scope.get(&scope) {
-            environment
-        } else {
-            let environment = u16::try_from(tree.functions[function_id].eval_environments.len())
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "too many eval environments"))?;
-            let descriptor = link_eval_environment(tree, function_id, scope)?;
-            tree.functions[function_id]
-                .eval_environments
-                .push(descriptor);
-            by_scope.insert(scope, environment);
-            environment
-        };
-        linked_sites.push((operation_index, environment));
-    }
-    for (operation_index, environment) in linked_sites {
-        let Some(operation) = tree.functions[function_id].ops.get_mut(operation_index) else {
-            return Err(Error::internal("eval operation moved while linking scopes"));
-        };
-        let IrOp::EvalCall {
-            environment: linked,
-            ..
-        } = &mut operation.op
-        else {
-            return Err(Error::internal(
-                "eval operation changed while linking scopes",
-            ));
-        };
-        if linked.replace(environment).is_some() {
-            return Err(Error::internal("eval operation was linked more than once"));
-        }
-    }
-    Ok(())
-}
-
-/// QuickJS builds a caller bytecode's direct-eval closure prefix before
-/// resolving ordinary identifiers, then `add_closure_variables` appends the
-/// caller's final closure vector when eval source is compiled. Usually the
-/// early scope walk already projected every such slot. One observable exception
-/// is `arguments`: a closure created in a non-simple parameter initializer does
-/// not see the owner's body arguments binding merely because it contains eval,
-/// but an authored (or descendant-arrow) `arguments` reference can add that
-/// relay later. Append that exact late slot without inventing another function
-/// scope segment.
-fn finalize_eval_closure_suffixes(
-    tree: &mut FunctionTree,
-    function_id: FunctionId,
-) -> Result<(), Error> {
-    if tree.functions[function_id].eval_environments.is_empty() {
-        return Ok(());
-    }
-
-    let suffix = {
-        let function = &tree.functions[function_id];
-        function
-            .closure_variables
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(index, descriptor)| {
-                (!matches!(
-                    descriptor.source,
-                    ClosureSource::Global
-                        | ClosureSource::GlobalDeclaration
-                        | ClosureSource::ParentGlobal(_)
-                ))
-                .then_some((index, descriptor))
-            })
-            .map(|(index, descriptor)| {
-                let name = match descriptor.name {
-                    ClosureVariableName::Constant(name) => {
-                        match function.constants.get(name as usize) {
-                            Some(IrConstant::Primitive(Value::String(name))) => name.clone(),
-                            _ => {
-                                return Err(Error::internal(
-                                    "eval-visible closure name is not a string constant",
-                                ));
-                            }
-                        }
-                    }
-                    ClosureVariableName::None => {
-                        return Err(Error::internal(
-                            "eval-visible closure slot retained no compiler string name",
-                        ));
-                    }
-                };
-                let index = u16::try_from(index)
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "too many closure variables"))?;
-                Ok((index, descriptor, name))
-            })
-            .collect::<Result<Vec<_>, Error>>()?
-    };
-
-    for environment in &mut tree.functions[function_id].eval_environments {
-        let used = environment
-            .scopes
-            .iter()
-            .flat_map(|scope| scope.bindings.iter())
-            .filter_map(|binding| match binding.source {
-                EvalBindingSource::Closure(index) => Some(index),
-                EvalBindingSource::Local(_) | EvalBindingSource::Argument(_) => None,
-            })
-            .collect::<Vec<_>>();
-        let mut late = Vec::new();
-        for &(index, descriptor, ref name) in &suffix {
-            if used.contains(&index) {
-                continue;
-            }
-            if descriptor.kind != ClosureVariableKind::Normal
-                || descriptor.is_lexical
-                || descriptor.is_const
-                || name.to_utf8_lossy() != "arguments"
-                || matches!(descriptor.source, ClosureSource::EvalEnvironment(_))
-            {
-                return Err(Error::internal(
-                    "unexpected late direct-eval closure suffix binding",
-                ));
-            }
-            late.push(EvalBinding {
-                name: name.clone(),
-                source: EvalBindingSource::Closure(index),
-                is_lexical: false,
-                is_const: false,
-                kind: ClosureVariableKind::Normal,
-                is_catch_parameter: false,
-            });
-        }
-        if late.is_empty() {
-            continue;
-        }
-        let anchor = environment
-            .scopes
-            .last_mut()
-            .filter(|scope| {
-                matches!(
-                    scope.kind,
-                    EvalScopeKind::FunctionRoot | EvalScopeKind::Parameter
-                )
-            })
-            .ok_or_else(|| Error::internal("eval closure suffix has no outer function anchor"))?;
-        let mut bindings = anchor.bindings.to_vec();
-        bindings.extend(late);
-        anchor.bindings = bindings.into_boxed_slice();
-    }
-    Ok(())
-}
-
-fn link_eval_environment(
-    tree: &mut FunctionTree,
-    consuming_function: FunctionId,
-    call_scope: ScopeId,
-) -> Result<EvalEnvironment<JsString>, Error> {
-    let caller_strict = tree.functions[consuming_function].strict;
-    let caller_kind = tree.functions[consuming_function].kind;
-    let super_call_allowed = tree.functions[consuming_function].super_call_allowed;
-    let super_allowed = tree.functions[consuming_function].super_allowed;
-    let current_parameter_phase = tree.functions[consuming_function]
-        .parameter_scope
-        .is_some_and(|parameter| {
-            tree.functions[consuming_function].scope_is_within(call_scope, parameter)
-        });
-    let mut scope_path = Vec::<(FunctionId, ScopeId)>::new();
-    let mut owner = consuming_function;
-    let mut scope = call_scope;
-    loop {
-        loop {
-            let ir_scope = tree.functions[owner]
-                .scopes
-                .get(scope.index())
-                .ok_or_else(|| Error::internal("eval call scope is out of bounds"))?;
-            scope_path.push((owner, scope));
-            let Some(parent) = ir_scope.parent else {
-                break;
-            };
-            scope = parent;
-        }
-        let Some(parent) = tree.functions[owner].parent else {
-            break;
-        };
-        owner = parent.function;
-        scope = parent.definition_scope;
-    }
-
-    let mut scopes = Vec::with_capacity(scope_path.len());
-    let mut current_function_segment = None;
-    for (owner, scope) in scope_path {
-        let (kind, binding_snapshots, pattern_parameter_initialization) = {
-            let function = &tree.functions[owner];
-            let ir_scope = function
-                .scopes
-                .get(scope.index())
-                .ok_or_else(|| Error::internal("eval scope path is out of bounds"))?;
-            let mut ordered = ir_scope.bindings.iter().rev().copied().collect::<Vec<_>>();
-            if ir_scope.kind == ScopeKind::FunctionRoot
-                && function.eval_variable_object_local.is_some()
-            {
-                // Existing authored root bindings precede `<var>`, which in
-                // turn precedes `<arg_var>`. Lazy pseudo-bindings are fallback
-                // bindings after both dynamic objects.
-                ordered.sort_by_key(|binding| {
-                    let binding = &function.bindings[binding.0];
-                    match binding.kind {
-                        BindingKind::EvalVariableObject => 1_u8,
-                        BindingKind::ArgEvalVariableObject => 2,
-                        BindingKind::FunctionName { .. } => 3,
-                        BindingKind::Normal
-                            if matches!(
-                                binding.storage,
-                                BindingStorage::Local(index)
-                                    if function.arguments_local == Some(index)
-                                        && function
-                                            .eval_variable_object_local
-                                            .is_some_and(|object| index > object)
-                            ) =>
-                        {
-                            3
-                        }
-                        BindingKind::Normal
-                        | BindingKind::Lexical { .. }
-                        | BindingKind::WithObject
-                        | BindingKind::PrivateField { .. }
-                        | BindingKind::PrivateMethod { .. }
-                        | BindingKind::PrivateGetter { .. }
-                        | BindingKind::PrivateSetter { .. }
-                        | BindingKind::PrivateGetterSetter { .. } => 0,
-                    }
-                });
-            }
-            let mut bindings = ordered
-                .into_iter()
-                .map(|binding| {
-                    function
-                        .bindings
-                        .get(binding.0)
-                        .map(|binding| {
-                            (
-                                binding.name,
-                                binding.storage,
-                                binding.kind,
-                                binding.is_catch_parameter,
-                            )
-                        })
-                        .ok_or_else(|| Error::internal("eval binding is out of bounds"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if ir_scope.kind == ScopeKind::Parameter {
-                // The Parameter scope is deliberately parentless, but QuickJS
-                // projects a small set of activation-root pseudo bindings into
-                // eval's argument-scope closure: `<arg_var>`, HomeObject,
-                // new.target, this, and the private function-expression name.
-                // Raw arguments, body declarations, the body arguments object,
-                // and `<var>` remain excluded.
-                let mut pseudo = function.scopes[function.var_scope.index()]
-                    .bindings
-                    .iter()
-                    .rev()
-                    .filter_map(|binding| function.bindings.get(binding.0))
-                    .filter(|binding| {
-                        binding.kind == BindingKind::ArgEvalVariableObject
-                            || matches!(binding.kind, BindingKind::FunctionName { .. })
-                            || matches!(binding.storage, BindingStorage::Local(index)
-                                if function.home_object_local == Some(index)
-                                    || function.active_function_local == Some(index)
-                                    || function.new_target_local == Some(index)
-                                    || function.this_local == Some(index))
-                    })
-                    .map(|binding| {
-                        (
-                            binding.name,
-                            binding.storage,
-                            binding.kind,
-                            binding.is_catch_parameter,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                pseudo.sort_by_key(|(_, _, kind, _)| {
-                    u8::from(*kind != BindingKind::ArgEvalVariableObject)
-                });
-                bindings.extend(pseudo);
-            }
-            (
-                ir_scope.kind,
-                bindings,
-                function.pattern_parameter_initialization,
-            )
-        };
-
-        // A no-`=` BindingPattern executes directly in FunctionRoot before
-        // the authored FunctionBody scope is entered. Eval descriptors retain
-        // a stable Body -> Root segment for every function in the lexical
-        // chain, including an arrow or nested closure created by a computed
-        // key. Represent each such not-yet-visible body as one empty scope.
-        if kind == ScopeKind::FunctionRoot
-            && pattern_parameter_initialization
-            && scopes
-                .last()
-                .is_none_or(|scope: &EvalScope<JsString>| scope.kind != EvalScopeKind::FunctionBody)
-        {
-            scopes.push(EvalScope {
-                kind: EvalScopeKind::FunctionBody,
-                bindings: Box::new([]),
-            });
-        }
-
-        let scope_ordinal = u16::try_from(scopes.len())
-            .map_err(|_| Error::new(ErrorKind::JsInternal, "too many eval scopes"))?;
-        if owner == consuming_function
-            && matches!(kind, ScopeKind::FunctionRoot | ScopeKind::Parameter)
-        {
-            current_function_segment = Some(scope_ordinal);
-        }
-
-        let mut bindings = Vec::with_capacity(binding_snapshots.len());
-        for (name, storage, binding_kind, is_catch_parameter) in binding_snapshots {
-            // The synthetic eval root installs imported bindings in its own
-            // parser root only for identifier resolution.  Their semantic
-            // scope provenance is reconstructed from `eval_caller_profile`
-            // below, so serializing them here would falsely turn caller catch
-            // or block bindings into FunctionRoot bindings.
-            if matches!(storage, BindingStorage::External(_)) {
-                continue;
-            }
-            let module_import_view = binding_storage_is_module_import_view(tree, owner, storage)?;
-            let (source, resolved_kind) = if owner == consuming_function {
-                match storage {
-                    BindingStorage::Argument(index) => {
-                        (EvalBindingSource::Argument(index), binding_kind)
-                    }
-                    BindingStorage::Local(index) => (EvalBindingSource::Local(index), binding_kind),
-                    BindingStorage::External(_) => unreachable!("filtered above"),
-                    BindingStorage::Module(binding) => (
-                        EvalBindingSource::Closure(module_binding_closure_index(tree, binding)?),
-                        binding_kind,
-                    ),
-                    BindingStorage::Global => continue,
-                }
-            } else {
-                if storage == BindingStorage::Global {
-                    continue;
-                }
-                let (index, resolved_kind) = capture_binding_path(
-                    tree,
-                    owner,
-                    consuming_function,
-                    ResolvedBinding {
-                        storage,
-                        kind: binding_kind,
-                    },
-                    name,
-                    true,
-                    true,
-                )?;
-                if !binding_kinds_compatible(resolved_kind, binding_kind)
-                    && !matches!(
-                        (binding_kind, resolved_kind),
-                        (BindingKind::FunctionName { .. }, BindingKind::Normal)
-                    )
-                {
-                    return Err(Error::internal(
-                        "eval closure relay changed binding metadata",
-                    ));
-                }
-                (EvalBindingSource::Closure(index), resolved_kind)
-            };
-            bindings.push(EvalBinding {
-                name: JsString::try_from_utf8(tree.names.name(name))?,
-                source,
-                is_lexical: matches!(
-                    resolved_kind,
-                    BindingKind::Lexical { .. }
-                        | BindingKind::PrivateField { .. }
-                        | BindingKind::PrivateMethod { .. }
-                        | BindingKind::PrivateGetter { .. }
-                        | BindingKind::PrivateSetter { .. }
-                        | BindingKind::PrivateGetterSetter { .. }
-                ),
-                is_const: matches!(
-                    resolved_kind,
-                    BindingKind::Lexical { is_const: true }
-                        | BindingKind::FunctionName { is_const: true }
-                        | BindingKind::PrivateField { .. }
-                        | BindingKind::PrivateMethod { .. }
-                        | BindingKind::PrivateGetter { .. }
-                        | BindingKind::PrivateSetter { .. }
-                        | BindingKind::PrivateGetterSetter { .. }
-                ),
-                kind: if module_import_view {
-                    ClosureVariableKind::ModuleImportView
-                } else {
-                    closure_kind(resolved_kind)
-                },
-                is_catch_parameter,
-            });
-        }
-        scopes.push(EvalScope {
-            kind: eval_scope_kind(kind),
-            bindings: bindings.into_boxed_slice(),
-        });
-    }
-
-    // A direct eval root is a real frame, but its imported caller bindings do
-    // not become declarations in that synthetic FunctionRoot.  Append the
-    // exact original scope suffix (including empty scopes) and relay each
-    // flattened external slot through any intervening eval-created function.
-    let imported_profile = tree.functions[0].eval_caller_profile.clone();
-    let imported_bindings = tree.functions[0].external_bindings.clone();
-    let imported_target = match imported_profile.variable_target {
-        EvalCallerVariableTarget::ExternalBinding(index) => Some(index),
-        EvalCallerVariableTarget::Global | EvalCallerVariableTarget::StrictLocal => None,
-    };
-    let mut imported_variable_target = None;
-    for (scope_index, kind) in imported_profile.scope_kinds.iter().copied().enumerate() {
-        let scope_index = u16::try_from(scope_index)
-            .map_err(|_| Error::new(ErrorKind::JsInternal, "too many eval scopes"))?;
-        let snapshots = imported_bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, binding)| binding.scope == scope_index)
-            .map(|(index, binding)| (index, binding.clone()))
-            .collect::<Vec<_>>();
-        let emitted_scope = u16::try_from(scopes.len())
-            .map_err(|_| Error::new(ErrorKind::JsInternal, "too many eval scopes"))?;
-        let mut bindings = Vec::with_capacity(snapshots.len());
-        for (external_index, binding) in snapshots {
-            let external_index = u16::try_from(external_index)
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "too many closure variables"))?;
-            let binding_kind =
-                binding_kind_from_closure_flags(binding.kind, binding.is_lexical, binding.is_const)
-                    .ok_or_else(|| {
-                        Error::internal("imported eval binding flags are inconsistent")
-                    })?;
-            let source = if consuming_function == 0 {
-                EvalBindingSource::Closure(external_index)
-            } else {
-                let name = tree.names.intern(&binding.name.to_utf8_lossy());
-                let (closure, relayed_kind) = capture_binding_path(
-                    tree,
-                    0,
-                    consuming_function,
-                    ResolvedBinding {
-                        storage: BindingStorage::External(external_index),
-                        kind: binding_kind,
-                    },
-                    name,
-                    true,
-                    false,
-                )?;
-                if !binding_kinds_compatible(relayed_kind, binding_kind) {
-                    return Err(Error::internal(
-                        "imported eval binding relay changed metadata",
-                    ));
-                }
-                EvalBindingSource::Closure(closure)
-            };
-            if imported_target == Some(external_index)
-                && imported_variable_target
-                    .replace((emitted_scope, source))
-                    .is_some()
-            {
-                return Err(Error::internal(
-                    "imported eval variable target was projected more than once",
-                ));
-            }
-            bindings.push(EvalBinding {
-                name: binding.name,
-                source,
-                is_lexical: binding.is_lexical,
-                is_const: binding.is_const,
-                kind: binding.kind,
-                is_catch_parameter: binding.is_catch_parameter,
-            });
-        }
-        scopes.push(EvalScope {
-            kind,
-            bindings: bindings.into_boxed_slice(),
-        });
-    }
-
-    let current_function_segment = current_function_segment
-        .ok_or_else(|| Error::internal("eval environment has no current function segment"))?;
-    let variable_environment = match caller_kind {
-        FunctionKind::Script => EvalVariableEnvironment::Global,
-        FunctionKind::Module => EvalVariableEnvironment::StrictLocal(current_function_segment),
-        FunctionKind::Ordinary | FunctionKind::Method | FunctionKind::Arrow => {
-            if caller_strict {
-                EvalVariableEnvironment::StrictLocal(current_function_segment)
-            } else {
-                let local = if current_parameter_phase {
-                    tree.functions[consuming_function]
-                        .arg_eval_variable_object_local
-                        .ok_or_else(|| {
-                            Error::internal("parameter eval environment has no `<arg_var>` local")
-                        })?
-                } else {
-                    tree.functions[consuming_function]
-                        .eval_variable_object_local
-                        .ok_or_else(|| {
-                            Error::internal("body eval environment has no `<var>` local")
-                        })?
-                };
-                EvalVariableEnvironment::VariableObject {
-                    scope: current_function_segment,
-                    source: EvalBindingSource::Local(local),
-                }
-            }
-        }
-        FunctionKind::Eval(_) if caller_strict => {
-            EvalVariableEnvironment::StrictLocal(current_function_segment)
-        }
-        FunctionKind::Eval(EvalKind::Direct) => {
-            match tree.functions[consuming_function]
-                .eval_caller_profile
-                .variable_target
-            {
-                EvalCallerVariableTarget::Global => EvalVariableEnvironment::Global,
-                EvalCallerVariableTarget::ExternalBinding(_) => imported_variable_target
-                    .map(|(scope, source)| EvalVariableEnvironment::VariableObject {
-                        scope,
-                        source,
-                    })
-                    .ok_or_else(|| {
-                        Error::internal("sloppy eval root lost its imported variable target")
-                    })?,
-                EvalCallerVariableTarget::StrictLocal => {
-                    return Err(Error::internal(
-                        "sloppy eval root retained a strict-local variable target",
-                    ));
-                }
-            }
-        }
-        FunctionKind::Eval(EvalKind::Indirect) => {
-            if tree.functions[consuming_function]
-                .eval_caller_profile
-                .variable_target
-                != EvalCallerVariableTarget::Global
-            {
-                return Err(Error::internal(
-                    "indirect eval root retained a caller variable target",
-                ));
-            }
-            EvalVariableEnvironment::Global
-        }
-        FunctionKind::Eval(EvalKind::None) => {
-            return Err(Error::internal("eval root has no eval kind"));
-        }
-    };
-    Ok(EvalEnvironment {
-        scopes: scopes.into_boxed_slice(),
-        variable_environment,
-        caller_strict,
-        super_call_allowed,
-        super_allowed,
-    })
 }
 
 /// QuickJS adds every Program declaration to the root GLOBAL_DECL list in
-/// source order before child-first identifier resolution. Pre-seeding prevents
-/// a child capture of a later name from changing declaration-check priority.
-fn seed_global_declarations(tree: &mut FunctionTree) -> Result<(), Error> {
+/// source order before child-first identifier resolution.
+fn seed_global_declarations(tree: &mut HirTree) -> Result<(), Error> {
     let declarations = tree
-        .functions
-        .first()
-        .ok_or_else(|| Error::internal("compiler produced no root function"))?
+        .func(0)
         .global_declarations
         .iter()
-        .map(|declaration| {
+        .map(|d| {
             (
-                declaration.name,
-                declaration.is_lexical,
-                declaration.is_const,
-                declaration.function_constant.is_some(),
+                d.name,
+                d.is_lexical,
+                d.is_const,
+                d.function_constant.is_some(),
             )
         })
         .collect::<Vec<_>>();
@@ -1036,10 +736,10 @@ fn seed_global_declarations(tree: &mut FunctionTree) -> Result<(), Error> {
     for (declaration_index, (name, is_lexical, is_const, is_function)) in
         declarations.into_iter().enumerate()
     {
-        let name_index =
-            ensure_string_constant(&mut tree.functions[0], tree.names.js_string(name)?)?;
+        let js_name = tree.names.js_string(name)?;
+        let name_index = ensure_string_constant(tree.func_mut(0), js_name)?;
         let closure_index = push_closure_variable(
-            &mut tree.functions[0],
+            tree.func_mut(0),
             ClosureVariable {
                 source: ClosureSource::GlobalDeclaration,
                 name: ClosureVariableName::Constant(name_index),
@@ -1052,34 +752,26 @@ fn seed_global_declarations(tree: &mut FunctionTree) -> Result<(), Error> {
                 },
             },
         )?;
-        tree.functions[0].global_declarations[declaration_index].closure_index =
-            Some(closure_index);
+        tree.func_mut(0).global_declarations[declaration_index].closure_index = Some(closure_index);
     }
     Ok(())
 }
 
 /// Convert the parser's typed module bindings into root VarRef descriptors.
-fn seed_module_bindings(tree: &mut FunctionTree) -> Result<(), Error> {
+fn seed_module_bindings(tree: &mut HirTree) -> Result<(), Error> {
     let Some(module) = tree.module.as_ref() else {
         return Ok(());
     };
     let bindings = module
         .bindings
         .iter()
-        .map(|binding| {
-            (
-                binding.name,
-                binding.declaration,
-                binding.import,
-                binding.is_import_meta,
-            )
-        })
+        .map(|b| (b.name, b.declaration, b.import, b.is_import_meta))
         .collect::<Vec<_>>();
     for (binding_index, (name, declaration, import, is_import_meta)) in
         bindings.into_iter().enumerate()
     {
-        let name_index =
-            ensure_string_constant(&mut tree.functions[0], tree.names.js_string(name)?)?;
+        let js_name = tree.names.js_string(name)?;
+        let name_index = ensure_string_constant(tree.func_mut(0), js_name)?;
         let (source, is_lexical, is_const, kind) = if is_import_meta {
             if declaration.is_some() || import.is_some() {
                 return Err(Error::internal(
@@ -1134,7 +826,7 @@ fn seed_module_bindings(tree: &mut FunctionTree) -> Result<(), Error> {
             }
         };
         let closure_index = push_closure_variable(
-            &mut tree.functions[0],
+            tree.func_mut(0),
             ClosureVariable {
                 source,
                 name: ClosureVariableName::Constant(name_index),
@@ -1145,28 +837,24 @@ fn seed_module_bindings(tree: &mut FunctionTree) -> Result<(), Error> {
         )?;
         tree.module
             .as_mut()
-            .and_then(|module| module.bindings.get_mut(binding_index))
+            .and_then(|m| m.bindings.get_mut(binding_index))
             .ok_or_else(|| Error::internal("module binding moved while seeding"))?
             .closure_index = Some(closure_index);
     }
     Ok(())
 }
 
-/// QuickJS emits every Program function initializer before authored body
-/// bytecode. Each declaration retains its own child constant, while the raw
-/// write resolves by name to the first same-name `GLOBAL_DECL` slot.
-fn install_global_function_hoists(tree: &mut FunctionTree) -> Result<(), Error> {
-    let declarations = tree
-        .functions
-        .first()
-        .ok_or_else(|| Error::internal("compiler produced no root function"))?
+/// Prepend hoisted Program function declarations to the root entry block.
+#[cfg(test)]
+fn install_global_function_hoists(tree: &mut HirTree) -> Result<(), Error> {
+    install_global_function_hoists_single(tree.func_mut(0))
+}
+
+fn install_global_function_hoists_single(root: &mut HirFunction) -> Result<(), Error> {
+    let declarations = root
         .global_declarations
         .iter()
-        .filter_map(|declaration| {
-            declaration
-                .function_constant
-                .map(|constant| (declaration.name, constant))
-        })
+        .filter_map(|d| d.function_constant.map(|c| (d.name, c)))
         .collect::<Vec<_>>();
     if declarations.is_empty() {
         return Ok(());
@@ -1174,295 +862,213 @@ fn install_global_function_hoists(tree: &mut FunctionTree) -> Result<(), Error> 
 
     let mut prefix = Vec::with_capacity(declarations.len().saturating_mul(2));
     for (name, constant) in declarations {
-        let target = tree.functions[0]
+        let target = root
             .first_global_declaration(name)
-            .and_then(|declaration| declaration.closure_index)
+            .and_then(|d| d.closure_index)
             .ok_or_else(|| Error::internal("global function hoist target was not seeded"))?;
-        prefix.push(SpannedIrOp {
-            op: IrOp::MakeClosure(constant),
-            pc_site: None,
-        });
-        // PutVarInit is the declaration-time raw VarRef write. It is not an
-        // ordinary assignment and intentionally bypasses TDZ, const, and
-        // global-property setter fallback.
-        prefix.push(SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::PutVarInit(target)),
-            pc_site: None,
-        });
+        let val = root.fresh_vreg();
+        prefix.push(HirInsn::new(val, None, HirOp::MakeClosure(constant)));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutGlobal {
+                slot: target,
+                val,
+                define: true,
+            },
+        ));
     }
-    prepend_hoist_prefix(&mut tree.functions[0], prefix)
+    root.blocks[BlockId::ENTRY.index()].ops.splice(0..0, prefix);
+    Ok(())
 }
 
-/// QuickJS's module function has two entry modes. Link-time calls it with a
-/// truthy `this` to initialize var/function cells and return immediately;
-/// evaluation calls it with `undefined` and jumps directly to authored code.
-fn install_module_declaration_hoists(tree: &mut FunctionTree) -> Result<(), Error> {
-    let Some(module) = tree.module.as_ref() else {
+/// Dual-entry module guard: link-time passes truthy `this` to initialize var
+/// and function cells and return `undefined`; evaluation passes `undefined` and
+/// jumps straight to authored module code.
+#[cfg(test)]
+fn install_module_declaration_hoists(tree: &mut HirTree) -> Result<(), Error> {
+    let Some(module) = tree.module.take() else {
         return Ok(());
     };
+    let res = install_module_declaration_hoists_single(tree.func_mut(0), &module, &module);
+    tree.module = Some(module);
+    res
+}
+
+fn install_module_declaration_hoists_single(
+    root: &mut HirFunction,
+    resolved_module: &module::IrModule,
+    parsed_module: &module::IrModule,
+) -> Result<(), Error> {
     let mut initializers = Vec::new();
-    for binding_id in &module.declaration_order {
-        let binding = module.binding(*binding_id)?;
-        let declaration = binding.declaration.ok_or_else(|| {
+    for binding_id in &parsed_module.declaration_order {
+        let parsed_binding = parsed_module.binding(*binding_id)?;
+        let resolved_binding = resolved_module.binding(*binding_id)?;
+        if parsed_binding.name != resolved_binding.name
+            || parsed_binding.is_import_meta != resolved_binding.is_import_meta
+            || parsed_binding.import != resolved_binding.import
+        {
+            return Err(Error::internal(
+                "module declaration binding misaligned between Pass 1 and Pass 2",
+            ));
+        }
+        let declaration = parsed_binding.declaration.ok_or_else(|| {
             Error::internal("module declaration order referenced an import-only binding")
         })?;
         let value = match declaration {
-            module::ModuleDeclarationOrigin::Var if binding.import.is_none() => Some(None),
+            module::ModuleDeclarationOrigin::Var if parsed_binding.import.is_none() => Some(None),
             module::ModuleDeclarationOrigin::Function {
                 constant,
                 inferred_name,
+                ..
             } => Some(Some((constant, inferred_name))),
             module::ModuleDeclarationOrigin::Var
             | module::ModuleDeclarationOrigin::Lexical { .. } => None,
         };
         if let Some(value) = value {
-            initializers.push((binding.closure_index, value, binding.import.is_some()));
+            let slot = resolved_binding
+                .closure_index
+                .ok_or_else(|| Error::internal("module initializer closure was not seeded"))?;
+            initializers.push((slot, value));
         }
     }
-    let mut prefix = vec![
-        SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::PushThis),
-            pc_site: None,
-        },
-        SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::IfFalse(u32::MAX)),
-            pc_site: None,
-        },
-    ];
-    for (closure_index, initializer, import_collision) in initializers {
-        let closure_index = closure_index
-            .ok_or_else(|| Error::internal("module initializer closure was not seeded"))?;
-        match initializer {
-            None => prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::Undefined),
-                pc_site: None,
-            }),
-            Some((constant, inferred_name)) => {
-                prefix.push(SpannedIrOp {
-                    op: IrOp::MakeClosure(constant),
-                    pc_site: None,
-                });
-                if let Some(name) = inferred_name {
-                    prefix.push(SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::SetName(name)),
-                        pc_site: None,
-                    });
-                }
-            }
-        }
-        prefix.push(SpannedIrOp {
-            op: IrOp::Bytecode(if import_collision {
-                Instruction::InitializeModuleImportCollision(closure_index)
-            } else {
-                Instruction::PutVarRef(closure_index)
-            }),
-            pc_site: None,
-        });
-    }
-    prefix.push(SpannedIrOp {
-        op: IrOp::Bytecode(Instruction::Undefined),
-        pc_site: None,
-    });
-    prefix.push(SpannedIrOp {
-        op: IrOp::Bytecode(Instruction::Return),
-        pc_site: None,
-    });
-    let body = u32::try_from(prefix.len())
-        .map_err(|_| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-    let Some(SpannedIrOp {
-        op: IrOp::Bytecode(Instruction::IfFalse(target)),
-        ..
-    }) = prefix.get_mut(1)
-    else {
-        return Err(Error::internal("module link entry guard is malformed"));
-    };
-    *target = body;
-    prepend_hoist_prefix(&mut tree.functions[0], prefix)
-}
 
-/// Install the source-ordered declaration prelude used by sloppy direct eval
-/// in an ordinary caller. Unlike ordinary function hoists, every novel `var`
-/// record is retained and writes `undefined`; this preserves QuickJS's
-/// observable overwrite behavior across repeated eval invocations.
-fn install_eval_declaration_hoists(tree: &mut FunctionTree) -> Result<(), Error> {
-    let FunctionTree {
-        functions, names, ..
-    } = tree;
-    let Some(function) = functions.first_mut() else {
-        return Err(Error::internal("compiler produced no root function"));
-    };
-    if function.eval_declarations_installed {
-        return Err(Error::internal(
-            "eval declaration hoists were installed more than once",
-        ));
-    }
-    if function.eval_declarations.is_empty() && function.eval_redeclaration.is_none() {
-        function.eval_declarations_installed = true;
-        return Ok(());
-    }
-    if !matches!(function.kind, FunctionKind::Eval(EvalKind::Direct)) || function.strict {
-        return Err(Error::internal(
-            "dynamic eval declarations escaped sloppy direct eval",
-        ));
-    }
+    let entry_region = root.blocks[BlockId::ENTRY.index()].region;
+    let body_bb = root.alloc_block(entry_region);
+    let link_bb = root.alloc_block(RegionId::NONE);
 
-    let declarations = function.eval_declarations.clone();
-    let mut prefix = Vec::with_capacity(
-        declarations
-            .len()
-            .saturating_mul(2)
-            .saturating_add(usize::from(function.eval_redeclaration.is_some())),
+    // Move the original entry block body to `body_bb`.
+    let old_ops = std::mem::take(&mut root.blocks[BlockId::ENTRY.index()].ops);
+    let old_term = std::mem::replace(
+        &mut root.blocks[BlockId::ENTRY.index()].term,
+        HirTerminator::Unreachable,
     );
-    if let Some(name) = function.eval_redeclaration {
-        let name = ensure_string_constant(function, names.js_string(name)?)?;
-        prefix.push(SpannedIrOp {
-            op: IrOp::Bytecode(Instruction::ThrowRedeclaration(name)),
-            pc_site: None,
+    let old_term_site = root.blocks[BlockId::ENTRY.index()].term_site;
+    let old_peak = root.blocks[BlockId::ENTRY.index()].compat_stack_peak;
+    root.blocks[BlockId::ENTRY.index()].term_site = HirInsn::NO_SITE;
+    root.blocks[BlockId::ENTRY.index()].compat_stack_peak = 0;
+
+    let body = &mut root.blocks[body_bb.index()];
+    body.ops = old_ops;
+    body.term = old_term;
+    body.term_site = old_term_site;
+    body.compat_stack_peak = old_peak;
+
+    // Redirect any existing edge targeting ENTRY (defensive) to `body_bb`.
+    for bi in 1..root.blocks.len() {
+        root.blocks[bi].term.for_each_succ_mut(|t| {
+            if *t == BlockId::ENTRY {
+                *t = body_bb;
+            }
         });
     }
-    for declaration in declarations {
-        match declaration.value {
-            EvalDeclarationValue::Undefined => {
-                if matches!(declaration.target, EvalDeclarationTarget::Dynamic(_)) {
-                    prefix.push(SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::Undefined),
-                        pc_site: None,
-                    });
+
+    // Build `link_bb`.
+    let mut link_ops = Vec::with_capacity(initializers.len().saturating_mul(3) + 1);
+    for (slot, initializer) in initializers {
+        let val = root.fresh_vreg();
+        match initializer {
+            None => link_ops.push(HirInsn::new(val, None, HirOp::Undefined)),
+            Some((constant, inferred_name)) => {
+                link_ops.push(HirInsn::new(val, None, HirOp::MakeClosure(constant)));
+                if let Some(name) = inferred_name {
+                    link_ops.push(HirInsn::new(
+                        VReg::NONE,
+                        None,
+                        HirOp::SetName { func: val, name },
+                    ));
                 }
             }
-            EvalDeclarationValue::Function(constant) => prefix.push(SpannedIrOp {
-                op: IrOp::MakeClosure(constant),
-                pc_site: None,
-            }),
         }
-
-        let write = match declaration.target {
-            EvalDeclarationTarget::Dynamic(source) => {
-                let name = ensure_string_constant(function, names.js_string(declaration.name)?)?;
-                Some(IrOp::Bytecode(Instruction::DefineEvalVariable {
-                    source,
-                    name,
-                }))
-            }
-            EvalDeclarationTarget::External { index, kind } => match declaration.value {
-                EvalDeclarationValue::Undefined => None,
-                EvalDeclarationValue::Function(_) => Some(closure_binding_operation(
-                    function,
-                    names,
-                    index,
-                    kind,
-                    IdentifierAccess::Put,
-                    declaration.name,
-                )?),
-            },
-        };
-        if let Some(write) = write {
-            prefix.push(SpannedIrOp {
-                op: write,
-                pc_site: None,
-            });
-        }
+        link_ops.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::InitCapture { slot, val },
+        ));
     }
-    prepend_hoist_prefix(function, prefix)?;
-    function.eval_declarations_installed = true;
+    let undef = root.fresh_vreg();
+    link_ops.push(HirInsn::new(undef, None, HirOp::Undefined));
+    root.blocks[link_bb.index()].ops = link_ops;
+    root.blocks[link_bb.index()].term = HirTerminator::Return(undef);
+
+    // Build new `ENTRY` block dispatching on `this`.
+    let this_v = root.fresh_vreg();
+    root.blocks[BlockId::ENTRY.index()].region = RegionId::NONE;
+    root.blocks[BlockId::ENTRY.index()]
+        .ops
+        .push(HirInsn::new(this_v, None, HirOp::This));
+    root.blocks[BlockId::ENTRY.index()].term = HirTerminator::Branch {
+        cond: this_v,
+        then_block: link_bb,
+        then_args: VRegRange::EMPTY,
+        else_block: body_bb,
+        else_args: VRegRange::EMPTY,
+    };
     Ok(())
 }
 
-/// QuickJS initializes the lazily selected arguments binding before storing
-/// direct body function declarations into argument/root-local slots.
-fn install_function_body_hoists(tree: &mut FunctionTree) -> Result<(), Error> {
+/// Install `arguments`, simple `...rest`, and hoisted body function
+/// declarations for non-script/non-module functions.
+#[cfg(test)]
+fn install_function_body_hoists(tree: &mut HirTree) -> Result<(), Error> {
     for function_id in 0..tree.functions.len() {
-        if matches!(
-            tree.functions[function_id].kind,
-            FunctionKind::Script | FunctionKind::Module
-        ) {
-            continue;
-        }
-        let hoists = ordered_hoisted_functions(&tree.functions[function_id])?;
-        let arguments_local = tree.functions[function_id].arguments_local;
-        let eval_variable_object_local = tree.functions[function_id].eval_variable_object_local;
-        let arg_eval_variable_object_local =
-            tree.functions[function_id].arg_eval_variable_object_local;
-        let synthetic_arguments_local =
-            tree.functions[function_id].synthetic_parameter_arguments_local;
-        let has_parameter_environment = tree.functions[function_id].parameter_scope.is_some();
-        let has_pattern_parameters = tree.functions[function_id].pattern_parameter_initialization;
-        let class_constructor = tree.functions[function_id].class_constructor;
-        let derived_class_constructor = tree.functions[function_id].derived_class_constructor;
-        let simple_rest = tree.functions[function_id]
-            .rest_parameter
-            .filter(|_| !has_parameter_environment && !has_pattern_parameters);
-        let guarded_rest = simple_rest.filter(|_| class_constructor);
-        let mut prefix = Vec::with_capacity(
-            usize::from(arguments_local.is_some()) * 2
-                + usize::from(synthetic_arguments_local.is_some()) * 2
-                + usize::from(eval_variable_object_local.is_some()) * 2
-                + usize::from(arg_eval_variable_object_local.is_some()) * 2
-                + usize::from(
-                    tree.functions[function_id].rest_parameter.is_some()
-                        && !has_parameter_environment
-                        && !has_pattern_parameters,
-                ) * 2,
-        );
-        if let Some(local) = arguments_local {
-            let kind = if tree.functions[function_id].strict
-                || !tree.functions[function_id].has_simple_parameter_list
-            {
-                ArgumentsKind::Unmapped
-            } else {
-                ArgumentsKind::Mapped
-            };
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::Arguments(kind)),
-                pc_site: None,
-            });
-            if let Some(synthetic) = synthetic_arguments_local {
-                prefix.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::Dup),
-                    pc_site: None,
-                });
-                prefix.push(SpannedIrOp {
-                    op: IrOp::Bytecode(Instruction::InitializeLocal(synthetic)),
-                    pc_site: None,
-                });
-            }
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutLocal(local)),
-                pc_site: None,
-            });
-        }
-        for local in [eval_variable_object_local, arg_eval_variable_object_local]
-            .into_iter()
-            .flatten()
-        {
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::VariableEnvironment),
-                pc_site: None,
-            });
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutLocal(local)),
-                pc_site: None,
-            });
-        }
-        if let Some(rest) = simple_rest.filter(|_| !class_constructor) {
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::Rest(rest)),
-                pc_site: None,
-            });
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutArg(rest)),
-                pc_site: None,
-            });
-        }
+        install_function_body_hoists_single(tree.func_mut(function_id))?;
+    }
+    Ok(())
+}
+
+fn install_function_body_hoists_single(function: &mut HirFunction) -> Result<(), Error> {
+    let kind = function.kind;
+    if matches!(kind, FunctionKind::Script | FunctionKind::Module) {
+        return Ok(());
+    }
+    let hoists = ordered_hoisted_functions(function)?;
+    let arguments_local = function.arguments_local;
+    let has_parameter_environment = function.parameter_scope.is_some();
+    let has_pattern_parameters = function.pattern_parameter_initialization;
+    let class_constructor = function.class_constructor;
+    let derived_class_constructor = function.derived_class_constructor;
+    let simple_rest = function
+        .rest_parameter
+        .filter(|_| !has_parameter_environment && !has_pattern_parameters);
+    let guarded_rest = simple_rest.filter(|_| class_constructor);
+
+    let mut prefix = Vec::new();
+    if let Some(local) = arguments_local {
+        let mapped = !function.strict && function.has_simple_parameter_list;
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::Arguments { mapped }));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if let Some(rest) = simple_rest.filter(|_| !class_constructor) {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::Rest(rest)));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutArg { arg: rest, val: v },
+        ));
+    }
+
+    if !hoists.is_empty() {
         let mut body_hoists = Vec::with_capacity(hoists.len().saturating_mul(2));
         for hoist in hoists {
-            let binding = &tree.functions[function_id].bindings[hoist.binding.0];
-            body_hoists.push(SpannedIrOp {
-                op: IrOp::MakeClosure(hoist.constant),
-                pc_site: None,
-            });
-            let instruction = match (binding.storage, binding.kind) {
-                (BindingStorage::Argument(index), _) => Instruction::PutArg(index),
+            let (storage, kind) = {
+                let binding = &function.bindings[hoist.binding.0];
+                (binding.storage, binding.kind)
+            };
+            let val = function.fresh_vreg();
+            body_hoists.push(HirInsn::new(val, None, HirOp::MakeClosure(hoist.constant)));
+            let write = match (storage, kind) {
+                (BindingStorage::Argument(arg), _) => HirOp::PutArg { arg, val },
                 (
                     BindingStorage::Local(_),
                     BindingKind::PrivateField { .. }
@@ -1475,77 +1081,80 @@ fn install_function_body_hoists(tree: &mut FunctionTree) -> Result<(), Error> {
                         "private binding reached function hoist lowering",
                     ));
                 }
-                (BindingStorage::Local(index), BindingKind::Lexical { .. }) => {
-                    Instruction::PutLocalCheck(index)
-                }
-                (BindingStorage::Local(index), _) => Instruction::PutLocal(index),
-                (BindingStorage::External(_) | BindingStorage::Global, _) => {
+                (BindingStorage::Local(local), BindingKind::Lexical { .. }) => HirOp::PutLocal {
+                    local,
+                    val,
+                    check: true,
+                },
+                (BindingStorage::Local(local), _) => HirOp::PutLocal {
+                    local,
+                    val,
+                    check: false,
+                },
+                (BindingStorage::Global | BindingStorage::Module(_), _) => {
                     return Err(Error::internal(
-                        "ordinary function hoist targeted global storage",
-                    ));
-                }
-                (BindingStorage::Module(_), _) => {
-                    return Err(Error::internal(
-                        "ordinary function hoist targeted module storage",
+                        "ordinary function hoist targeted non-frame storage",
                     ));
                 }
             };
-            body_hoists.push(SpannedIrOp {
-                op: IrOp::Bytecode(instruction),
-                pc_site: None,
-            });
+            body_hoists.push(HirInsn::new(VReg::NONE, None, write));
         }
-        let body_entry = tree.functions[function_id]
-            .ops
+        let body_scope = function.body_scope;
+        let (bb_idx, pos) = function
+            .blocks
             .iter()
-            .position(|operation| {
-                matches!(
-                    operation.op,
-                    IrOp::EnterScope(scope) if scope == tree.functions[function_id].body_scope
-                )
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.ops
+                    .iter()
+                    .position(|insn| insn.op == HirOp::EnterScope(body_scope))
+                    .map(|p| (bi, p + 1))
             })
             .ok_or_else(|| Error::internal("function body has no scope entry"))?;
-        insert_hoist_fragment(
-            &mut tree.functions[function_id],
-            body_entry + 1,
-            body_hoists,
-        )?;
-        prepend_hoist_prefix(&mut tree.functions[function_id], prefix)?;
-        if let Some(rest) = guarded_rest {
-            let guard = tree.functions[function_id]
-                .ops
-                .iter()
-                .position(|operation| {
-                    matches!(operation.op, IrOp::Bytecode(Instruction::CheckCtor))
-                })
-                .ok_or_else(|| Error::internal("class rest constructor lost its call guard"))?;
-            let after_guard = if derived_class_constructor {
-                guard + 1
-            } else {
-                guard + 5
-            };
-            insert_hoist_fragment(
-                &mut tree.functions[function_id],
-                after_guard,
-                vec![
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::Rest(rest)),
-                        pc_site: None,
-                    },
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::PutArg(rest)),
-                        pc_site: None,
-                    },
-                ],
-            )?;
-        }
-        tree.functions[function_id].function_hoists_installed = true;
+        function.blocks[bb_idx].ops.splice(pos..pos, body_hoists);
     }
+
+    if !prefix.is_empty() {
+        function.blocks[BlockId::ENTRY.index()]
+            .ops
+            .splice(0..0, prefix);
+    }
+
+    if let Some(rest) = guarded_rest {
+        let (bb_idx, guard) = function
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bi, b)| {
+                b.ops
+                    .iter()
+                    .position(|insn| insn.op == HirOp::CheckCtor)
+                    .map(|p| (bi, p))
+            })
+            .ok_or_else(|| Error::internal("class rest constructor lost its call guard"))?;
+        // Base constructors emit CheckCtor, This, ActiveFunction, InitFields (4 ops).
+        // Derived constructors emit CheckCtor (1 op).
+        let after_guard = if derived_class_constructor {
+            guard + 1
+        } else {
+            guard + 4
+        };
+        let v = function.fresh_vreg();
+        let rest_ops = [
+            HirInsn::new(v, None, HirOp::Rest(rest)),
+            HirInsn::new(VReg::NONE, None, HirOp::PutArg { arg: rest, val: v }),
+        ];
+        function.blocks[bb_idx]
+            .ops
+            .splice(after_guard..after_guard, rest_ops);
+    }
+
+    function.function_hoists_installed = true;
     Ok(())
 }
 
 pub(super) fn ordered_hoisted_functions(
-    function: &FunctionIr,
+    function: &HirFunction,
 ) -> Result<Vec<IrHoistedFunction>, Error> {
     let mut hoists = function.hoisted_functions.clone();
     for hoist in &hoists {
@@ -1555,96 +1164,528 @@ pub(super) fn ordered_hoisted_functions(
             .ok_or_else(|| Error::internal("hoisted function binding is out of bounds"))?;
         if matches!(
             binding.storage,
-            BindingStorage::External(_) | BindingStorage::Module(_) | BindingStorage::Global
+            BindingStorage::Module(_) | BindingStorage::Global
         ) {
             return Err(Error::internal(
-                "ordinary function hoist targeted global storage",
+                "ordinary function hoist targeted non-frame storage",
             ));
         }
     }
     hoists.sort_by_key(|hoist| match function.bindings[hoist.binding.0].storage {
         BindingStorage::Argument(index) => (0_u8, index),
         BindingStorage::Local(index) => (1_u8, index),
-        BindingStorage::External(_) => unreachable!("validated above"),
-        BindingStorage::Module(_) => unreachable!("validated above"),
-        BindingStorage::Global => unreachable!("validated above"),
+        BindingStorage::Module(_) | BindingStorage::Global => unreachable!("validated above"),
     });
     Ok(hoists)
 }
 
-/// Read back a name the parser prologue interned. Resolution never invents
-/// authored names, so a missing entry is an internal invariant violation.
-pub(super) fn lookup_interned_name(tree: &FunctionTree, name: &str) -> Result<NameId, Error> {
+#[derive(Debug, Default)]
+struct ScopeLifecycle {
+    tdz_locals: Vec<u16>,
+    function_entries: Vec<(u32, u16)>,
+    close_locals: Vec<u16>,
+}
+
+/// Compute captured locals across the tree, build per-local `LocalInfo`, and
+/// expand `EnterScope`, `PrepareCatchScope`, and `LeaveScope` markers in every
+/// function.
+#[cfg(test)]
+fn expand_scopes_and_build_local_info(tree: &mut HirTree) -> Result<(), Error> {
+    let mut captured_locals = tree
+        .functions
+        .iter()
+        .map(|slot| vec![false; slot.as_deref().map_or(0, |f| f.locals.len())])
+        .collect::<Vec<_>>();
+    for function_id in 1..tree.functions.len() {
+        let function = tree.func(function_id);
+        let parent = function
+            .parent
+            .ok_or_else(|| {
+                Error::internal("non-root function has no parent while expanding scopes")
+            })?
+            .function;
+        let parent_captured = captured_locals
+            .get_mut(parent)
+            .ok_or_else(|| Error::internal("captured-local parent is out of bounds"))?;
+        for descriptor in &function.closure_variables {
+            let ClosureSource::ParentLocal(index) = descriptor.source else {
+                continue;
+            };
+            let cell = parent_captured.get_mut(usize::from(index)).ok_or_else(|| {
+                Error::internal("child closure captures an out-of-bounds parent local")
+            })?;
+            *cell = true;
+        }
+    }
+
+    for (function_id, captured) in captured_locals.iter().enumerate() {
+        expand_scopes_and_build_local_info_single(tree.func_mut(function_id), captured)?;
+    }
+    Ok(())
+}
+
+fn expand_scopes_and_build_local_info_single(
+    function: &mut HirFunction,
+    captured: &[bool],
+) -> Result<(), Error> {
+    // Build compact `LocalInfo` table for the backend.
+    let mut local_info = vec![
+        LocalInfo {
+            name: None,
+            is_lexical: false,
+            is_parameter_initializer: false,
+            kind: ClosureVariableKind::Normal,
+        };
+        function.locals.len()
+    ];
+    for binding in &function.bindings {
+        let BindingStorage::Local(index) = binding.storage else {
+            continue;
+        };
+        let info = local_info
+            .get_mut(usize::from(index))
+            .ok_or_else(|| Error::internal("local binding info is out of bounds"))?;
+        let storage_scope = function
+            .scopes
+            .get(binding.storage_scope.index())
+            .ok_or_else(|| Error::internal("local binding scope is out of bounds"))?;
+        let is_parameter_initializer = storage_scope.is_parameter_initializer
+            && storage_scope.kind != crate::engine::compiler::model::scope::ScopeKind::Parameter;
+        let (is_lexical, kind) = match binding.kind {
+            BindingKind::Lexical { .. } => (true, ClosureVariableKind::Normal),
+            BindingKind::Normal | BindingKind::FunctionName { .. } => {
+                (false, ClosureVariableKind::Normal)
+            }
+            BindingKind::PrivateField { .. } => (true, ClosureVariableKind::PrivateField),
+            BindingKind::PrivateMethod { .. } => (true, ClosureVariableKind::PrivateMethod),
+            BindingKind::PrivateGetter { .. } => (true, ClosureVariableKind::PrivateGetter),
+            BindingKind::PrivateSetter { .. } => (true, ClosureVariableKind::PrivateSetter),
+            BindingKind::PrivateGetterSetter { .. } => {
+                (true, ClosureVariableKind::PrivateGetterSetter)
+            }
+        };
+        *info = LocalInfo {
+            name: Some(binding.name),
+            is_lexical,
+            is_parameter_initializer,
+            kind,
+        };
+    }
+    function.local_info = local_info;
+
+    // Build per-scope enter/leave lifecycles.
+    let mut scoped_constants = vec![None; function.bindings.len()];
+    for scoped in &function.scoped_functions {
+        let slot = scoped_constants
+            .get_mut(scoped.binding.0)
+            .ok_or_else(|| Error::internal("scoped function binding is out of bounds"))?;
+        if slot.replace(scoped.constant).is_some() {
+            return Err(Error::internal(
+                "scoped function binding has more than one child record",
+            ));
+        }
+    }
+    let lifecycles = function
+        .scopes
+        .iter()
+        .map(|scope| {
+            let mut lc = ScopeLifecycle::default();
+            for &binding_id in scope.bindings.iter().rev() {
+                let binding = function
+                    .bindings
+                    .get(binding_id.0)
+                    .ok_or_else(|| Error::internal("scope binding is out of bounds"))?;
+                let is_lexical = matches!(
+                    binding.kind,
+                    BindingKind::Lexical { .. }
+                        | BindingKind::PrivateField { .. }
+                        | BindingKind::PrivateMethod { .. }
+                        | BindingKind::PrivateGetter { .. }
+                        | BindingKind::PrivateSetter { .. }
+                        | BindingKind::PrivateGetterSetter { .. }
+                );
+                if !is_lexical {
+                    continue;
+                }
+                let BindingStorage::Local(index) = binding.storage else {
+                    continue;
+                };
+                if let Some(constant) = scoped_constants[binding_id.0] {
+                    lc.function_entries.push((constant, index));
+                } else {
+                    lc.tdz_locals.push(index);
+                }
+                if captured[usize::from(index)] {
+                    lc.close_locals.push(index);
+                }
+            }
+            Ok(lc)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    // Expand scope markers in every block.
+    for bi in 0..function.blocks.len() {
+        let has_marker = function.blocks[bi].ops.iter().any(|insn| {
+            matches!(
+                insn.op,
+                HirOp::EnterScope(_) | HirOp::PrepareCatchScope(_) | HirOp::LeaveScope(_)
+            )
+        });
+        if !has_marker {
+            continue;
+        }
+        let old_ops = std::mem::take(&mut function.blocks[bi].ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        for insn in old_ops {
+            match insn.op {
+                HirOp::EnterScope(scope) => {
+                    let lc = lifecycles
+                        .get(scope.index())
+                        .ok_or_else(|| Error::internal("scope entry is out of bounds"))?;
+                    for &local in &lc.tdz_locals {
+                        new_ops.push(HirInsn::new(VReg::NONE, None, HirOp::ClearLocal(local)));
+                    }
+                    for &(constant, local) in &lc.function_entries {
+                        let val = function.fresh_vreg();
+                        new_ops.push(HirInsn::new(val, None, HirOp::MakeClosure(constant)));
+                        new_ops.push(HirInsn::new(
+                            VReg::NONE,
+                            None,
+                            HirOp::InitLocal { local, val },
+                        ));
+                    }
+                }
+                HirOp::PrepareCatchScope(scope) => {
+                    let lc = lifecycles.get(scope.index()).ok_or_else(|| {
+                        Error::internal("catch scope preparation is out of bounds")
+                    })?;
+                    if !lc.function_entries.is_empty() {
+                        return Err(Error::internal(
+                            "catch parameter scope contains a function entry",
+                        ));
+                    }
+                    for &local in &lc.tdz_locals {
+                        let val = function.fresh_vreg();
+                        new_ops.push(HirInsn::new(val, None, HirOp::Undefined));
+                        new_ops.push(HirInsn::new(
+                            VReg::NONE,
+                            None,
+                            HirOp::InitLocal { local, val },
+                        ));
+                    }
+                }
+                HirOp::LeaveScope(scope) => {
+                    let lc = lifecycles
+                        .get(scope.index())
+                        .ok_or_else(|| Error::internal("scope exit is out of bounds"))?;
+                    for &local in &lc.close_locals {
+                        new_ops.push(HirInsn::new(VReg::NONE, None, HirOp::CloseLocal(local)));
+                    }
+                }
+                _ => new_ops.push(insn),
+            }
+        }
+        function.blocks[bi].ops = new_ops;
+    }
+    Ok(())
+}
+
+/// QuickJS-compatible local constant branch folding: if a block's `Branch`
+/// condition is defined in the same block by a pure constant (`Undefined`,
+/// `Null`, `False`, `True`, `ConstInt`), replace the terminator with `Goto`.
+fn fold_constant_branches(function: &mut HirFunction) {
+    for block in &mut function.blocks {
+        let HirTerminator::Branch {
+            cond,
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+        } = block.term
+        else {
+            continue;
+        };
+        let truthy = block.ops.iter().rev().find_map(|insn| {
+            if insn.dst != cond {
+                return None;
+            }
+            match insn.op {
+                HirOp::Undefined | HirOp::Null | HirOp::False => Some(false),
+                HirOp::True => Some(true),
+                HirOp::ConstInt(n) => Some(n != 0),
+                _ => None,
+            }
+        });
+        if let Some(t) = truthy {
+            block.term = if t {
+                HirTerminator::Goto {
+                    target: then_block,
+                    args: then_args,
+                }
+            } else {
+                HirTerminator::Goto {
+                    target: else_block,
+                    args: else_args,
+                }
+            };
+        }
+    }
+}
+
+/// Verify QuickJS's reachable logical stack depth bound (`MAX_BYTECODE_STACK`).
+fn validate_compat_stack_limit(function: &mut HirFunction) -> Result<(), Error> {
+    let mut visited = vec![false; function.blocks.len()];
+    let mut worklist = Vec::new();
+    if !function.blocks.is_empty() {
+        visited[BlockId::ENTRY.index()] = true;
+        worklist.push(BlockId::ENTRY);
+    }
+    let mut max_stack = 0_u32;
+    while let Some(bb) = worklist.pop() {
+        let block = &function.blocks[bb.index()];
+        if block.compat_stack_peak > max_stack {
+            max_stack = block.compat_stack_peak;
+        }
+        // Enclosing catch handlers are reachable if any block inside them is reachable.
+        let mut reg = block.region;
+        while !reg.is_none() {
+            let r = &function.regions[reg.index()];
+            if let HirRegionKind::Catch { handler } = r.kind
+                && !visited[handler.index()]
+            {
+                visited[handler.index()] = true;
+                worklist.push(handler);
+            }
+            reg = r.parent;
+        }
+        block.term.for_each_succ(|target| {
+            if !visited[target.index()] {
+                visited[target.index()] = true;
+                worklist.push(target);
+            }
+        });
+    }
+    if usize::try_from(max_stack).unwrap_or(usize::MAX) > MAX_BYTECODE_STACK {
+        return Err(Error::new(ErrorKind::JsInternal, "stack overflow"));
+    }
+    function.max_compat_stack = max_stack as u16;
+    Ok(())
+}
+
+/// Read back a name the parser prologue interned.
+pub(super) fn lookup_interned_name(tree: &HirTree, name: &str) -> Result<NameId, Error> {
     tree.names
         .lookup(name)
         .ok_or_else(|| Error::internal("compiler name was not interned by the parser"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_identifier(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     function_id: FunctionId,
     use_scope: ScopeId,
     name: NameId,
     span: Span,
-    access: IdentifierAccess,
-) -> Result<IrOp, Error> {
-    if access == IdentifierAccess::AnnexBPut {
+    access: IdentAccess,
+    val: VReg,
+    env: VReg,
+) -> Result<HirOp, Error> {
+    resolve_identifier_with_target(tree, function_id, use_scope, name, span, access, val, env)
+        .map(|(op, _)| op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_identifier_with_target(
+    tree: &mut HirTree,
+    function_id: FunctionId,
+    use_scope: ScopeId,
+    name: NameId,
+    span: Span,
+    access: IdentAccess,
+    val: VReg,
+    env: VReg,
+) -> Result<(HirOp, Option<ResolvedIdentTarget>), Error> {
+    if access == IdentAccess::AnnexBPut {
         let binding = find_or_create_own_binding(tree, function_id, use_scope, name, span)?
             .ok_or_else(|| Error::internal("Annex B root binding was not registered"))?;
-        if binding.kind != BindingKind::Normal
-            && !matches!(binding.storage, BindingStorage::External(_))
-        {
+        if binding.kind != BindingKind::Normal {
             return Err(Error::internal(
                 "Annex B root write resolved to a non-ordinary binding",
             ));
         }
         if binding.storage == BindingStorage::Global {
-            let closure_index = capture_global_path(tree, function_id, name)?;
-            return Ok(IrOp::Bytecode(Instruction::PutVar(closure_index)));
+            let slot = capture_global_path(tree, function_id, name)?;
+            return Ok((
+                HirOp::PutGlobal {
+                    slot,
+                    val,
+                    define: false,
+                },
+                None,
+            ));
         }
-        if let BindingStorage::External(index) = binding.storage {
-            let FunctionTree {
-                functions, names, ..
-            } = tree;
-            return closure_binding_operation(
-                &mut functions[function_id],
-                names,
-                index,
-                binding.kind,
-                IdentifierAccess::Put,
-                name,
-            );
-        }
-        let FunctionTree {
+        let HirTree {
             functions, names, ..
         } = tree;
-        return binding_instruction(
-            &mut functions[function_id],
-            names,
-            binding,
-            IdentifierAccess::Put,
-            name,
-        )
-        .map(IrOp::Bytecode);
+        let func = functions[function_id]
+            .as_deref_mut()
+            .expect("function present");
+        let op = binding_op(func, names, binding, IdentAccess::Put, name, val)?;
+        return Ok((op, None));
     }
-    let path = resolve_identifier_path(tree, function_id, use_scope, name, span, access)?;
-    let FunctionTree {
-        functions, names, ..
-    } = tree;
-    wrap_dynamic_identifier(
-        &mut functions[function_id],
-        names,
-        name,
-        access,
-        path.sources,
-        path.fallback,
-    )
+
+    let pseudo = PseudoBinding::from_name(tree.names.name(name));
+    if pseudo.is_some()
+        && !matches!(access, IdentAccess::Get | IdentAccess::GetOrUndefined)
+        && !(pseudo == Some(PseudoBinding::This) && access == IdentAccess::InitializeDerivedThis)
+    {
+        return Err(Error::internal(
+            "pseudo binding received a non-read operation",
+        ));
+    }
+
+    let mut owner = function_id;
+    let mut scope = use_scope;
+    loop {
+        let terminal_scope_kind = loop {
+            let (scope_kind, parent, exact) = {
+                let function = tree.func(owner);
+                let current = function
+                    .scopes
+                    .get(scope.index())
+                    .ok_or_else(|| Error::internal("identifier use scope is out of bounds"))?;
+                let exact = current
+                    .binding_named(name, &function.bindings)
+                    .and_then(|binding| function.bindings.get(binding.0))
+                    .map(|binding: &IrBinding| ResolvedBinding {
+                        storage: binding.storage,
+                        kind: binding.kind,
+                    });
+                (current.kind, current.parent, exact)
+            };
+
+            if let Some(binding) = exact {
+                return resolved_binding_op(
+                    tree,
+                    owner,
+                    function_id,
+                    binding,
+                    access,
+                    name,
+                    val,
+                    env,
+                    pseudo.is_some(),
+                );
+            }
+
+            let Some(parent) = parent else {
+                break scope_kind;
+            };
+            scope = parent;
+        };
+
+        let own_binding = if let Some(pseudo) = pseudo {
+            find_or_create_own_pseudo_binding(tree, owner, pseudo, span)?
+        } else {
+            if tree.names.name(name) == "arguments"
+                && access == IdentAccess::Delete
+                && matches!(
+                    tree.func(owner).kind,
+                    FunctionKind::Ordinary | FunctionKind::Method
+                )
+            {
+                return Ok((HirOp::False, None));
+            }
+            if matches!(tree.func(owner).kind, FunctionKind::Eval(_)) {
+                None
+            } else if terminal_scope_kind
+                == crate::engine::compiler::model::scope::ScopeKind::Parameter
+            {
+                find_or_create_parameter_special_binding(tree, owner, name, span)?
+            } else {
+                find_or_create_own_binding(tree, owner, ScopeId(0), name, span)?
+            }
+        };
+        if let Some(binding) = own_binding {
+            return resolved_binding_op(
+                tree,
+                owner,
+                function_id,
+                binding,
+                access,
+                name,
+                val,
+                env,
+                pseudo.is_some(),
+            );
+        }
+
+        let Some(parent) = tree.func(owner).parent else {
+            break;
+        };
+        owner = parent.function;
+        scope = parent.definition_scope;
+    }
+
+    if pseudo.is_some() {
+        return Err(Error::internal(
+            "pseudo binding escaped every authenticated function owner",
+        ));
+    }
+    let slot = capture_global_path(tree, function_id, name)?;
+    let has_eval = function_or_ancestor_has_direct_eval(tree, function_id);
+    let target = Some(ResolvedIdentTarget::global(slot));
+    let op = match access {
+        IdentAccess::Get => HirOp::GetGlobal {
+            slot,
+            or_undef: false,
+        },
+        IdentAccess::GetOrUndefined => HirOp::GetGlobal {
+            slot,
+            or_undef: true,
+        },
+        IdentAccess::Delete => HirOp::DeleteGlobal(slot),
+        IdentAccess::Put => HirOp::PutGlobal {
+            slot,
+            val,
+            define: false,
+        },
+        IdentAccess::PrepareRef if has_eval => HirOp::GlobalRef(slot),
+        IdentAccess::PrepareRef => HirOp::Undefined,
+        IdentAccess::PutPreparedRef if has_eval => {
+            let js_name = tree.names.js_string(name)?;
+            let name_const = ensure_string_constant(tree.func_mut(function_id), js_name)?;
+            HirOp::PutRef {
+                env,
+                name: name_const,
+                val,
+            }
+        }
+        IdentAccess::PutPreparedRef => HirOp::PutGlobal {
+            slot,
+            val,
+            define: false,
+        },
+        IdentAccess::Initialize => {
+            return Err(Error::internal(
+                "lexical initializer did not resolve to its owning local",
+            ));
+        }
+        IdentAccess::InitializeDerivedThis => {
+            return Err(Error::internal(
+                "derived this initializer escaped its authenticated binding",
+            ));
+        }
+        IdentAccess::AnnexBPut => {
+            return Err(Error::internal(
+                "Annex B write escaped its dedicated resolver path",
+            ));
+        }
+    };
+    Ok((op, target))
 }
 
-fn resolve_import_meta(
-    tree: &mut FunctionTree,
-    consuming_function: FunctionId,
-) -> Result<IrOp, Error> {
+fn resolve_import_meta(tree: &mut HirTree, consuming_function: FunctionId) -> Result<HirOp, Error> {
     let binding = tree
         .module
         .as_ref()
@@ -1660,9 +1701,9 @@ fn resolve_import_meta(
         .ok_or_else(|| Error::internal("import.meta has no hidden module binding"))?;
     let name = tree
         .names
-        .lookup(crate::engine::code::module::MODULE_IMPORT_META_BINDING_NAME)
+        .lookup(module::MODULE_IMPORT_META_BINDING_NAME)
         .ok_or_else(|| Error::internal("import.meta binding name was not interned"))?;
-    resolved_binding_operation(
+    resolved_binding_op(
         tree,
         0,
         consuming_function,
@@ -1670,399 +1711,115 @@ fn resolve_import_meta(
             storage: BindingStorage::Module(binding),
             kind: BindingKind::Lexical { is_const: true },
         },
-        IdentifierAccess::Get,
+        IdentAccess::Get,
         name,
+        VReg::NONE,
+        VReg::NONE,
+        false,
     )
+    .map(|(op, _)| op)
 }
 
-#[derive(Debug)]
-struct ResolvedIdentifierPath {
-    sources: Vec<DynamicEnvironmentSource>,
-    fallback: IrOp,
-    fallback_readonly: bool,
-}
-
-fn resolve_identifier_reference(
-    tree: &mut FunctionTree,
-    function_id: FunctionId,
-    use_scope: ScopeId,
-    name: NameId,
-    span: Span,
-    access: IdentifierReferenceAccess,
-) -> Result<IrOp, Error> {
-    let fallback_access = match access {
-        IdentifierReferenceAccess::Prepare | IdentifierReferenceAccess::Set => {
-            IdentifierAccess::Set
-        }
-        IdentifierReferenceAccess::Get | IdentifierReferenceAccess::Call => IdentifierAccess::Get,
-        IdentifierReferenceAccess::PostPut => IdentifierAccess::Put,
-    };
-    let path = resolve_identifier_path(tree, function_id, use_scope, name, span, fallback_access)?;
-    let syntactic_with = has_authored_with_scope(tree, function_id, use_scope)?;
-    let (sources, late_sources) = if syntactic_with {
-        (path.sources, Vec::new())
-    } else {
-        (Vec::new(), path.sources)
-    };
-    let name = {
-        let FunctionTree {
-            functions, names, ..
-        } = tree;
-        ensure_string_constant(&mut functions[function_id], names.js_string(name)?)?
-    };
-    let operand = tree.functions[function_id].operands.add_reference(
-        crate::engine::compiler::model::ir::operands::DynamicReferenceOperand {
-            name,
-            sources: sources.into_boxed_slice(),
-            late_sources: late_sources.into_boxed_slice(),
-            fallback: path.fallback,
-            syntactic_with,
-            fallback_readonly: path.fallback_readonly,
-        },
-    )?;
-    Ok(IrOp::DynamicIdentifierReference { access, operand })
-}
-
-fn has_authored_with_scope(
-    tree: &FunctionTree,
-    function_id: FunctionId,
-    use_scope: ScopeId,
-) -> Result<bool, Error> {
-    let mut owner = function_id;
-    let mut scope = use_scope;
+fn function_or_ancestor_has_direct_eval(tree: &HirTree, mut function_id: FunctionId) -> bool {
     loop {
-        loop {
-            let current = tree.functions[owner]
-                .scopes
-                .get(scope.index())
-                .ok_or_else(|| Error::internal("identifier use scope is out of bounds"))?;
-            if current.kind == ScopeKind::With {
-                return Ok(true);
-            }
-            let Some(parent) = current.parent else {
-                break;
-            };
-            scope = parent;
+        let f = tree.func(function_id);
+        if f.has_direct_eval {
+            return true;
         }
-        let Some(parent) = tree.functions[owner].parent else {
-            return Ok(false);
+        let Some(parent) = f.parent else {
+            return false;
         };
-        owner = parent.function;
-        scope = parent.definition_scope;
+        function_id = parent.function;
     }
 }
 
-/// Resolve one identifier scope-by-scope.  An exact authored binding wins in
-/// its scope; otherwise that scope's hidden `with` record is appended before
-/// continuing outward. Synthetic eval roots replay their imported descriptors
-/// in the original inner-to-outer order, including `<var>` and `<with>`.
-fn resolve_identifier_path(
-    tree: &mut FunctionTree,
-    consuming_function: FunctionId,
-    use_scope: ScopeId,
-    name: NameId,
-    span: Span,
-    access: IdentifierAccess,
-) -> Result<ResolvedIdentifierPath, Error> {
-    let mut sources = Vec::new();
-    let pseudo = PseudoBinding::from_name(tree.names.name(name));
-    if pseudo.is_some()
-        && !matches!(
-            access,
-            IdentifierAccess::Get | IdentifierAccess::GetOrUndefined
-        )
-        && !(pseudo == Some(PseudoBinding::This)
-            && access == IdentifierAccess::InitializeDerivedThis)
-    {
-        return Err(Error::internal(
-            "pseudo binding received a non-read operation",
-        ));
-    }
-    let mut owner = consuming_function;
-    let mut scope = use_scope;
-    loop {
-        let terminal_scope_kind = loop {
-            let (scope_kind, parent, exact, with_binding) = {
-                let function = tree
-                    .functions
-                    .get(owner)
-                    .ok_or_else(|| Error::internal("identifier owner is out of bounds"))?;
-                let current = function
-                    .scopes
-                    .get(scope.index())
-                    .ok_or_else(|| Error::internal("identifier use scope is out of bounds"))?;
-                // The scope's last binding of the name, unless it is an
-                // eval root's imported descriptor, which only a pseudo
-                // binding resolves to: then the last one that is not.
-                let visible = |binding: &IrBinding| {
-                    pseudo.is_some() || !matches!(binding.storage, BindingStorage::External(_))
-                };
-                let exact = current
-                    .binding_named(name, &function.bindings)
-                    .and_then(|binding| function.bindings.get(binding.0))
-                    .and_then(|last| {
-                        if visible(last) {
-                            return Some(last);
-                        }
-                        current.bindings.iter().rev().find_map(|binding| {
-                            let binding = function.bindings.get(binding.0)?;
-                            (binding.name == name && visible(binding)).then_some(binding)
-                        })
-                    })
-                    .map(|binding| ResolvedBinding {
-                        storage: binding.storage,
-                        kind: binding.kind,
-                    });
-                let with_binding = (pseudo.is_none() && current.kind == ScopeKind::With)
-                    .then(|| {
-                        current
-                            .bindings
-                            .iter()
-                            .find_map(|binding| {
-                                let binding = function.bindings.get(binding.0)?;
-                                (binding.kind == BindingKind::WithObject).then_some(
-                                    ResolvedBinding {
-                                        storage: binding.storage,
-                                        kind: binding.kind,
-                                    },
-                                )
-                            })
-                            .ok_or_else(|| {
-                                Error::internal("with scope lost its hidden object binding")
-                            })
-                    })
-                    .transpose()?;
-                (current.kind, current.parent, exact, with_binding)
-            };
-
-            if let Some(binding) = exact {
-                let fallback_readonly = binding_is_readonly(binding.kind);
-                let fallback = resolved_binding_operation(
-                    tree,
-                    owner,
-                    consuming_function,
-                    binding,
-                    access,
-                    name,
-                )?;
-                return Ok(ResolvedIdentifierPath {
-                    sources,
-                    fallback,
-                    fallback_readonly,
-                });
-            }
-
-            if let Some(binding) = with_binding {
-                let with_name = lookup_interned_name(tree, WITH_OBJECT_LOCAL_NAME)?;
-                push_dynamic_environment_source(
-                    tree,
-                    owner,
-                    consuming_function,
-                    binding,
-                    with_name,
-                    &mut sources,
-                )?;
-            }
-
-            let Some(parent) = parent else {
-                debug_assert!(matches!(
-                    scope_kind,
-                    ScopeKind::FunctionRoot | ScopeKind::Parameter
-                ));
-                break scope_kind;
-            };
-            scope = parent;
-        };
-
-        let own_binding = if let Some(pseudo) = pseudo {
-            find_or_create_own_pseudo_binding(tree, owner, pseudo, span)?
-        } else {
-            // `arguments` and a private function-expression name are
-            // logically rooted before the function's own eval variable
-            // object. A sloppy delete of implicit `arguments` is false
-            // without materializing it.
-            if tree.names.name(name) == "arguments"
-                && access == IdentifierAccess::Delete
-                && matches!(
-                    tree.functions[owner].kind,
-                    FunctionKind::Ordinary | FunctionKind::Method
-                )
-            {
-                return Ok(ResolvedIdentifierPath {
-                    sources,
-                    fallback: IrOp::Bytecode(Instruction::PushFalse),
-                    fallback_readonly: false,
-                });
-            }
-            if matches!(tree.functions[owner].kind, FunctionKind::Eval(_)) {
-                None
-            } else if terminal_scope_kind == ScopeKind::Parameter {
-                find_or_create_parameter_special_binding(tree, owner, name, span)?
-            } else {
-                find_or_create_own_binding(tree, owner, ScopeId(0), name, span)?
-            }
-        };
-        if let Some(binding) = own_binding {
-            let fallback_readonly = binding_is_readonly(binding.kind);
-            let fallback =
-                resolved_binding_operation(tree, owner, consuming_function, binding, access, name)?;
-            return Ok(ResolvedIdentifierPath {
-                sources,
-                fallback,
-                fallback_readonly,
-            });
-        }
-
-        if matches!(tree.functions[owner].kind, FunctionKind::Eval(_)) {
-            if let Some(binding) =
-                resolve_eval_external_chain(tree, owner, consuming_function, name, &mut sources)?
-            {
-                let fallback_readonly = binding_is_readonly(binding.kind);
-                let fallback = resolved_binding_operation(
-                    tree,
-                    owner,
-                    consuming_function,
-                    binding,
-                    access,
-                    name,
-                )?;
-                return Ok(ResolvedIdentifierPath {
-                    sources,
-                    fallback,
-                    fallback_readonly,
-                });
-            }
-        } else if pseudo.is_none() {
-            push_owned_eval_variable_sources(
-                tree,
-                owner,
-                consuming_function,
-                terminal_scope_kind,
-                &mut sources,
-            )?;
-        }
-
-        let Some(parent) = tree.functions[owner].parent else {
-            break;
-        };
-        owner = parent.function;
-        scope = parent.definition_scope;
-    }
-
-    if pseudo.is_some() {
-        return Err(Error::internal(
-            "pseudo binding escaped every authenticated function owner",
-        ));
-    }
-    let closure_index = capture_global_path(tree, consuming_function, name)?;
-    let fallback = match access {
-        IdentifierAccess::Get => IrOp::Bytecode(Instruction::GetVar(closure_index)),
-        IdentifierAccess::GetOrUndefined => IrOp::Bytecode(Instruction::GetVarUndef(closure_index)),
-        IdentifierAccess::Delete => IrOp::Bytecode(Instruction::DeleteVar(closure_index)),
-        IdentifierAccess::Initialize => {
-            return Err(Error::internal(
-                "lexical initializer did not resolve to its owning local",
-            ));
-        }
-        IdentifierAccess::InitializeDerivedThis => {
-            return Err(Error::internal(
-                "derived this initializer escaped its authenticated binding",
-            ));
-        }
-        IdentifierAccess::Put => IrOp::Bytecode(Instruction::PutVar(closure_index)),
-        IdentifierAccess::AnnexBPut => {
-            return Err(Error::internal(
-                "Annex B write escaped its dedicated resolver path",
-            ));
-        }
-        IdentifierAccess::Set => IrOp::GlobalSet(closure_index),
-    };
-    Ok(ResolvedIdentifierPath {
-        sources,
-        fallback,
-        fallback_readonly: false,
-    })
-}
-
-const fn binding_is_readonly(kind: BindingKind) -> bool {
-    matches!(
-        kind,
-        BindingKind::Lexical { is_const: true }
-            | BindingKind::FunctionName { is_const: true }
-            | BindingKind::PrivateField { .. }
-            | BindingKind::PrivateMethod { .. }
-            | BindingKind::PrivateGetter { .. }
-            | BindingKind::PrivateSetter { .. }
-            | BindingKind::PrivateGetterSetter { .. }
-    )
-}
-
-fn resolved_binding_operation(
-    tree: &mut FunctionTree,
+#[allow(clippy::too_many_arguments)]
+fn resolved_binding_op(
+    tree: &mut HirTree,
     defining_function: FunctionId,
     consuming_function: FunctionId,
     binding: ResolvedBinding,
-    access: IdentifierAccess,
+    access: IdentAccess,
     name: NameId,
-) -> Result<IrOp, Error> {
+    val: VReg,
+    env: VReg,
+    is_pseudo: bool,
+) -> Result<(HirOp, Option<ResolvedIdentTarget>), Error> {
     if binding.storage == BindingStorage::Global {
-        return global_declaration_operation(tree, consuming_function, binding.kind, access, name);
+        return global_declaration_op(
+            tree,
+            consuming_function,
+            binding.kind,
+            access,
+            name,
+            val,
+            env,
+        );
     }
     if let BindingStorage::Module(binding_id) = binding.storage
         && defining_function == consuming_function
     {
-        let index = module_binding_closure_index(tree, binding_id)?;
+        let slot = module_binding_closure_index(tree, binding_id)?;
         let import_lexical_collision = tree
             .module
             .as_ref()
-            .and_then(|module| module.binding(binding_id).ok())
-            .is_some_and(|binding| {
-                binding.import.is_some()
+            .and_then(|m| m.binding(binding_id).ok())
+            .is_some_and(|b| {
+                b.import.is_some()
                     && matches!(
-                        binding.declaration,
+                        b.declaration,
                         Some(module::ModuleDeclarationOrigin::Lexical { .. })
                     )
             });
-        let FunctionTree {
+        let HirTree {
             functions, names, ..
         } = tree;
-        return module_binding_operation(
-            &mut functions[consuming_function],
+        let func = functions[consuming_function]
+            .as_deref_mut()
+            .expect("function present");
+        let op = module_binding_op(
+            func,
             names,
-            index,
+            slot,
             binding.kind,
             access,
             name,
+            val,
             import_lexical_collision,
-        );
+        )?;
+        let init_allowed =
+            import_lexical_collision || matches!(binding.kind, BindingKind::Lexical { .. });
+        let target = CompactBindingKind::from_binding_kind(binding.kind)
+            .map(|k| ResolvedIdentTarget::module_local(slot, k, init_allowed));
+        return Ok((op, target));
     }
     if defining_function == consuming_function {
-        if let BindingStorage::External(index) = binding.storage {
-            let FunctionTree {
-                functions, names, ..
-            } = tree;
-            return closure_binding_operation(
-                &mut functions[consuming_function],
-                names,
-                index,
-                binding.kind,
-                access,
-                name,
-            );
-        }
-        let FunctionTree {
+        let HirTree {
             functions, names, ..
         } = tree;
-        return binding_instruction(
-            &mut functions[consuming_function],
-            names,
-            binding,
-            access,
-            name,
-        )
-        .map(IrOp::Bytecode);
+        let func = functions[consuming_function]
+            .as_deref_mut()
+            .expect("function present");
+        let op = binding_op(func, names, binding, access, name, val)?;
+        let target = if is_pseudo {
+            match binding.storage {
+                BindingStorage::Local(local) => Some(ResolvedIdentTarget::pseudo_local(
+                    local,
+                    matches!(binding.kind, BindingKind::Lexical { is_const: false }),
+                )),
+                _ => None,
+            }
+        } else {
+            match binding.storage {
+                BindingStorage::Argument(arg) => Some(ResolvedIdentTarget::arg(arg)),
+                BindingStorage::Local(local) => CompactBindingKind::from_binding_kind(binding.kind)
+                    .map(|k| ResolvedIdentTarget::local(local, k)),
+                BindingStorage::Module(_) | BindingStorage::Global => None,
+            }
+        };
+        return Ok((op, target));
     }
-    let (closure_index, kind) = capture_binding_path(
+    let (slot, kind) = capture_binding_path(
         tree,
         defining_function,
         consuming_function,
@@ -2071,21 +1828,26 @@ fn resolved_binding_operation(
         false,
         false,
     )?;
-    let FunctionTree {
+    let HirTree {
         functions, names, ..
     } = tree;
-    closure_binding_operation(
-        &mut functions[consuming_function],
-        names,
-        closure_index,
-        kind,
-        access,
-        name,
-    )
+    let func = functions[consuming_function]
+        .as_deref_mut()
+        .expect("function present");
+    let op = closure_binding_op(func, names, slot, kind, access, name, val)?;
+    let target = if is_pseudo {
+        Some(ResolvedIdentTarget::pseudo_capture(
+            slot,
+            matches!(kind, BindingKind::Lexical { is_const: false }),
+        ))
+    } else {
+        CompactBindingKind::from_binding_kind(kind).map(|k| ResolvedIdentTarget::capture(slot, k))
+    };
+    Ok((op, target))
 }
 
 fn module_binding_closure_index(
-    tree: &FunctionTree,
+    tree: &HirTree,
     binding: module::ModuleBindingId,
 ) -> Result<u16, Error> {
     tree.module
@@ -2097,346 +1859,145 @@ fn module_binding_closure_index(
 }
 
 fn binding_storage_is_module_import_view(
-    tree: &FunctionTree,
-    defining_function: FunctionId,
+    tree: &HirTree,
     storage: BindingStorage,
 ) -> Result<bool, Error> {
-    let kind = match storage {
-        BindingStorage::Module(binding) => {
-            let index = module_binding_closure_index(tree, binding)?;
-            tree.functions
-                .first()
-                .and_then(|function| function.closure_variables.get(usize::from(index)))
-                .map(|descriptor| descriptor.kind)
-                .ok_or_else(|| Error::internal("module binding descriptor is missing"))?
-        }
-        BindingStorage::External(index) => tree
-            .functions
-            .get(defining_function)
-            .and_then(|function| function.external_bindings.get(usize::from(index)))
-            .map(|binding| binding.kind)
-            .ok_or_else(|| Error::internal("eval external binding is missing"))?,
-        BindingStorage::Argument(_) | BindingStorage::Local(_) | BindingStorage::Global => {
-            return Ok(false);
-        }
+    let BindingStorage::Module(binding) = storage else {
+        return Ok(false);
     };
+    let index = module_binding_closure_index(tree, binding)?;
+    let kind = tree
+        .func(0)
+        .closure_variables
+        .get(usize::from(index))
+        .map(|d| d.kind)
+        .ok_or_else(|| Error::internal("module binding descriptor is missing"))?;
     Ok(kind == ClosureVariableKind::ModuleImportView)
 }
 
-fn module_binding_operation(
-    function: &mut FunctionIr,
+#[allow(clippy::too_many_arguments)]
+fn module_binding_op(
+    function: &mut HirFunction,
     names: &mut NameTable,
-    index: u16,
+    slot: u16,
     kind: BindingKind,
-    access: IdentifierAccess,
+    access: IdentAccess,
     name: NameId,
+    val: VReg,
     import_lexical_collision: bool,
-) -> Result<IrOp, Error> {
-    if access == IdentifierAccess::Initialize {
-        if import_lexical_collision {
-            return Ok(IrOp::Bytecode(
-                Instruction::InitializeModuleImportCollision(index),
-            ));
+) -> Result<HirOp, Error> {
+    if access == IdentAccess::Initialize {
+        if import_lexical_collision || matches!(kind, BindingKind::Lexical { .. }) {
+            return Ok(HirOp::InitCapture { slot, val });
         }
-        return match kind {
-            BindingKind::Lexical { .. } => Ok(IrOp::Bytecode(Instruction::InitializeVarRef(index))),
-            _ => Err(Error::internal(
-                "ordinary module binding used lexical initialization",
-            )),
-        };
-    }
-    closure_binding_operation(function, names, index, kind, access, name)
-}
-
-fn push_owned_eval_variable_sources(
-    tree: &mut FunctionTree,
-    defining_function: FunctionId,
-    consuming_function: FunctionId,
-    terminal_scope_kind: ScopeKind,
-    sources: &mut Vec<DynamicEnvironmentSource>,
-) -> Result<(), Error> {
-    let (body, parameter) = {
-        let function = &tree.functions[defining_function];
-        (
-            function.eval_variable_object_local,
-            function.arg_eval_variable_object_local,
-        )
-    };
-    if terminal_scope_kind != ScopeKind::Parameter
-        && let Some(index) = body
-    {
-        push_dynamic_environment_source(
-            tree,
-            defining_function,
-            consuming_function,
-            ResolvedBinding {
-                storage: BindingStorage::Local(index),
-                kind: BindingKind::EvalVariableObject,
-            },
-            lookup_interned_name(tree, EVAL_VARIABLE_OBJECT_LOCAL_NAME)?,
-            sources,
-        )?;
-    }
-    if let Some(index) = parameter {
-        push_dynamic_environment_source(
-            tree,
-            defining_function,
-            consuming_function,
-            ResolvedBinding {
-                storage: BindingStorage::Local(index),
-                kind: BindingKind::ArgEvalVariableObject,
-            },
-            lookup_interned_name(tree, ARG_EVAL_VARIABLE_OBJECT_LOCAL_NAME)?,
-            sources,
-        )?;
-    }
-    Ok(())
-}
-
-fn push_dynamic_environment_source(
-    tree: &mut FunctionTree,
-    defining_function: FunctionId,
-    consuming_function: FunctionId,
-    binding: ResolvedBinding,
-    sentinel: NameId,
-    sources: &mut Vec<DynamicEnvironmentSource>,
-) -> Result<(), Error> {
-    let storage = if defining_function == consuming_function {
-        binding.storage
-    } else {
-        let (closure, kind) = capture_binding_path(
-            tree,
-            defining_function,
-            consuming_function,
-            binding,
-            sentinel,
-            true,
-            false,
-        )?;
-        if kind != binding.kind {
-            return Err(Error::internal(
-                "dynamic environment closure relay changed kind",
-            ));
-        }
-        BindingStorage::External(closure)
-    };
-    let source = match (binding.kind, storage) {
-        (
-            BindingKind::EvalVariableObject | BindingKind::ArgEvalVariableObject,
-            BindingStorage::Local(index),
-        ) => DynamicEnvironmentSource::Eval(EvalVariableSource::Local(index)),
-        (
-            BindingKind::EvalVariableObject | BindingKind::ArgEvalVariableObject,
-            BindingStorage::External(index),
-        ) => DynamicEnvironmentSource::Eval(EvalVariableSource::Closure(index)),
-        (BindingKind::WithObject, BindingStorage::Local(index)) => {
-            DynamicEnvironmentSource::With(WithObjectSource::Local(index))
-        }
-        (BindingKind::WithObject, BindingStorage::External(index)) => {
-            DynamicEnvironmentSource::With(WithObjectSource::Closure(index))
-        }
-        (
-            BindingKind::Normal
-            | BindingKind::Lexical { .. }
-            | BindingKind::FunctionName { .. }
-            | BindingKind::PrivateField { .. }
-            | BindingKind::PrivateMethod { .. }
-            | BindingKind::PrivateGetter { .. }
-            | BindingKind::PrivateSetter { .. }
-            | BindingKind::PrivateGetterSetter { .. },
-            _,
-        )
-        | (_, BindingStorage::Argument(_) | BindingStorage::Module(_) | BindingStorage::Global) => {
-            return Err(Error::internal(
-                "ordinary binding reached dynamic environment selection",
-            ));
-        }
-    };
-    sources.push(source);
-    Ok(())
-}
-
-fn resolve_eval_external_chain(
-    tree: &mut FunctionTree,
-    defining_function: FunctionId,
-    consuming_function: FunctionId,
-    name: NameId,
-    sources: &mut Vec<DynamicEnvironmentSource>,
-) -> Result<Option<ResolvedBinding>, Error> {
-    let external = tree.functions[defining_function].external_bindings.clone();
-    for (index, binding) in external.into_iter().enumerate() {
-        let index = u16::try_from(index)
-            .map_err(|_| Error::new(ErrorKind::JsInternal, "too many closure variables"))?;
-        if matches!(
-            binding.kind,
-            ClosureVariableKind::EvalVariableObject
-                | ClosureVariableKind::ArgEvalVariableObject
-                | ClosureVariableKind::WithObject
-        ) {
-            let (kind, sentinel) = match binding.kind {
-                ClosureVariableKind::EvalVariableObject => (
-                    BindingKind::EvalVariableObject,
-                    lookup_interned_name(tree, EVAL_VARIABLE_OBJECT_LOCAL_NAME)?,
-                ),
-                ClosureVariableKind::ArgEvalVariableObject => (
-                    BindingKind::ArgEvalVariableObject,
-                    lookup_interned_name(tree, ARG_EVAL_VARIABLE_OBJECT_LOCAL_NAME)?,
-                ),
-                ClosureVariableKind::WithObject => (
-                    BindingKind::WithObject,
-                    lookup_interned_name(tree, WITH_OBJECT_LOCAL_NAME)?,
-                ),
-                _ => unreachable!(),
-            };
-            push_dynamic_environment_source(
-                tree,
-                defining_function,
-                consuming_function,
-                ResolvedBinding {
-                    storage: BindingStorage::External(index),
-                    kind,
-                },
-                sentinel,
-                sources,
-            )?;
-            continue;
-        }
-        if binding.name.to_utf8_lossy() != tree.names.name(name) {
-            continue;
-        }
-        let kind =
-            binding_kind_from_closure_flags(binding.kind, binding.is_lexical, binding.is_const)
-                .ok_or_else(|| Error::internal("eval caller binding flags are inconsistent"))?;
-        return Ok(Some(ResolvedBinding {
-            storage: BindingStorage::External(index),
-            kind,
-        }));
-    }
-    Ok(None)
-}
-
-fn wrap_dynamic_identifier(
-    function: &mut FunctionIr,
-    names: &mut NameTable,
-    name: NameId,
-    access: IdentifierAccess,
-    sources: Vec<DynamicEnvironmentSource>,
-    fallback: IrOp,
-) -> Result<IrOp, Error> {
-    if sources.is_empty() {
-        return Ok(fallback);
-    }
-    if matches!(
-        access,
-        IdentifierAccess::Initialize
-            | IdentifierAccess::InitializeDerivedThis
-            | IdentifierAccess::AnnexBPut
-    ) {
         return Err(Error::internal(
-            "declaration-only identifier access crossed a dynamic environment",
+            "ordinary module binding used lexical initialization",
         ));
     }
-    let name = ensure_string_constant(function, names.js_string(name)?)?;
-    let operand = function.operands.add_dynamic(
-        crate::engine::compiler::model::ir::operands::DynamicOperand {
-            name,
-            sources: sources.into_boxed_slice(),
-            fallback,
-        },
-    )?;
-    Ok(IrOp::DynamicIdentifier { access, operand })
+    closure_binding_op(function, names, slot, kind, access, name, val)
 }
 
-fn global_declaration_operation(
-    tree: &mut FunctionTree,
+fn global_declaration_op(
+    tree: &mut HirTree,
     consuming_function: FunctionId,
     kind: BindingKind,
-    access: IdentifierAccess,
+    access: IdentAccess,
     name: NameId,
-) -> Result<IrOp, Error> {
+    val: VReg,
+    env: VReg,
+) -> Result<(HirOp, Option<ResolvedIdentTarget>), Error> {
     let binding_is_lexical = match kind {
         BindingKind::Normal => false,
         BindingKind::Lexical { .. } => true,
-        BindingKind::FunctionName { .. } => {
+        _ => {
             return Err(Error::internal(
-                "global declaration has function-name binding metadata",
-            ));
-        }
-        BindingKind::EvalVariableObject | BindingKind::ArgEvalVariableObject => {
-            return Err(Error::internal(
-                "eval variable object reached global declaration resolution",
-            ));
-        }
-        BindingKind::WithObject => {
-            return Err(Error::internal(
-                "with object reached global declaration resolution",
-            ));
-        }
-        BindingKind::PrivateField { .. }
-        | BindingKind::PrivateMethod { .. }
-        | BindingKind::PrivateGetter { .. }
-        | BindingKind::PrivateSetter { .. }
-        | BindingKind::PrivateGetterSetter { .. } => {
-            return Err(Error::internal(
-                "private binding reached global declaration resolution",
+                "unexpected binding kind reached global declaration resolution",
             ));
         }
     };
-    // `resolve_scope_var` scans QuickJS's ordered GLOBAL_DECL list by name and
-    // therefore resolves through the first matching descriptor, even when a
-    // preceding Annex B normal record has masked a later Program lexical. The
-    // two descriptors share the lexical VarRef after instantiation, but the
-    // first descriptor's non-lexical flag remains observable: an uninitialized
-    // read falls back to the replacement global-object property instead of
-    // throwing a lexical TDZ error. Writes still inspect the shared VarRef's
-    // lexical/const metadata in the VM.
     let descriptor_is_lexical =
-        binding_is_lexical && !tree.functions[0].first_global_declaration_is_normal(name);
-    let closure_index =
+        binding_is_lexical && !tree.func(0).first_global_declaration_is_normal(name);
+    let slot =
         capture_global_declaration_path(tree, consuming_function, name, descriptor_is_lexical)?;
-    Ok(match access {
-        IdentifierAccess::Get => IrOp::Bytecode(Instruction::GetVar(closure_index)),
-        IdentifierAccess::GetOrUndefined => IrOp::Bytecode(Instruction::GetVarUndef(closure_index)),
-        IdentifierAccess::Delete => IrOp::Bytecode(Instruction::DeleteVar(closure_index)),
-        IdentifierAccess::Initialize if binding_is_lexical => {
-            IrOp::Bytecode(Instruction::PutVarInit(closure_index))
-        }
-        IdentifierAccess::Initialize => {
+    let target = Some(ResolvedIdentTarget::global_decl(slot, binding_is_lexical));
+    let op = match access {
+        IdentAccess::Get => HirOp::GetGlobal {
+            slot,
+            or_undef: false,
+        },
+        IdentAccess::GetOrUndefined => HirOp::GetGlobal {
+            slot,
+            or_undef: true,
+        },
+        IdentAccess::Delete => HirOp::DeleteGlobal(slot),
+        IdentAccess::Initialize if binding_is_lexical => HirOp::PutGlobal {
+            slot,
+            val,
+            define: true,
+        },
+        IdentAccess::Initialize => {
             return Err(Error::internal(
                 "ordinary global declaration used lexical initialization",
             ));
         }
-        IdentifierAccess::InitializeDerivedThis => {
+        IdentAccess::InitializeDerivedThis => {
             return Err(Error::internal(
                 "derived this initializer resolved to a global binding",
             ));
         }
-        IdentifierAccess::Put => IrOp::Bytecode(Instruction::PutVar(closure_index)),
-        IdentifierAccess::AnnexBPut => {
+        IdentAccess::Put => HirOp::PutGlobal {
+            slot,
+            val,
+            define: false,
+        },
+        IdentAccess::PrepareRef => {
+            if function_or_ancestor_has_direct_eval(tree, consuming_function) {
+                HirOp::GlobalRef(slot)
+            } else {
+                HirOp::Undefined
+            }
+        }
+        IdentAccess::PutPreparedRef => {
+            if function_or_ancestor_has_direct_eval(tree, consuming_function) {
+                let js_name = tree.names.js_string(name)?;
+                let name_const =
+                    ensure_string_constant(tree.func_mut(consuming_function), js_name)?;
+                HirOp::PutRef {
+                    env,
+                    name: name_const,
+                    val,
+                }
+            } else {
+                HirOp::PutGlobal {
+                    slot,
+                    val,
+                    define: false,
+                }
+            }
+        }
+        IdentAccess::AnnexBPut => {
             return Err(Error::internal(
                 "Annex B write reached declaration-bound global resolution",
             ));
         }
-        IdentifierAccess::Set => IrOp::GlobalSet(closure_index),
-    })
+    };
+    Ok((op, target))
 }
 
-/// Install QuickJS's `GLOBAL_DECL -> PARENT_GLOBAL` chain for a Program
-/// binding. The root descriptor triggers declaration instantiation;
-/// descendants reuse that exact VarRef without repeating the definition.
 fn capture_global_declaration_path(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     consuming_function: FunctionId,
     name: NameId,
     is_lexical: bool,
 ) -> Result<u16, Error> {
     let path = take_ancestor_path(tree, consuming_function, None)?;
 
-    let (root_index, root_descriptor) = tree.functions[0]
+    let (root_index, root_descriptor) = tree
+        .func(0)
         .first_global_declaration_of(name, is_lexical)
-        .and_then(|declaration| declaration.closure_index)
+        .and_then(|d| d.closure_index)
         .and_then(|index| {
-            tree.functions[0]
+            tree.func(0)
                 .closure_variables
                 .get(usize::from(index))
                 .copied()
@@ -2446,12 +2007,8 @@ fn capture_global_declaration_path(
     let mut source = ClosureSource::ParentGlobal(root_index);
     let mut final_index = Some(root_index);
     for &function_id in path.iter().skip(1) {
-        let name_index = {
-            let FunctionTree {
-                functions, names, ..
-            } = tree;
-            ensure_string_constant(&mut functions[function_id], names.js_string(name)?)?
-        };
+        let js_name = tree.names.js_string(name)?;
+        let name_index = ensure_string_constant(tree.func_mut(function_id), js_name)?;
         let descriptor = ClosureVariable {
             source,
             name: ClosureVariableName::Constant(name_index),
@@ -2459,7 +2016,7 @@ fn capture_global_declaration_path(
             is_const: root_descriptor.is_const,
             kind: root_descriptor.kind,
         };
-        let index = ensure_closure_variable(&mut tree.functions[function_id], descriptor)?;
+        let index = ensure_closure_variable(tree.func_mut(function_id), descriptor)?;
         source = ClosureSource::ParentGlobal(index);
         final_index = Some(index);
     }
@@ -2467,11 +2024,8 @@ fn capture_global_declaration_path(
     final_index.ok_or_else(|| Error::internal("global declaration closure path was empty"))
 }
 
-/// Install the same Global -> ParentGlobal relay chain QuickJS creates while
-/// resolving an otherwise-unbound identifier. Every function owns its exact
-/// name atom after publication; descendants share the root VarRef identity.
 fn capture_global_path(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     consuming_function: FunctionId,
     name: NameId,
 ) -> Result<u16, Error> {
@@ -2480,12 +2034,8 @@ fn capture_global_path(
     let mut source = ClosureSource::Global;
     let mut final_index = None;
     for &function_id in &path {
-        let name_index = {
-            let FunctionTree {
-                functions, names, ..
-            } = tree;
-            ensure_string_constant(&mut functions[function_id], names.js_string(name)?)?
-        };
+        let js_name = tree.names.js_string(name)?;
+        let name_index = ensure_string_constant(tree.func_mut(function_id), js_name)?;
         let descriptor = ClosureVariable {
             source,
             name: ClosureVariableName::Constant(name_index),
@@ -2493,7 +2043,7 @@ fn capture_global_path(
             is_const: false,
             kind: ClosureVariableKind::Normal,
         };
-        let index = ensure_closure_variable(&mut tree.functions[function_id], descriptor)?;
+        let index = ensure_closure_variable(tree.func_mut(function_id), descriptor)?;
         source = ClosureSource::ParentGlobal(index);
         final_index = Some(index);
     }
@@ -2502,28 +2052,26 @@ fn capture_global_path(
 }
 
 pub(super) fn ensure_string_constant(
-    function: &mut FunctionIr,
+    function: &mut HirFunction,
     name: JsString,
 ) -> Result<u32, Error> {
-    if let Some(&index) = function.string_constants.get(&name) {
+    if let Some(&index) = function
+        .string_constants
+        .as_deref()
+        .and_then(|map| map.get(&name))
+    {
         return Ok(index);
     }
-    function.append_constant(IrConstant::Primitive(Value::String(name)))
+    function.append_constant(HirConstant::Primitive(Value::String(name)))
 }
 
-/// A parentless parameter environment is a deliberate visibility barrier, not
-/// a second path into the body FunctionRoot. Only bindings which ECMAScript
-/// establishes before parameter evaluation may cross it.
 fn find_or_create_parameter_special_binding(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     function_id: FunctionId,
     name: NameId,
     span: Span,
 ) -> Result<Option<ResolvedBinding>, Error> {
-    let function = tree
-        .functions
-        .get(function_id)
-        .ok_or_else(|| Error::internal("parameter binding owner is out of bounds"))?;
+    let function = tree.func(function_id);
     let arguments = tree.names.name(name) == "arguments"
         && matches!(function.kind, FunctionKind::Ordinary | FunctionKind::Method)
         && !function.parameters.contains(&Some(name));
@@ -2537,20 +2085,13 @@ fn find_or_create_parameter_special_binding(
     }
 }
 
-/// Materialize a named function expression's private self binding without
-/// consulting same-named body declarations. The private name is outside the
-/// function body environment: a parameter initializer must see it, while an
-/// authored body `var`/function of the same name must continue to shadow it.
 fn find_or_create_private_function_name_binding(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     function_id: FunctionId,
     name: NameId,
     span: Span,
 ) -> Result<Option<ResolvedBinding>, Error> {
-    let function = tree
-        .functions
-        .get(function_id)
-        .ok_or_else(|| Error::internal("function-name binding owner is out of bounds"))?;
+    let function = tree.func(function_id);
     if !function.private_name_binding || function.function_name != Some(name) {
         return Ok(None);
     }
@@ -2558,11 +2099,11 @@ fn find_or_create_private_function_name_binding(
         let kind = BindingKind::FunctionName {
             is_const: function.strict,
         };
-        if function.bindings.iter().any(|binding| {
-            binding.name == name
-                && binding.storage == BindingStorage::Local(index)
-                && binding.kind == kind
-        }) {
+        if function
+            .bindings
+            .iter()
+            .any(|b| b.name == name && b.storage == BindingStorage::Local(index) && b.kind == kind)
+        {
             return Ok(Some(ResolvedBinding {
                 storage: BindingStorage::Local(index),
                 kind,
@@ -2573,7 +2114,7 @@ fn find_or_create_private_function_name_binding(
         ));
     }
 
-    let function = &mut tree.functions[function_id];
+    let function = tree.func_mut(function_id);
     if function.locals.len() >= MAX_LOCAL_VARIABLES {
         return Err(Error::new(ErrorKind::JsInternal, "too many local variables").with_span(span));
     }
@@ -2586,7 +2127,7 @@ fn find_or_create_private_function_name_binding(
     let insertion = function.scopes[root.index()]
         .bindings
         .iter()
-        .position(|binding| function.bindings[binding.0].name == name)
+        .position(|b| function.bindings[b.0].name == name)
         .unwrap_or(function.scopes[root.index()].bindings.len());
     function.locals.push(name);
     function.function_name_local = Some(index);
@@ -2611,14 +2152,14 @@ fn find_or_create_private_function_name_binding(
 }
 
 pub(super) fn find_or_create_own_binding(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     function_id: FunctionId,
     start_scope: ScopeId,
     name: NameId,
     span: Span,
 ) -> Result<Option<ResolvedBinding>, Error> {
     let is_arguments = tree.names.name(name) == "arguments";
-    let function = &tree.functions[function_id];
+    let function = tree.func(function_id);
     if start_scope.index() >= function.scopes.len() {
         return Err(Error::internal("identifier use scope is out of bounds"));
     }
@@ -2626,13 +2167,10 @@ pub(super) fn find_or_create_own_binding(
         return Ok(Some(binding));
     }
     if is_arguments && function.arguments_forbidden {
-        // QuickJS's parser rejects true IdentifierReferences earlier, but its
-        // object-shorthand path deliberately falls through this synthetic
-        // initializer frame and may capture an enclosing arguments binding.
         return Ok(None);
     }
     if is_arguments && matches!(function.kind, FunctionKind::Ordinary | FunctionKind::Method) {
-        let function = &mut tree.functions[function_id];
+        let function = tree.func_mut(function_id);
         if function.arguments_local.is_some() {
             return Err(Error::internal(
                 "implicit arguments local is missing its root binding",
@@ -2647,9 +2185,10 @@ pub(super) fn find_or_create_own_binding(
             .map_err(|_| Error::new(ErrorKind::JsInternal, "too many local variables"))?;
         function.locals.push(name);
         function.arguments_local = Some(index);
+        let var_scope = function.var_scope;
         function.add_binding(
-            function.var_scope,
-            function.var_scope,
+            var_scope,
+            var_scope,
             name,
             BindingStorage::Local(index),
             BindingKind::Normal,
@@ -2663,22 +2202,17 @@ pub(super) fn find_or_create_own_binding(
     find_or_create_private_function_name_binding(tree, function_id, name, span)
 }
 
-fn binding_instruction(
-    function: &mut FunctionIr,
+fn binding_op(
+    function: &mut HirFunction,
     names: &mut NameTable,
     binding: ResolvedBinding,
-    access: IdentifierAccess,
+    access: IdentAccess,
     name: NameId,
-) -> Result<Instruction, Error> {
+    val: VReg,
+) -> Result<HirOp, Error> {
     match (binding.storage, binding.kind, access) {
-        (BindingStorage::Module(_), _, _) => Err(Error::internal(
-            "module binding reached local binding instruction selection",
-        )),
-        (BindingStorage::Global, _, _) => Err(Error::internal(
-            "global binding reached local binding instruction selection",
-        )),
-        (BindingStorage::External(_), _, _) => Err(Error::internal(
-            "eval external binding reached local instruction selection",
+        (BindingStorage::Module(_) | BindingStorage::Global, _, _) => Err(Error::internal(
+            "non-frame binding reached local binding op selection",
         )),
         (
             _,
@@ -2689,126 +2223,109 @@ fn binding_instruction(
             | BindingKind::PrivateGetterSetter { .. },
             _,
         ) => Err(Error::internal(
-            "private binding reached ordinary identifier instruction selection",
+            "private binding reached ordinary identifier op selection",
         )),
-        (
-            BindingStorage::Local(_),
-            BindingKind::EvalVariableObject
-            | BindingKind::ArgEvalVariableObject
-            | BindingKind::WithObject,
-            _,
-        ) => Err(Error::internal(
-            "hidden object binding reached source binding instruction selection",
-        )),
-        (
-            BindingStorage::Argument(index),
-            _,
-            IdentifierAccess::Get | IdentifierAccess::GetOrUndefined,
-        ) => Ok(Instruction::GetArg(index)),
-        (BindingStorage::Argument(_) | BindingStorage::Local(_), _, IdentifierAccess::Delete) => {
-            Ok(Instruction::PushFalse)
+        (BindingStorage::Argument(arg), _, IdentAccess::Get | IdentAccess::GetOrUndefined) => {
+            Ok(HirOp::GetArg(arg))
+        }
+        (BindingStorage::Argument(_) | BindingStorage::Local(_), _, IdentAccess::Delete) => {
+            Ok(HirOp::False)
         }
         (
             BindingStorage::Argument(_),
             _,
-            IdentifierAccess::Initialize | IdentifierAccess::InitializeDerivedThis,
+            IdentAccess::Initialize | IdentAccess::InitializeDerivedThis,
         ) => Err(Error::internal(
             "lexical initializer resolved to an argument binding",
         )),
-        (BindingStorage::Argument(index), _, IdentifierAccess::Put) => {
-            Ok(Instruction::PutArg(index))
-        }
-        (BindingStorage::Argument(index), _, IdentifierAccess::Set) => {
-            Ok(Instruction::SetArg(index))
+        (BindingStorage::Argument(arg), _, IdentAccess::Put | IdentAccess::PutPreparedRef) => {
+            Ok(HirOp::PutArg { arg, val })
         }
         (
-            BindingStorage::Local(index),
+            BindingStorage::Local(local),
             BindingKind::Normal | BindingKind::FunctionName { .. },
-            IdentifierAccess::Get | IdentifierAccess::GetOrUndefined,
-        ) => Ok(Instruction::GetLocal(index)),
+            IdentAccess::Get | IdentAccess::GetOrUndefined,
+        ) => Ok(HirOp::GetLocal {
+            local,
+            check: false,
+        }),
         (
-            BindingStorage::Local(index),
+            BindingStorage::Local(local),
             BindingKind::Lexical { .. },
-            IdentifierAccess::Get | IdentifierAccess::GetOrUndefined,
-        ) => Ok(Instruction::GetLocalCheck(index)),
+            IdentAccess::Get | IdentAccess::GetOrUndefined,
+        ) => Ok(HirOp::GetLocal { local, check: true }),
+        (BindingStorage::Local(local), BindingKind::Lexical { .. }, IdentAccess::Initialize) => {
+            Ok(HirOp::InitLocal { local, val })
+        }
         (
-            BindingStorage::Local(index),
-            BindingKind::Lexical { .. },
-            IdentifierAccess::Initialize,
-        ) => Ok(Instruction::InitializeLocal(index)),
-        (
-            BindingStorage::Local(index),
+            BindingStorage::Local(local),
             BindingKind::Lexical { is_const: false },
-            IdentifierAccess::InitializeDerivedThis,
-        ) => Ok(Instruction::InitializeDerivedLocal(index)),
+            IdentAccess::InitializeDerivedThis,
+        ) => Ok(HirOp::InitDerivedLocal { local, val }),
         (
             BindingStorage::Local(_),
             BindingKind::Normal
             | BindingKind::FunctionName { .. }
             | BindingKind::Lexical { is_const: true },
-            IdentifierAccess::InitializeDerivedThis,
+            IdentAccess::InitializeDerivedThis,
         ) => Err(Error::internal(
             "derived this initializer resolved to a non-mutable lexical local",
         )),
         (
             BindingStorage::Local(_),
             BindingKind::Normal | BindingKind::FunctionName { .. },
-            IdentifierAccess::Initialize,
+            IdentAccess::Initialize,
         ) => Err(Error::internal(
             "lexical initializer resolved to an ordinary local",
         )),
-        (BindingStorage::Local(index), BindingKind::Normal, IdentifierAccess::Put) => {
-            Ok(Instruction::PutLocal(index))
-        }
-        (BindingStorage::Local(index), BindingKind::Normal, IdentifierAccess::Set) => {
-            Ok(Instruction::SetLocal(index))
-        }
         (
-            BindingStorage::Local(index),
-            BindingKind::Lexical { is_const: false },
-            IdentifierAccess::Put,
-        ) => Ok(Instruction::PutLocalCheck(index)),
+            BindingStorage::Local(local),
+            BindingKind::Normal,
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => Ok(HirOp::PutLocal {
+            local,
+            val,
+            check: false,
+        }),
         (
-            BindingStorage::Local(index),
+            BindingStorage::Local(local),
             BindingKind::Lexical { is_const: false },
-            IdentifierAccess::Set,
-        ) => Ok(Instruction::SetLocalCheck(index)),
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => Ok(HirOp::PutLocal {
+            local,
+            val,
+            check: true,
+        }),
         (
             BindingStorage::Local(_),
             BindingKind::Lexical { is_const: true },
-            IdentifierAccess::Put | IdentifierAccess::Set,
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
         ) => {
-            let name = ensure_string_constant(function, names.js_string(name)?)?;
-            Ok(Instruction::ThrowReadOnly(name))
+            let name_const = ensure_string_constant(function, names.js_string(name)?)?;
+            Ok(HirOp::ThrowConstAssign(name_const))
         }
         (
             BindingStorage::Local(_),
             BindingKind::FunctionName { is_const },
-            IdentifierAccess::Put | IdentifierAccess::Set,
-        ) => function_name_write_instruction(function, names, name, is_const, access),
-        (_, _, IdentifierAccess::AnnexBPut) => Err(Error::internal(
-            "Annex B write reached ordinary binding instruction selection",
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => function_name_write_op(function, names, name, is_const),
+        (_, _, IdentAccess::PrepareRef) => Ok(HirOp::Undefined),
+        (_, _, IdentAccess::AnnexBPut) => Err(Error::internal(
+            "Annex B write reached ordinary binding op selection",
         )),
     }
 }
 
-fn closure_binding_operation(
-    function: &mut FunctionIr,
+fn closure_binding_op(
+    function: &mut HirFunction,
     names: &mut NameTable,
-    index: u16,
+    slot: u16,
     kind: BindingKind,
-    access: IdentifierAccess,
+    access: IdentAccess,
     name: NameId,
-) -> Result<IrOp, Error> {
+    val: VReg,
+) -> Result<HirOp, Error> {
     match (kind, access) {
-        (
-            BindingKind::EvalVariableObject
-            | BindingKind::ArgEvalVariableObject
-            | BindingKind::WithObject,
-            _,
-        ) => Err(Error::internal(
-            "hidden object binding reached source closure operation selection",
-        )),
         (
             BindingKind::PrivateField { .. }
             | BindingKind::PrivateMethod { .. }
@@ -2821,84 +2338,71 @@ fn closure_binding_operation(
         )),
         (
             BindingKind::Normal | BindingKind::FunctionName { .. },
-            IdentifierAccess::Get | IdentifierAccess::GetOrUndefined,
-        ) => Ok(IrOp::Bytecode(Instruction::GetVarRef(index))),
-        (BindingKind::Lexical { .. }, IdentifierAccess::Get | IdentifierAccess::GetOrUndefined) => {
-            Ok(IrOp::Bytecode(Instruction::GetVarRefCheck(index)))
+            IdentAccess::Get | IdentAccess::GetOrUndefined,
+        ) => Ok(HirOp::GetCapture { slot, check: false }),
+        (BindingKind::Lexical { .. }, IdentAccess::Get | IdentAccess::GetOrUndefined) => {
+            Ok(HirOp::GetCapture { slot, check: true })
         }
-        (_, IdentifierAccess::Delete) => Ok(IrOp::Bytecode(Instruction::PushFalse)),
-        (_, IdentifierAccess::Initialize) => Err(Error::internal(
+        (_, IdentAccess::Delete) => Ok(HirOp::False),
+        (_, IdentAccess::Initialize) => Err(Error::internal(
             "lexical initializer crossed a function boundary",
         )),
-        (BindingKind::Lexical { is_const: false }, IdentifierAccess::InitializeDerivedThis) => {
-            Ok(IrOp::Bytecode(Instruction::InitializeDerivedVarRef(index)))
+        (BindingKind::Lexical { is_const: false }, IdentAccess::InitializeDerivedThis) => {
+            Ok(HirOp::InitDerivedCapture { slot, val })
         }
-        (_, IdentifierAccess::InitializeDerivedThis) => Err(Error::internal(
+        (_, IdentAccess::InitializeDerivedThis) => Err(Error::internal(
             "derived this initializer crossed a non-mutable lexical binding",
         )),
-        (BindingKind::Normal, IdentifierAccess::Put) => {
-            Ok(IrOp::Bytecode(Instruction::PutVarRef(index)))
-        }
-        (BindingKind::Normal, IdentifierAccess::Set) => {
-            Ok(IrOp::Bytecode(Instruction::SetVarRef(index)))
-        }
-        (BindingKind::Lexical { is_const: false }, IdentifierAccess::Put) => {
-            Ok(IrOp::Bytecode(Instruction::PutVarRefCheck(index)))
-        }
-        (BindingKind::Lexical { is_const: false }, IdentifierAccess::Set) => {
-            Ok(IrOp::CapturedLexicalSet(index))
+        (BindingKind::Normal, IdentAccess::Put | IdentAccess::PutPreparedRef) => {
+            Ok(HirOp::PutCapture {
+                slot,
+                val,
+                check: false,
+            })
         }
         (
+            BindingKind::Lexical { is_const: false },
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => Ok(HirOp::PutCapture {
+            slot,
+            val,
+            check: true,
+        }),
+        (
             BindingKind::Lexical { is_const: true },
-            IdentifierAccess::Put | IdentifierAccess::Set,
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
         ) => {
-            let name = ensure_string_constant(function, names.js_string(name)?)?;
-            Ok(IrOp::Bytecode(Instruction::ThrowReadOnly(name)))
+            let name_const = ensure_string_constant(function, names.js_string(name)?)?;
+            Ok(HirOp::ThrowConstAssign(name_const))
         }
-        (BindingKind::FunctionName { is_const }, IdentifierAccess::Put | IdentifierAccess::Set) => {
-            function_name_write_instruction(function, names, name, is_const, access)
-                .map(IrOp::Bytecode)
-        }
-        (_, IdentifierAccess::AnnexBPut) => {
+        (
+            BindingKind::FunctionName { is_const },
+            IdentAccess::Put | IdentAccess::PutPreparedRef,
+        ) => function_name_write_op(function, names, name, is_const),
+        (_, IdentAccess::PrepareRef) => Ok(HirOp::Undefined),
+        (_, IdentAccess::AnnexBPut) => {
             Err(Error::internal("Annex B write crossed a function boundary"))
         }
     }
 }
 
-fn function_name_write_instruction(
-    function: &mut FunctionIr,
+fn function_name_write_op(
+    function: &mut HirFunction,
     names: &mut NameTable,
     name: NameId,
     is_const: bool,
-    access: IdentifierAccess,
-) -> Result<Instruction, Error> {
+) -> Result<HirOp, Error> {
     if is_const {
-        let name = ensure_string_constant(function, names.js_string(name)?)?;
-        return Ok(Instruction::ThrowReadOnly(name));
+        let name_const = ensure_string_constant(function, names.js_string(name)?)?;
+        return Ok(HirOp::ThrowConstAssign(name_const));
     }
-    Ok(match access {
-        IdentifierAccess::Put => Instruction::Drop,
-        IdentifierAccess::Set => Instruction::Nop,
-        IdentifierAccess::Get
-        | IdentifierAccess::GetOrUndefined
-        | IdentifierAccess::Delete
-        | IdentifierAccess::Initialize
-        | IdentifierAccess::InitializeDerivedThis
-        | IdentifierAccess::AnnexBPut => {
-            return Err(Error::internal(
-                "function-name write received a read access",
-            ));
-        }
-    })
+    Ok(HirOp::Nop)
 }
 
 const fn closure_kind(kind: BindingKind) -> ClosureVariableKind {
     match kind {
         BindingKind::Normal | BindingKind::Lexical { .. } => ClosureVariableKind::Normal,
         BindingKind::FunctionName { .. } => ClosureVariableKind::FunctionName,
-        BindingKind::EvalVariableObject => ClosureVariableKind::EvalVariableObject,
-        BindingKind::ArgEvalVariableObject => ClosureVariableKind::ArgEvalVariableObject,
-        BindingKind::WithObject => ClosureVariableKind::WithObject,
         BindingKind::PrivateField { .. } => ClosureVariableKind::PrivateField,
         BindingKind::PrivateMethod { .. } => ClosureVariableKind::PrivateMethod,
         BindingKind::PrivateGetter { .. } => ClosureVariableKind::PrivateGetter,
@@ -2907,11 +2411,8 @@ const fn closure_kind(kind: BindingKind) -> ClosureVariableKind {
     }
 }
 
-/// `function` and its ancestors, outermost first, stopping below `until`
-/// (`None`: through the root), in the tree's reused path buffer. The caller
-/// hands the buffer back through `tree.path_scratch`.
 fn take_ancestor_path(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     function: FunctionId,
     until: Option<FunctionId>,
 ) -> Result<Vec<FunctionId>, Error> {
@@ -2920,7 +2421,7 @@ fn take_ancestor_path(
     let mut cursor = function;
     while Some(cursor) != until {
         path.push(cursor);
-        match tree.functions[cursor].parent {
+        match tree.func(cursor).parent {
             Some(parent) => cursor = parent.function,
             None if until.is_none() => break,
             None => return Err(Error::internal("closure binding owner is not an ancestor")),
@@ -2931,7 +2432,7 @@ fn take_ancestor_path(
 }
 
 pub(super) fn capture_binding_path(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     defining_function: FunctionId,
     consuming_function: FunctionId,
     binding: ResolvedBinding,
@@ -2939,22 +2440,11 @@ pub(super) fn capture_binding_path(
     retain_name: bool,
     erase_function_name: bool,
 ) -> Result<(u16, BindingKind), Error> {
-    let module_import_view =
-        binding_storage_is_module_import_view(tree, defining_function, binding.storage)?;
+    let module_import_view = binding_storage_is_module_import_view(tree, binding.storage)?;
     let path = take_ancestor_path(tree, consuming_function, Some(defining_function))?;
 
-    // QuickJS's `add_eval_variables` requests ordinary metadata for an
-    // ancestor's unscoped FunctionName. `get_closure_var` recursively carries
-    // that request unchanged but de-duplicates each hop solely by physical
-    // source, so the first descriptor already occupying a slot wins. A later
-    // plain descendant may therefore restore FunctionName on its own final
-    // descriptor while relaying through an erased parent view. Synthetic Eval
-    // roots use a different copy branch and never request this erasure.
     let may_lose_function_name = matches!(binding.kind, BindingKind::FunctionName { .. })
-        && matches!(
-            tree.functions[defining_function].kind,
-            FunctionKind::Ordinary
-        );
+        && matches!(tree.func(defining_function).kind, FunctionKind::Ordinary);
     let original_kind = binding.kind;
     let requested_kind = if erase_function_name && may_lose_function_name {
         BindingKind::Normal
@@ -2964,7 +2454,6 @@ pub(super) fn capture_binding_path(
     let mut source = match binding.storage {
         BindingStorage::Argument(index) => ClosureSource::ParentArgument(index),
         BindingStorage::Local(index) => ClosureSource::ParentLocal(index),
-        BindingStorage::External(index) => ClosureSource::ParentClosure(index),
         BindingStorage::Module(binding) => {
             ClosureSource::ParentClosure(module_binding_closure_index(tree, binding)?)
         }
@@ -2977,25 +2466,22 @@ pub(super) fn capture_binding_path(
     let mut final_index = None;
     let mut final_kind = None;
     for &function_id in &path {
-        let function = &mut tree.functions[function_id];
-        let descriptor_name = if retain_name
-            || !function.eval_environments.is_empty()
+        let needs_name = retain_name
             || matches!(
                 original_kind,
                 BindingKind::Lexical { .. }
                     | BindingKind::FunctionName { .. }
-                    | BindingKind::EvalVariableObject
-                    | BindingKind::ArgEvalVariableObject
-                    | BindingKind::WithObject
                     | BindingKind::PrivateField { .. }
                     | BindingKind::PrivateMethod { .. }
                     | BindingKind::PrivateGetter { .. }
                     | BindingKind::PrivateSetter { .. }
                     | BindingKind::PrivateGetterSetter { .. }
-            ) {
+            );
+        let descriptor_name = if needs_name {
+            let js_name = tree.names.js_string(name)?;
             ClosureVariableName::Constant(ensure_string_constant(
-                function,
-                tree.names.js_string(name)?,
+                tree.func_mut(function_id),
+                js_name,
             )?)
         } else {
             ClosureVariableName::None
@@ -3028,8 +2514,11 @@ pub(super) fn capture_binding_path(
                 closure_kind(requested_kind)
             },
         };
-        let (index, actual_kind) =
-            ensure_captured_closure_variable(function, descriptor, requested_kind)?;
+        let (index, actual_kind) = ensure_captured_closure_variable(
+            tree.func_mut(function_id),
+            descriptor,
+            requested_kind,
+        )?;
         source = ClosureSource::ParentClosure(index);
         final_index = Some(index);
         final_kind = Some(actual_kind);
@@ -3040,21 +2529,16 @@ pub(super) fn capture_binding_path(
         .ok_or_else(|| Error::internal("closure path did not cross a function boundary"))
 }
 
-/// Mirror QuickJS `get_closure_var`: the physical parent source, rather than
-/// the requested flags, identifies a closure slot. The first request wins its
-/// observable metadata. Later eval linking may still upgrade an omitted Rust
-/// name because the source compiler always retained the corresponding atom.
 fn ensure_captured_closure_variable(
-    function: &mut FunctionIr,
+    function: &mut HirFunction,
     descriptor: ClosureVariable,
     requested_kind: BindingKind,
 ) -> Result<(u16, BindingKind), Error> {
     let found = match ClosureKey::of(&descriptor) {
-        // A global's slots are keyed by name too: the first of any name.
         ClosureKey::Named(..) => function
             .closure_variables
             .iter()
-            .position(|candidate| candidate.source == descriptor.source),
+            .position(|c| c.source == descriptor.source),
         key => find_closure_variable(function, key),
     };
     if let Some(index) = found {
@@ -3102,7 +2586,7 @@ fn binding_kind_from_closure_descriptor(descriptor: ClosureVariable) -> Result<B
 }
 
 pub(super) fn ensure_closure_variable(
-    function: &mut FunctionIr,
+    function: &mut HirFunction,
     descriptor: ClosureVariable,
 ) -> Result<u16, Error> {
     if let Some(index) = find_closure_variable(function, ClosureKey::of(&descriptor)) {
@@ -3118,7 +2602,7 @@ pub(super) fn ensure_closure_variable(
 }
 
 pub(super) fn push_closure_variable(
-    function: &mut FunctionIr,
+    function: &mut HirFunction,
     descriptor: ClosureVariable,
 ) -> Result<u16, Error> {
     if function.closure_variables.len() >= MAX_LOCAL_VARIABLES {
@@ -3141,25 +2625,22 @@ pub(super) fn push_closure_variable(
     Ok(index)
 }
 
-/// The first closure slot of the storage `key` names.
-fn find_closure_variable(function: &FunctionIr, key: ClosureKey) -> Option<usize> {
+fn find_closure_variable(function: &HirFunction, key: ClosureKey) -> Option<usize> {
     let Some(closure_index) = &function.closure_index else {
         return function
             .closure_variables
             .iter()
-            .position(|candidate| ClosureKey::of(candidate) == key);
+            .position(|c| ClosureKey::of(c) == key);
     };
     let index = usize::from(*closure_index.get(&key)?);
     function
         .closure_variables
         .get(index)
-        .is_some_and(|candidate| ClosureKey::of(candidate) == key)
+        .is_some_and(|c| ClosureKey::of(c) == key)
         .then_some(index)
 }
 
-/// Indexes the closure slots of a function with more than 8 of them; a
-/// smaller list is searched.
-fn rebuild_closure_index(function: &mut FunctionIr) {
+fn rebuild_closure_index(function: &mut HirFunction) {
     if function.closure_variables.len() <= 8 {
         function.closure_index = None;
         return;

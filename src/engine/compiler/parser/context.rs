@@ -1,59 +1,140 @@
-//! Temporary state discarded when a function builder finishes.
+//! Temporary parse state discarded as soon as a function body finishes parsing.
 
 use std::cell::RefCell;
 
+use crate::engine::api::error::Error;
+use crate::engine::compiler::EvalCompileContext;
+use crate::engine::compiler::hir::outline::CachedRegExp;
+use crate::engine::compiler::hir::{
+    BlockId, FunctionId, IterVar, LexerCheckpoint, RegionId, RetVar, VReg,
+};
+use crate::engine::compiler::lexer::{LexContext, Lexer, LexicalGoal, Span, Token};
+use crate::engine::compiler::model::bindings::BindingId;
 use crate::engine::compiler::model::scope::ScopeId;
+use crate::engine::compiler::module;
+use crate::engine::compiler::names::{NameId, NameTable};
 use crate::engine::compiler::optional_chain::FinalizedOptionalChain;
+use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::lookahead::LookaheadCache;
+use crate::engine::value::JsString;
+use crate::source::SourceOffset;
+
+/// Parser execution mode for eager (test) vs streaming per-function HIR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine::compiler) enum ParseMode {
+    /// Eagerly parse all functions into full HIR blocks (test helpers).
+    #[cfg(test)]
+    Full,
+    /// Pass 1: parse full source for syntax/early errors, scopes/bindings,
+    /// cross-function summaries, and checkpoints with zero `HirBlock`/`HirInsn`.
+    Summary,
+    /// Pass 2: materialize one function's full HIR, skipping direct children
+    /// in O(1) via pre-recorded checkpoints.
+    SingleFunction,
+}
+
+/// Cursor over a single function's direct children and skipped class
+/// initializers during Pass 2 (`ParseMode::SingleFunction`).
+#[derive(Debug)]
+pub(in crate::engine::compiler) struct SingleFunctionSkipState {
+    /// `(child_id, resume_checkpoint)` in exact parse encounter order.
+    pub(in crate::engine::compiler) direct_children: Vec<(FunctionId, Option<LexerCheckpoint>)>,
+    pub(in crate::engine::compiler) next_child: usize,
+    /// Resume checkpoints for class field initializers and static blocks
+    /// skipped inside this function's class bodies.
+    pub(in crate::engine::compiler) skipped_class_inits: Vec<LexerCheckpoint>,
+    pub(in crate::engine::compiler) next_class_init: usize,
+    /// Pre-computed `new.target` allowance for arrow functions (since Pass 2
+    /// does not keep enclosing `FunctionBuilder`s in `self.functions`).
+    pub(in crate::engine::compiler) new_target_allowed: Option<bool>,
+    /// Per-function Pass-1 compiled RegExps consumed in Pass 2 (reversed for O(1) pop).
+    pub(in crate::engine::compiler) cached_regexps: Vec<CachedRegExp>,
+}
+
+/// Tail member read eligible for promotion to method call, assignment,
+/// compound assignment, update, or `delete`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine::compiler) struct PendingMemberRef {
+    pub(in crate::engine::compiler) block: BlockId,
+    pub(in crate::engine::compiler) insn_index: usize,
+    pub(in crate::engine::compiler) result: VReg,
+    pub(in crate::engine::compiler) kind: MemberReference,
+}
+
+/// Tail identifier read eligible for promotion to assignment, compound
+/// assignment, update, `typeof`, or `delete`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::engine::compiler) struct PendingIdentRef {
+    pub(in crate::engine::compiler) block: BlockId,
+    pub(in crate::engine::compiler) insn_index: usize,
+    pub(in crate::engine::compiler) result: VReg,
+    pub(in crate::engine::compiler) name: NameId,
+    pub(in crate::engine::compiler) span: Span,
+    pub(in crate::engine::compiler) scope: ScopeId,
+}
 
 #[derive(Debug)]
 pub(in crate::engine::compiler) struct FunctionParseContext {
-    /// Parser-only Reference marker for the final member getter. QuickJS uses
-    /// `last_opcode_pos` for the same rewrite, but an explicit index prevents
-    /// comma/conditional values from accidentally retaining a method receiver.
-    pub(in crate::engine::compiler) last_member_reference: Option<usize>,
-    /// Parser-only Reference marker for a final identifier read. This lets
-    /// parenthesized IdentifierReferences remain assignment targets while
-    /// composed values (comma, conditional, logical and binary forms) do not.
-    pub(in crate::engine::compiler) last_identifier_reference: Option<usize>,
-    /// A completed optional chain whose value has not yet been composed with
-    /// an outer operation. Parentheses deliberately preserve this marker.
+    pub(in crate::engine::compiler) current_block: BlockId,
+    pub(in crate::engine::compiler) current_region: RegionId,
+    /// Parser-internal expression value stack (`VReg`s of pending sub-expressions).
+    pub(in crate::engine::compiler) expr_stack: Vec<VReg>,
+    /// QuickJS-compatible logical stack depth for `JS_STACK_SIZE_MAX` parity.
+    pub(in crate::engine::compiler) compat_depth: usize,
+    pub(in crate::engine::compiler) last_member_ref: Option<PendingMemberRef>,
+    pub(in crate::engine::compiler) last_ident_ref: Option<PendingIdentRef>,
     pub(in crate::engine::compiler) last_optional_chain: Option<FinalizedOptionalChain>,
     pub(in crate::engine::compiler) break_controls: Vec<BreakControlContext>,
-    pub(in crate::engine::compiler) stack_depth: usize,
     pub(in crate::engine::compiler) current_scope: ScopeId,
     /// YieldExpression is disabled while generator formal initializers parse
     /// and becomes active only after the InitialYield boundary is installed.
     pub(in crate::engine::compiler) in_function_body: bool,
+    pub(in crate::engine::compiler) free_iter_vars: Vec<IterVar>,
+    pub(in crate::engine::compiler) free_ret_vars: Vec<RetVar>,
+    /// Virtual op counter inside the current block during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_op_len: usize,
+    /// Accumulated ops emitted into `BlockId::ENTRY` during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_entry_op_count: usize,
+    /// Virtual block counter during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_block_count: u32,
+    /// Virtual constant counter during `ParseMode::Summary`.
+    pub(in crate::engine::compiler) summary_const_count: u32,
+    /// Last string constant created in `ParseMode::Summary` (for `inferred_name`).
+    pub(in crate::engine::compiler) summary_last_string: Option<(u32, JsString)>,
+    /// Last `HirConstant::Child` added in `ParseMode::Summary` (for `inferred_name`).
+    pub(in crate::engine::compiler) summary_last_child: Option<(u32, FunctionId)>,
+    /// Last `MakeClosure` emitted in `ParseMode::Summary` (for `inferred_name`).
+    pub(in crate::engine::compiler) summary_last_make_closure: Option<(VReg, FunctionId)>,
+    /// Index in `outline.summary_refs` of the most recent `UnresolvedIdent` in `Summary` mode.
+    pub(in crate::engine::compiler) summary_last_ident_ref_idx: Option<(BlockId, usize, usize)>,
 }
 
 impl FunctionParseContext {
     pub(super) fn new(body_scope: ScopeId) -> Self {
         Self {
-            last_member_reference: None,
-            last_identifier_reference: None,
+            current_block: BlockId::ENTRY,
+            current_region: RegionId::NONE,
+            expr_stack: Vec::new(),
+            compat_depth: 0,
+            last_member_ref: None,
+            last_ident_ref: None,
             last_optional_chain: None,
             break_controls: Vec::new(),
-            stack_depth: 0,
             current_scope: body_scope,
             in_function_body: false,
+            free_iter_vars: Vec::new(),
+            free_ret_vars: Vec::new(),
+            summary_op_len: 0,
+            summary_entry_op_count: 0,
+            summary_block_count: 1,
+            summary_const_count: 0,
+            summary_last_string: None,
+            summary_last_child: None,
+            summary_last_make_closure: None,
+            summary_last_ident_ref_idx: None,
         }
     }
 }
-
-use crate::engine::api::error::Error;
-use crate::engine::compiler::EvalCompileContext;
-use crate::engine::compiler::lexer::Lexer;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::lexer::Token;
-use crate::engine::compiler::lexer::{LexContext, LexicalGoal};
-use crate::engine::compiler::model::bindings::BindingId;
-use crate::engine::compiler::model::ir::FunctionId;
-use crate::engine::compiler::module;
-use crate::engine::compiler::names::NameId;
-use crate::engine::compiler::names::NameTable;
-use crate::engine::compiler::parser::builder::FunctionBuilder;
-use crate::source::SourceOffset;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum StatementCompletion {
@@ -66,12 +147,7 @@ pub(in crate::engine::compiler) enum StatementPosition {
     ProgramBody,
     FunctionBody,
     NestedList,
-    /// Sloppy `if` consequent/alternate: ordinary functions are permitted,
-    /// but a label may not forward that permission to its body.
     AnnexBIfArm,
-    /// Sloppy labelled statement reached from a declaration list. Ordinary
-    /// functions and further labels are permitted, but other declarations are
-    /// still single-statement syntax errors.
     AnnexBLabelBody,
     Single,
 }
@@ -92,21 +168,26 @@ impl StatementPosition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum MemberReference {
     Field {
+        obj: VReg,
         key: u32,
         site: SourceOffset,
     },
     Computed {
+        obj: VReg,
+        key: VReg,
         site: SourceOffset,
     },
-    /// `this, frozen HomeObject prototype, raw/canonical key` reference used
-    /// by QuickJS's get/put-super-value lowering.
     Super {
+        recv: VReg,
+        base: VReg,
+        key: VReg,
         site: SourceOffset,
     },
     Private {
+        obj: VReg,
         name: NameId,
         span: Span,
         scope: ScopeId,
@@ -114,12 +195,11 @@ pub(in crate::engine::compiler) enum MemberReference {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) struct IdentifierReference {
     pub(in crate::engine::compiler) name: NameId,
     pub(in crate::engine::compiler) span: Span,
     pub(in crate::engine::compiler) scope: ScopeId,
-    pub(in crate::engine::compiler) object_environment: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,10 +209,6 @@ pub(in crate::engine::compiler) enum LogicalAssignment {
     Nullish,
 }
 
-/// Mirrors QuickJS's `PF_POW_ALLOWED`, `PF_POW_FORBIDDEN`, and zero flag.
-/// The zero mode is reserved for prefix-update operands: `++x ** 2` may use
-/// the updated value as the left operand, while ordinary unary expressions
-/// such as `-x ** 2` are early errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum PowerMode {
     Allowed,
@@ -140,9 +216,6 @@ pub(in crate::engine::compiler) enum PowerMode {
     None,
 }
 
-/// QuickJS `PF_IN_ACCEPTED`, kept as parser state so recursive assignment RHS
-/// inherits ExpressionNoIn while parentheses and selected grammar entries can
-/// temporarily restore the ordinary Expression grammar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum InMode {
     Allow,
@@ -177,46 +250,17 @@ pub(in crate::engine::compiler) struct ForAssignmentTargetInfo {
     pub(in crate::engine::compiler) is_destructuring: bool,
 }
 
-/// Parser-only counterpart of the breakable-statement part of QuickJS
-/// `BlockEnv`. Each function owns its own stack so a nested function cannot
-/// target an outer statement. `drop_count` models the values which must be
-/// removed when an abrupt jump crosses a control (the retained switch
-/// discriminant today). Try/finally unwinding is represented by the dedicated
-/// control kinds below.
+/// Active breakable / unwindable control region during parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine::compiler) enum BreakControlKind {
     RegularStatement,
     Loop,
-    /// QuickJS installs a transient `BlockEnv` with `has_iterator` while
-    /// lowering every ArrayBindingPattern or ArrayAssignmentPattern. It has
-    /// no break/continue target, but a generator `.return(value)` injected at
-    /// a `yield` inside the pattern must still close this iterator before the
-    /// frame returns.
     DestructuringIterator,
-    /// QuickJS precompiles the assignment fragment of a for-of/for-await head
-    /// before the right-hand side installs the loop iterator record. At
-    /// runtime that fragment executes with the record active, but a generator
-    /// return from the fragment abandons it without calling the outer
-    /// iterator's `return` method.
     ForOfAssignmentFragment,
-    /// QuickJS's `has_iterator` BlockEnv, shared by for-of and for-await. Its
-    /// target depth retains the conceptual `iterator`, `next`, and private
-    /// unwind marker slots. A same-loop continue keeps that record, a break
-    /// reaches the shared close tail, and an edge crossing the loop closes it
-    /// immediately.
     ForOf,
-    /// QuickJS for-in retains one hidden enumeration object. Same-loop
-    /// continue keeps it, the shared break tail drops it, and a jump crossing
-    /// the loop removes it without IteratorClose.
     ForIn,
     Switch,
-    /// QuickJS's catch-marker BlockEnv. It is not itself breakable, but every
-    /// abrupt edge crossing it must discard the marker and call its finally
-    /// subroutine (which may be the empty `Ret` used by try/catch).
     TryFinally,
-    /// The BlockEnv active while parsing a finally body. A break/continue
-    /// leaving it discards the pending value and gosub return address so the
-    /// new abrupt completion overrides the old one.
     FinallyBody,
 }
 
@@ -224,17 +268,19 @@ pub(in crate::engine::compiler) enum BreakControlKind {
 pub(in crate::engine::compiler) struct BreakControlContext {
     pub(in crate::engine::compiler) kind: BreakControlKind,
     pub(in crate::engine::compiler) label_name: Option<String>,
-    /// Parser scope active when QuickJS pushes this `BlockEnv`. Abrupt jumps
-    /// leave descendant lexical scopes, but keep the matched control's own
-    /// scope active until its shared tail runs.
     pub(in crate::engine::compiler) scope: ScopeId,
-    pub(in crate::engine::compiler) entry_depth: usize,
-    pub(in crate::engine::compiler) drop_count: usize,
-    pub(in crate::engine::compiler) break_jumps: Vec<usize>,
-    pub(in crate::engine::compiler) continue_jumps: Vec<usize>,
-    /// Parser-IR Gosub sites whose common target is known only after the catch
-    /// and optional finally clauses have been parsed.
-    pub(in crate::engine::compiler) finally_gosubs: Vec<usize>,
+    /// Active HIR exception/iterator region *outside* this control.
+    pub(in crate::engine::compiler) outer_region: RegionId,
+    /// Pre-allocated break target block (or `BlockId::NONE` for non-breakable controls).
+    pub(in crate::engine::compiler) break_block: BlockId,
+    /// Pre-allocated continue target block (or `BlockId::NONE`).
+    pub(in crate::engine::compiler) continue_block: BlockId,
+    /// Iterator record owned by `ForOf` / `DestructuringIterator` / `ForOfAssignmentFragment`.
+    pub(in crate::engine::compiler) iter_var: Option<IterVar>,
+    /// `finally` block + `ret_var` owned by `TryFinally`.
+    pub(in crate::engine::compiler) finally_target: Option<(BlockId, RetVar)>,
+    /// Whether this `TryFinally` actually has a `finally` body (if not, `Gosub` is skipped!).
+    pub(in crate::engine::compiler) has_finally: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,10 +294,8 @@ pub(in crate::engine::compiler) enum AnonymousFunctionDefinition {
     Function,
     Class {
         owner: FunctionId,
-        /// IR insertion point immediately before the static initializer
-        /// closure. NamedEvaluation is moved here so static elements observe
-        /// the inferred class name.
-        static_initializer_start: Option<usize>,
+        /// Insertion point immediately before the static initializer closure.
+        static_initializer_start: Option<(BlockId, usize, VReg)>,
     },
 }
 
@@ -264,34 +308,23 @@ pub(in crate::engine::compiler) enum ModuleDeclarationExport {
 
 pub(in crate::engine::compiler) struct Parser<'source> {
     pub(in crate::engine::compiler) lexer: Lexer<'source>,
-    /// Sole name-interning authority. Every authored or synthetic compiler name
-    /// is interned here once; resolution/lowering only read it back.
     pub(in crate::engine::compiler) names: NameTable,
     pub(in crate::engine::compiler) token: Token<'source>,
-    /// Context of the current token, which can differ from the context selected
-    /// for future scans (notably an async arrow's already-read parameter).
     pub(in crate::engine::compiler) token_context: (LexContext, LexicalGoal),
     pub(in crate::engine::compiler) previous_end: Option<usize>,
     pub(in crate::engine::compiler) current_function: FunctionId,
     pub(in crate::engine::compiler) in_mode: InMode,
     pub(in crate::engine::compiler) functions: Vec<FunctionBuilder>,
     pub(in crate::engine::compiler) module: Option<module::IrModule>,
+    pub(in crate::engine::compiler) in_module: bool,
+    pub(in crate::engine::compiler) parse_mode: ParseMode,
+    pub(in crate::engine::compiler) single_skip: Option<SingleFunctionSkipState>,
     pub(in crate::engine::compiler) module_declaration_export: ModuleDeclarationExport,
     pub(in crate::engine::compiler) module_declaration_export_target: Option<(FunctionId, ScopeId)>,
-    /// Function expression eligible for QuickJS's assignment-name inference.
-    /// Operators which make the surrounding expression cease to be an
-    /// AnonymousFunctionDefinition clear this marker.
     pub(in crate::engine::compiler) anonymous_function_definition:
         Option<AnonymousFunctionDefinition>,
-    /// First syntactically valid construct which belongs to an unimplemented
-    /// engine frontier. The parser keeps going so later grammar and early
-    /// errors retain QuickJS priority over the implementation diagnostic.
     pub(in crate::engine::compiler) pending_unsupported: Option<Error>,
-    /// Memoized clone-lexer probe scans (`lookahead.rs`). Interior mutability
-    /// keeps every probe `&self`; entries are pure `(offset, goal, context)`
-    /// memoizations and only need memory-bounding invalidation.
     pub(in crate::engine::compiler) lookahead: RefCell<LookaheadCache<'source>>,
-    /// Shared logical and physical recursion guard for this parse.
     pub(in crate::engine::compiler) stack_guard:
         crate::engine::compiler::stack_guard::ParserStackGuard,
 }

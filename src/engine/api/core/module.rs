@@ -14,7 +14,7 @@ use super::function::{FunctionOptions, HostFunction, host_body};
 use super::runtime::{Preloaded, Shared, current, slot};
 use super::value::{CallableRef, ObjectRef, SymbolRef, Value};
 use crate::engine::api::error::NativeErrorKind;
-use crate::engine::code::module::{ModuleImportAttribute, ModuleImportAttributes};
+use crate::engine::compiler::{ModuleImportAttribute, ModuleImportAttributes};
 use crate::engine::value::JsString;
 
 /// What a loader returns for a module name.

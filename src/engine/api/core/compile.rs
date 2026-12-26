@@ -1,16 +1,15 @@
-//! The front end and the lowering as the core's compile host:
-//! scripts, `eval` code and modules are compiled by the
-//! shared front end and lowered to register code in the running runtime.
+//! The front end and the Register HIR backend as the core's compile host:
+//! scripts, `eval` code and modules are compiled directly through Register HIR
+//! into `oxide_core` register bytecode.
 
 use oxide_core::vm::compile::{CompileError, CompileKind, CompileRequest, Compiler};
 use oxide_core::vm::module::ModuleSource;
 
 use crate::engine::api::error::{Error, ErrorKind};
-use crate::engine::code::debug::DebugInfoMode;
-use crate::engine::compiler::register::{LowerError, LoweredScript, lower_owned_script_into};
+use crate::engine::compiler::backend::{LowerError, LoweredScript};
 use crate::engine::compiler::{
-    EvalCompileContext, compile_unlinked_eval_source_with_filename,
-    compile_unlinked_script_bytes_with_filename, compile_unlinked_script_source_with_filename,
+    CompileTreeError, DebugInfoMode, EvalCompileContext, compile_eval_source_into,
+    compile_module_bytes_into, compile_script_bytes_into, compile_script_source_into,
 };
 use crate::source::SourceText;
 
@@ -69,6 +68,15 @@ pub(crate) enum ScriptCompileError {
     Lower(LowerError),
 }
 
+impl From<CompileTreeError> for ScriptCompileError {
+    fn from(error: CompileTreeError) -> Self {
+        match error {
+            CompileTreeError::Front(e) => Self::Front(e),
+            CompileTreeError::Lower(e) => Self::Lower(e),
+        }
+    }
+}
+
 /// Compiles and lowers the script `source` into `compiler`.
 pub(crate) fn compile_script(
     compiler: &mut Compiler<'_>,
@@ -76,9 +84,7 @@ pub(crate) fn compile_script(
     filename: &str,
     debug_info: DebugInfoMode,
 ) -> Result<LoweredScript, ScriptCompileError> {
-    let script = compile_unlinked_script_bytes_with_filename(source, filename, debug_info)
-        .map_err(ScriptCompileError::Front)?;
-    lower_owned_script_into(compiler, script).map_err(ScriptCompileError::Lower)
+    compile_script_bytes_into(compiler, source, filename, debug_info).map_err(Into::into)
 }
 
 /// The debug-information mode `eval` code compiles with: the running API
@@ -96,21 +102,22 @@ pub(crate) fn compile_for_core(
     let source = SourceText::try_from_utf16(request.source.iter().copied())
         .map_err(|error| CompileError::new(oxide_core::ErrorKind::Range, error.to_string()))?;
     let debug_info = eval_debug_info();
-    let compiled = match request.kind {
+    let lowered = match request.kind {
         CompileKind::Script => {
-            compile_unlinked_script_source_with_filename(&source, request.filename, debug_info)
+            compile_script_source_into(compiler, &source, request.filename, debug_info)
         }
-        CompileKind::IndirectEval => compile_unlinked_eval_source_with_filename(
+        CompileKind::IndirectEval => compile_eval_source_into(
+            compiler,
             &source,
             request.filename,
             debug_info,
             EvalCompileContext::indirect(),
         ),
     };
-    let script = compiled
-        .map_err(|error| front_compile_error(&error, source.raw_bytes(), request.filename))?;
-    let lowered = lower_owned_script_into(compiler, script)
-        .map_err(|error| lower_compile_error(compiler, error))?;
+    let lowered = lowered.map_err(|error| match error {
+        CompileTreeError::Front(e) => front_compile_error(&e, source.raw_bytes(), request.filename),
+        CompileTreeError::Lower(e) => lower_compile_error(compiler, e),
+    })?;
     Ok(lowered.function)
 }
 
@@ -170,14 +177,14 @@ pub(crate) fn compile_module(
     };
     let module_name = crate::engine::value::JsString::try_from_utf8(name)
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
-    let module = crate::engine::compiler::compile_unlinked_module_bytes_with_name(
-        source,
-        module_name,
-        debug_info,
+    compile_module_bytes_into(compiler, source, module_name, debug_info).map_err(
+        |error| match error {
+            CompileTreeError::Front(e) => ModuleCompileError::Front(e),
+            CompileTreeError::Lower(e) => {
+                ModuleCompileError::Core(lower_compile_error(compiler, e))
+            }
+        },
     )
-    .map_err(ModuleCompileError::Front)?;
-    crate::engine::compiler::register::lower_module_tree_into(compiler, &module)
-        .map_err(|error| ModuleCompileError::Core(lower_compile_error(compiler, error)))
 }
 
 /// `$262.agent.start`'s runner: an agent's script and then its jobs.

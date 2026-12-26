@@ -1,7 +1,9 @@
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::ClassInitializerKind;
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
+use crate::engine::compiler::hir::{
+    ClassInitializerKind, ExecutionKind, FunctionBodyKind, FunctionHirOptions, FunctionId,
+    FunctionKind, FunctionSourceInfo, HirConstant, HirOp, HirTerminator, ParentLink,
+    SuperCapabilities,
+};
 use crate::engine::compiler::lexer::Keyword;
 use crate::engine::compiler::lexer::LexContext;
 use crate::engine::compiler::lexer::Lexer;
@@ -10,13 +12,6 @@ use crate::engine::compiler::lexer::Punctuator;
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::lexer::TemplatePartKind;
 use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::IrOp;
-use crate::engine::compiler::model::ir::function::FunctionIrOptions;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionSourceInfo;
-use crate::engine::compiler::model::ir::function::ParentLink;
-use crate::engine::compiler::model::ir::function::SuperCapabilities;
 use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::context::AnonymousFunctionDefinition;
 use crate::engine::compiler::parser::context::ForHeadDelimiter;
@@ -38,7 +33,7 @@ pub(in crate::engine::compiler) struct DeclinedArrow<'source> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ArrowHead {
+pub(in crate::engine::compiler) enum ArrowHead {
     Identifier,
     Parenthesized,
 }
@@ -49,7 +44,7 @@ impl<'source> Parser<'source> {
             head,
             self.current().span,
             self.lexer.context(),
-            BytecodeFunctionKind::Normal,
+            ExecutionKind::Normal,
         )
     }
 
@@ -64,7 +59,7 @@ impl<'source> Parser<'source> {
             head,
             function_span,
             parent_context,
-            BytecodeFunctionKind::Async,
+            ExecutionKind::Async,
         )
     }
 
@@ -73,19 +68,25 @@ impl<'source> Parser<'source> {
         head: ArrowHead,
         function_span: Span,
         parent_context: LexContext,
-        execution_kind: BytecodeFunctionKind,
+        execution_kind: ExecutionKind,
     ) -> Result<(), Error> {
-        if !matches!(
-            execution_kind,
-            BytecodeFunctionKind::Normal | BytecodeFunctionKind::Async
-        ) {
+        if !matches!(execution_kind, ExecutionKind::Normal | ExecutionKind::Async) {
             return Err(Error::internal(
                 "arrow parser received an invalid execution kind",
             ));
         }
+        if self.is_single_function() {
+            let (child, resume_cp) = self.next_skipped_child()?;
+            let resume_cp = resume_cp
+                .ok_or_else(|| Error::internal("skipped arrow child has no resume checkpoint"))?;
+            self.restore_checkpoint(resume_cp)?;
+            let constant = self.add_constant(HirConstant::Child(child))?;
+            self.emit_push_at(HirOp::MakeClosure(constant), None);
+            self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
+            return Ok(());
+        }
         let parent = self.current_function;
         let parent_strict = self.functions[parent].strict;
-        let mut parameter_tokens = Vec::new();
         let child = self.functions.len();
         let parent_scope = self.functions[parent].context.current_scope;
         let parent_execution_kind = self.functions[parent].execution_kind;
@@ -95,35 +96,105 @@ impl<'source> Parser<'source> {
             super_call_allowed: self.functions[parent].super_call_allowed,
             super_allowed: self.functions[parent].super_allowed,
         };
-        self.functions.push(FunctionBuilder::new(
-            Some(ParentLink {
-                function: parent,
-                definition_scope: parent_scope,
-            }),
-            FunctionKind::Arrow,
-            FunctionSourceInfo {
-                span: function_span,
-                definition: source_offset(function_span)?,
-                range: None,
-            },
-            FunctionIrOptions {
-                function_name: None,
-                private_name_binding: false,
-                class_constructor: false,
-                derived_class_constructor: false,
-                defined_argument_count: 0,
-                has_simple_parameter_list: true,
-                rest_parameter: None,
-                parameters: Vec::new(),
-                strict: parent_strict,
-                super_capabilities,
-            },
-            &mut self.names,
-        )?);
+        let arguments_forbidden = self.functions[parent].arguments_forbidden;
+        let source_info = FunctionSourceInfo {
+            span: function_span,
+            definition: source_offset(function_span)?,
+            range: None,
+        };
+        let hir_options = FunctionHirOptions {
+            function_name: None,
+            private_name_binding: false,
+            class_constructor: false,
+            derived_class_constructor: false,
+            defined_argument_count: 0,
+            has_simple_parameter_list: true,
+            rest_parameter: None,
+            parameters: Vec::new(),
+            strict: parent_strict,
+            super_capabilities,
+        };
+        let builder = if self.is_summary() {
+            let entry = self.checkpoint();
+            let new_target_allowed = self.current_new_target_allowed();
+            FunctionBuilder::new_summary(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                FunctionKind::Arrow,
+                source_info,
+                hir_options,
+                &mut self.names,
+                FunctionBodyKind::Arrow {
+                    entry,
+                    head,
+                    function_span,
+                    parent_context,
+                    parent_strict,
+                    parent_execution_kind,
+                    parent_is_class_static_block,
+                    execution_kind,
+                    arguments_forbidden,
+                    super_capabilities,
+                    new_target_allowed,
+                    in_mode: self.in_mode,
+                },
+            )?
+        } else {
+            FunctionBuilder::new(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                FunctionKind::Arrow,
+                source_info,
+                hir_options,
+                &mut self.names,
+            )?
+        };
+        self.functions.push(builder);
+        self.record_direct_child(parent, child);
         self.functions[child].execution_kind = execution_kind;
-        self.functions[child].arguments_forbidden = self.functions[parent].arguments_forbidden;
+        self.functions[child].arguments_forbidden = arguments_forbidden;
         self.current_function = child;
+        self.parse_arrow_body_inner(
+            child,
+            head,
+            function_span,
+            parent_context,
+            parent_strict,
+            parent_execution_kind,
+            parent_is_class_static_block,
+            execution_kind,
+        )?;
+        if self.is_summary() {
+            let resume = self.checkpoint();
+            if let Some(outline) = self.functions[child].hir.outline.as_deref_mut() {
+                outline.resume_checkpoint = Some(resume);
+            }
+        }
+        self.functions[child].finish_parsing()?;
+        self.current_function = parent;
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        self.emit_push_at(HirOp::MakeClosure(constant), None);
+        self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::compiler) fn parse_arrow_body_inner(
+        &mut self,
+        child: FunctionId,
+        head: ArrowHead,
+        function_span: Span,
+        parent_context: LexContext,
+        parent_strict: bool,
+        parent_execution_kind: ExecutionKind,
+        parent_is_class_static_block: bool,
+        execution_kind: ExecutionKind,
+    ) -> Result<(), Error> {
+        let mut parameter_tokens = Vec::new();
         let mut parameter_context = parent_context;
         parameter_context.strict = parent_strict;
         // QuickJS classifies arrow formal parameters from the new arrow plus
@@ -133,12 +204,12 @@ impl<'source> Parser<'source> {
         // boundary before parsing parenthesized parameters and defaults.
         parameter_context.generator = matches!(
             parent_execution_kind,
-            BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+            ExecutionKind::Generator | ExecutionKind::AsyncGenerator
         );
-        parameter_context.async_function = execution_kind == BytecodeFunctionKind::Async
+        parameter_context.async_function = execution_kind == ExecutionKind::Async
             || matches!(
                 parent_execution_kind,
-                BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
+                ExecutionKind::Async | ExecutionKind::AsyncGenerator
             )
             || parent_is_class_static_block;
         self.set_future_lex_context(parameter_context);
@@ -256,7 +327,7 @@ impl<'source> Parser<'source> {
         let mut child_context = parent_context;
         child_context.strict = parent_strict;
         child_context.generator = false;
-        child_context.async_function = execution_kind == BytecodeFunctionKind::Async;
+        child_context.async_function = execution_kind == ExecutionKind::Async;
         self.relex_current_with_context(child_context)?;
         let block_body = self.is_punctuator(Punctuator::LeftBrace);
         if block_body {
@@ -319,7 +390,8 @@ impl<'source> Parser<'source> {
                 Ok(closing_brace.end.byte_offset)
             } else {
                 parser.parse_assignment()?;
-                parser.emit_instruction(Instruction::Return)?;
+                let val = parser.pop_val()?;
+                parser.terminate(HirTerminator::Return(val), None);
                 let range_end = parser
                     .previous_end
                     .unwrap_or(parser.current().span.start.byte_offset);
@@ -332,11 +404,6 @@ impl<'source> Parser<'source> {
                 ..SourceOffset::try_from_usize(range_end)
                     .map_err(|error| Error::internal(error.to_string()))?,
         );
-        self.functions[child].finish_parsing()?;
-        self.current_function = parent;
-        let constant = self.add_constant(IrConstant::Child(child))?;
-        self.emit(IrOp::MakeClosure(constant))?;
-        self.anonymous_function_definition = Some(AnonymousFunctionDefinition::Function);
         Ok(())
     }
 

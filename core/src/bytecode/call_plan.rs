@@ -115,9 +115,141 @@ impl CallPlan {
                 LoadInt | LoadConst | LoadUndefined | LoadNull | LoadTrue | LoadFalse
             )
         };
-        let returns_undefined = |load: &super::Insn, ret: &super::Insn| {
-            load.op == LoadUndefined && ret.op == Return && load.a == ret.a
-        };
+        fn returns_undefined_tail(code: &[super::Insn]) -> Option<&[super::Insn]> {
+            use Opcode::*;
+            if let [prefix @ .., ret] = code
+                && ret.op == ReturnUndefined
+            {
+                return Some(prefix);
+            }
+            if let [prefix @ .., load, ret] = code
+                && load.op == LoadUndefined
+                && ret.op == Return
+                && load.a == ret.a
+            {
+                return Some(prefix);
+            }
+            None
+        }
+        if let Some(prefix) = returns_undefined_tail(&unit.code) {
+            match prefix {
+                [] => {
+                    return Self::Constant {
+                        op: LoadUndefined,
+                        imm: 0,
+                    };
+                }
+                [
+                    target,
+                    target_this,
+                    target_call,
+                    source,
+                    source_this,
+                    source_call,
+                    read,
+                    write,
+                ] if target.op == GetField
+                    && input(target.b)
+                    && target_this.op == Mov
+                    && target_this.b == target.b
+                    && !input(target_this.a)
+                    && target_call.op == CallMethod
+                    && target_call.b == target_this.a
+                    && target_call.a == target_call.b
+                    && target_call.c == 0
+                    && u16::from(target.a) == u16::from(target_call.b) + 1
+                    && source.op == GetField
+                    && source.b == target.b
+                    && source_this.op == Mov
+                    && source_this.b == target.b
+                    && !input(source_this.a)
+                    && source_call.op == CallMethod
+                    && source_call.b == source_this.a
+                    && source_call.a == source_call.b
+                    && source_call.c == 0
+                    && source_call.b > target_call.b
+                    && u16::from(source.a) == u16::from(source_call.b) + 1
+                    && read.op == GetField
+                    && read.b == source_call.a
+                    && read.a == source_call.a
+                    && write.op == SetField
+                    && write.a == target_call.a
+                    && write.b == read.a =>
+                {
+                    return Self::Transfer {
+                        base: target.b,
+                        target: target.c,
+                        source: source.c,
+                        target_call: target_call.b,
+                        source_call: source_call.b,
+                        read: read.c,
+                        write: write.c,
+                    };
+                }
+                [read, global, op, write]
+                    if read.op == GetField
+                        && input(read.b)
+                        && !input(read.a)
+                        && matches!(global.op, GetGlobal | GetGlobalOrUndefined)
+                        && !input(global.a)
+                        && global.a != read.a
+                        && matches!(op.op, BitAnd | BitOr | BitXor | Shl | Sar | Shr)
+                        && op.a == read.a
+                        && op.b == read.a
+                        && op.c == global.a
+                        && write.op == SetField
+                        && write.a == read.b
+                        && write.b == op.a =>
+                {
+                    return Self::Update {
+                        base: read.b,
+                        read: read.c,
+                        global: u16::from(global.b) | (u16::from(global.c) << 8),
+                        op: op.op,
+                        write: write.c,
+                    };
+                }
+                [first] if first.op == SetField && input(first.a) && input(first.b) => {
+                    return Self::Store {
+                        base: first.a,
+                        value: first.b,
+                        site: first.c,
+                    };
+                }
+                [load, write]
+                    if constant(load.op)
+                        && write.op == SetField
+                        && input(write.a)
+                        && write.b == load.a
+                        && write.a != load.a =>
+                {
+                    return Self::StoreConstant {
+                        base: write.a,
+                        site: write.c,
+                        op: load.op,
+                        imm: load.imm,
+                    };
+                }
+                [global, read, write]
+                    if matches!(global.op, GetGlobal | GetGlobalOrUndefined)
+                        && read.op == GetField
+                        && read.b == global.a
+                        && write.op == SetField
+                        && input(write.a)
+                        && write.b == read.a
+                        && write.a != global.a
+                        && write.a != read.a =>
+                {
+                    return Self::GlobalStore {
+                        base: write.a,
+                        global: u16::from(global.b) | (u16::from(global.c) << 8),
+                        read_site: read.c,
+                        write_site: write.c,
+                    };
+                }
+                _ => {}
+            }
+        }
         let delegate = |receiver: &super::Insn,
                         method: &super::Insn,
                         call: &super::Insn,
@@ -135,56 +267,6 @@ impl CallPlan {
                 && ret.a == call.a
         };
         match &*unit.code {
-            [
-                target,
-                target_this,
-                target_call,
-                source,
-                source_this,
-                source_call,
-                read,
-                write,
-                undef,
-                ret,
-            ] if target.op == GetField
-                && input(target.b)
-                && target_this.op == Mov
-                && target_this.b == target.b
-                && !input(target_this.a)
-                && target_call.op == CallMethod
-                && target_call.b == target_this.a
-                && target_call.a == target_call.b
-                && target_call.c == 0
-                && u16::from(target.a) == u16::from(target_call.b) + 1
-                && source.op == GetField
-                && source.b == target.b
-                && source_this.op == Mov
-                && source_this.b == target.b
-                && !input(source_this.a)
-                && source_call.op == CallMethod
-                && source_call.b == source_this.a
-                && source_call.a == source_call.b
-                && source_call.c == 0
-                && source_call.b > target_call.b
-                && u16::from(source.a) == u16::from(source_call.b) + 1
-                && read.op == GetField
-                && read.b == source_call.a
-                && read.a == source_call.a
-                && write.op == SetField
-                && write.a == target_call.a
-                && write.b == read.a
-                && returns_undefined(undef, ret) =>
-            {
-                Self::Transfer {
-                    base: target.b,
-                    target: target.c,
-                    source: source.c,
-                    target_call: target_call.b,
-                    source_call: source_call.b,
-                    read: read.c,
-                    write: write.c,
-                }
-            }
             [receiver, method, call, ret]
                 if delegate(receiver, method, call, ret) && call.c == 0 =>
             {
@@ -212,6 +294,65 @@ impl CallPlan {
                     call: call.b,
                     argument: argument.b,
                     argc: 1,
+                }
+            }
+            [
+                left,
+                global,
+                and,
+                zero,
+                test,
+                branch,
+                right,
+                other,
+                compare,
+                ret,
+            ] if left.op == GetField
+                && input(left.b)
+                && !input(left.a)
+                && matches!(global.op, GetGlobal | GetGlobalOrUndefined)
+                && !input(global.a)
+                && global.a != left.a
+                && global.c == 0
+                && and.op == BitAnd
+                && and.a == left.a
+                && and.b == left.a
+                && and.c == global.a
+                && zero.op == LoadInt
+                && zero.int() == 0
+                && !input(zero.a)
+                && zero.a != and.a
+                && matches!(test.op, Neq | StrictNeq)
+                && test.a == left.a
+                && test.b == and.a
+                && test.c == zero.a
+                && branch.op == JTrue
+                && branch.a == test.a
+                && branch.imm == 9
+                && right.op == GetField
+                && right.b == left.b
+                && !input(right.a)
+                && matches!(other.op, GetGlobal | GetGlobalOrUndefined)
+                && !input(other.a)
+                && other.a != right.a
+                && other.c == 0
+                && matches!(
+                    compare.op,
+                    Lt | Lte | Gt | Gte | Eq | Neq | StrictEq | StrictNeq
+                )
+                && compare.b == right.a
+                && compare.c == other.a
+                && ret.op == Return
+                && ret.a == test.a
+                && ret.a == compare.a =>
+            {
+                Self::BitTestOrCompare {
+                    base: left.b,
+                    left: left.c,
+                    left_global: global.b,
+                    right: right.c,
+                    right_global: other.b,
+                    op: compare.op,
                 }
             }
             [
@@ -277,30 +418,6 @@ impl CallPlan {
                     op: compare.op,
                 }
             }
-            [read, global, op, write, undef, ret]
-                if read.op == GetField
-                    && input(read.b)
-                    && !input(read.a)
-                    && matches!(global.op, GetGlobal | GetGlobalOrUndefined)
-                    && !input(global.a)
-                    && global.a != read.a
-                    && matches!(op.op, BitAnd | BitOr | BitXor | Shl | Sar | Shr)
-                    && op.a == read.a
-                    && op.b == read.a
-                    && op.c == global.a
-                    && write.op == SetField
-                    && write.a == read.b
-                    && write.b == op.a
-                    && returns_undefined(undef, ret) =>
-            {
-                Self::Update {
-                    base: read.b,
-                    read: read.c,
-                    global: u16::from(global.b) | (u16::from(global.c) << 8),
-                    op: op.op,
-                    write: write.c,
-                }
-            }
             [left, global, right, branch, yes, jump, no, ret]
                 if left.op == GetField
                     && input(left.b)
@@ -364,51 +481,6 @@ impl CallPlan {
                 },
                 _ => Self::None,
             },
-            [first, second, ret]
-                if first.op == SetField
-                    && input(first.a)
-                    && input(first.b)
-                    && returns_undefined(second, ret) =>
-            {
-                Self::Store {
-                    base: first.a,
-                    value: first.b,
-                    site: first.c,
-                }
-            }
-            [load, write, undef, ret]
-                if constant(load.op)
-                    && write.op == SetField
-                    && input(write.a)
-                    && write.b == load.a
-                    && write.a != load.a
-                    && returns_undefined(undef, ret) =>
-            {
-                Self::StoreConstant {
-                    base: write.a,
-                    site: write.c,
-                    op: load.op,
-                    imm: load.imm,
-                }
-            }
-            [global, read, write, undef, ret]
-                if matches!(global.op, GetGlobal | GetGlobalOrUndefined)
-                    && read.op == GetField
-                    && read.b == global.a
-                    && write.op == SetField
-                    && input(write.a)
-                    && write.b == read.a
-                    && write.a != global.a
-                    && write.a != read.a
-                    && returns_undefined(undef, ret) =>
-            {
-                Self::GlobalStore {
-                    base: write.a,
-                    global: u16::from(global.b) | (u16::from(global.c) << 8),
-                    read_site: read.c,
-                    write_site: write.c,
-                }
-            }
             [first, second, ret]
                 if first.op == GetField
                     && second.op == GetElem
@@ -631,5 +703,43 @@ mod tests {
         alias[6].b = 1;
         alias[7].b = 1;
         assert_eq!(plan(&alias, 0), CallPlan::None);
+
+        assert!(matches!(
+            plan(&[Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0)], 0),
+            CallPlan::Constant {
+                op: Opcode::LoadUndefined,
+                imm: 0
+            }
+        ));
+        assert!(matches!(
+            plan(
+                &[
+                    Insn::new(Opcode::SetField, 0, 1, 0, 0),
+                    Insn::new(Opcode::ReturnUndefined, 0, 0, 0, 0),
+                ],
+                1,
+            ),
+            CallPlan::Store {
+                base: 0,
+                value: 1,
+                site: 0
+            }
+        ));
+        let compact_bit_test = [
+            Insn::new(Opcode::GetField, 1, 0, 0, 0),
+            Insn::new(Opcode::GetGlobal, 2, 0, 0, 0),
+            Insn::new(Opcode::BitAnd, 1, 1, 2, 0),
+            Insn::new(Opcode::LoadInt, 2, 0, 0, 0),
+            Insn::new(Opcode::Neq, 1, 1, 2, 0),
+            Insn::new(Opcode::JTrue, 1, 0, 0, 9),
+            Insn::new(Opcode::GetField, 1, 0, 0, 0),
+            Insn::new(Opcode::GetGlobal, 2, 0, 0, 0),
+            Insn::new(Opcode::Eq, 1, 1, 2, 0),
+            Insn::new(Opcode::Return, 1, 0, 0, 0),
+        ];
+        assert!(matches!(
+            plan(&compact_bit_test, 0),
+            CallPlan::BitTestOrCompare { base: 0, .. }
+        ));
     }
 }

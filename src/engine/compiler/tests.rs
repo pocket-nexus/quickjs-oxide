@@ -1,53 +1,107 @@
-use super::destructuring::ParenthesizedParameterScan;
 use super::*;
-use crate::engine::api::core::{Context, Runtime, RuntimeError, Value};
+use crate::engine::api::core::{
+    CompleteOrdinaryPropertyDescriptor, Context, Runtime, RuntimeError, Value,
+};
 use crate::engine::api::error::ErrorKind;
-use crate::engine::compiler::model::ir::function::FunctionIr;
-use crate::engine::compiler::model::ir::function::FunctionIrOptions;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionSourceInfo;
-use crate::engine::compiler::model::ir::function::SuperCapabilities;
+use crate::engine::compiler::hir::{
+    ClassInitializerKind, ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName,
+    DebugInfoMode, ExecutionKind, FunctionHirOptions, FunctionKind, FunctionSourceInfo,
+    HirConstant, HirFunction, HirOp, HirTree, SuperCapabilities,
+};
+use crate::engine::compiler::lexer::{LexError, LexErrorKind, Position, Span};
+use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage};
+use crate::engine::compiler::model::scope::ScopeKind;
 use crate::engine::compiler::names::NameTable;
-use crate::engine::compiler::parser::context::InMode;
-use crate::engine::compiler::parser::context::ModuleDeclarationExport;
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::lex_error;
-use crate::engine::test_support::test_context;
-
-use crate::engine::code::bytecode::{
-    ApplyKind, ArgumentsKind, DefineMethodKind, DynamicEnvironmentSource, EvalVariableSource,
-    Instruction, IteratorCallKind,
+use crate::engine::compiler::resolution::{
+    ensure_closure_variable, ensure_string_constant, resolve_hir_tree,
 };
-use crate::engine::code::debug::DebugInfoMode;
-
-use crate::engine::api::core::{
-    AccessorValue, CompleteOrdinaryPropertyDescriptor, DescriptorField, OrdinaryPropertyDescriptor,
-    PropertyKey, WellKnownSymbol,
-};
-use crate::engine::code::function::metadata::{
-    ClassInitializerKind, ClosureSource, ClosureVariable, ClosureVariableKind, ClosureVariableName,
-    ConstructorKind, EvalBindingSource, EvalCallerProfile, EvalCallerVariableTarget, EvalKind,
-    EvalRootBinding, EvalScopeKind, EvalVariableEnvironment, FunctionKind as BytecodeFunctionKind,
-    ParameterDefaultSource,
-};
-use crate::engine::code::module::{
-    ModuleExportTarget, ModuleImportAttributes, ModuleImportCollisionDeclaration, ModuleImportName,
-};
-use crate::engine::compiler::lexer::{LexError, LexErrorKind, Lexer, Position, Span};
 use crate::engine::value::JsString;
 use crate::engine::value::bigint::JsBigInt;
+use crate::source::SourceOffset;
 use crate::source::text::SourceText;
 
 use super::{
-    ACTIVE_FUNCTION_LOCAL_NAME, BindingKind, BindingStorage, EVAL_VARIABLE_OBJECT_LOCAL_NAME,
-    EvalCompileContext, HOME_OBJECT_LOCAL_NAME, MAX_BYTECODE_STACK, MAX_CALL_ARGUMENTS,
-    MAX_LOCAL_VARIABLES, NEW_TARGET_LOCAL_NAME, ScopeId, ScopeKind, SourceOffset, THIS_LOCAL_NAME,
-    WITH_OBJECT_LOCAL_NAME, compile_script, compile_unlinked_eval_with_filename,
-    compile_unlinked_module_bytes_with_name, compile_unlinked_module_with_filename,
-    compile_unlinked_script, compile_unlinked_script_source_with_filename,
-    compile_unlinked_script_with_filename, ensure_closure_variable, lower_unlinked_tree,
-    resolve_identifiers, validate_source_length,
+    MAX_BYTECODE_STACK, MAX_CALL_ARGUMENTS, MAX_LOCAL_VARIABLES, compile_module_hir,
+    compile_script_hir, validate_source_length,
 };
+
+fn test_context() -> (Runtime, Context) {
+    let runtime = Runtime::new();
+    let context = runtime.new_context().expect("create context");
+    (runtime, context)
+}
+
+fn into_owned_tree(tree: HirTree<'_>) -> HirTree<'static> {
+    HirTree {
+        functions: tree.functions,
+        names: tree.names,
+        filename: tree.filename,
+        source: std::borrow::Cow::Owned(tree.source.into_owned()),
+        module: tree.module,
+        path_scratch: tree.path_scratch,
+        pending_unsupported: tree.pending_unsupported,
+    }
+}
+
+fn compile_script_for_test(source: &str) -> Result<HirTree<'static>, Error> {
+    let owned = SourceText::from_utf8(source);
+    let tree = compile_script_hir(&owned, DEFAULT_EVAL_FILENAME)?;
+    Ok(into_owned_tree(tree))
+}
+
+fn compile_raw_script_for_test(raw: &[u8], filename: &str) -> Result<HirTree<'static>, Error> {
+    let owned = SourceText::try_from_raw_bytes(raw)?;
+    let tree = compile_script_hir(&owned, filename)?;
+    Ok(into_owned_tree(tree))
+}
+
+fn compile_module_for_test(
+    source: &str,
+    filename: &str,
+) -> Result<(HirTree<'static>, module::ModuleTables), Error> {
+    let owned = SourceText::from_utf8(source);
+    let (tree, tables) = compile_module_hir(&owned, JsString::try_from_utf8(filename)?)?;
+    Ok((into_owned_tree(tree), tables))
+}
+
+fn compile_raw_module_for_test(
+    raw: &[u8],
+    filename: JsString,
+) -> Result<(HirTree<'static>, module::ModuleTables), Error> {
+    let owned = SourceText::try_from_raw_bytes(raw)?;
+    let (tree, tables) = compile_module_hir(&owned, filename)?;
+    Ok((into_owned_tree(tree), tables))
+}
+
+fn lower_script_unit(
+    source: &[u8],
+    filename: &str,
+    mode: DebugInfoMode,
+) -> Result<(oxide_core::Runtime, oxide_core::bytecode::CodeUnitId), Error> {
+    let owned = SourceText::try_from_raw_bytes(source)?;
+    let tree = compile_script_hir(&owned, filename)?;
+    let mut runtime =
+        oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+    let lowered = backend::lower_hir_tree_into(&mut runtime.compiler(), tree, mode)
+        .map_err(|e| Error::internal(e.to_string()))?;
+    Ok((runtime, lowered.root))
+}
+
+fn lower_module_unit(
+    source: &[u8],
+    filename: &str,
+    mode: DebugInfoMode,
+) -> Result<(oxide_core::Runtime, oxide_core::bytecode::CodeUnitId), Error> {
+    let owned = SourceText::try_from_raw_bytes(source)?;
+    let (tree, tables) = compile_module_hir(&owned, JsString::try_from_utf8(filename)?)?;
+    let mut runtime =
+        oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).expect("core runtime");
+    let (_, root) = backend::lower_hir_module_into(&mut runtime.compiler(), tree, tables, mode)
+        .map_err(|e| Error::internal(e.to_string()))?;
+    Ok((runtime, root))
+}
 
 fn evaluate(source: &str) -> Value {
     Runtime::new()
@@ -63,6 +117,14 @@ fn evaluate_in_context(source: &str) -> Value {
         .expect("create context")
         .eval(source)
         .unwrap()
+}
+
+fn assert_script_true(context: &mut Context, source: &str) {
+    assert_eq!(
+        context.eval(source).unwrap(),
+        Value::Bool(true),
+        "script did not evaluate to true: {source}"
+    );
 }
 
 fn evaluate_error(runtime: &Runtime, context: &mut Context, source: &str) -> (JsString, JsString) {
@@ -98,60 +160,20 @@ fn evaluate_function_name(source: &str) -> (JsString, bool, bool, bool) {
     (value, writable, enumerable, configurable)
 }
 
-mod generators;
-
-mod async_functions;
-
+mod async_and_generators;
 mod class_diagnostics;
-
-mod async_iteration;
-
-mod modules;
-
-mod scopes;
-
-mod statements;
-
-mod lexical_bindings;
-
-mod program_declarations;
-
-mod operators;
-
-mod control_flow;
-
-mod global_bindings;
-
-mod calls;
-
-mod parameters;
-
-mod eval;
-
-mod function_declarations;
-
-mod assignment;
-
 mod closures;
-
-mod syntax;
-
-mod quickjs_diagnostics;
-
-mod dynamic_import;
-
-mod limits;
-
-mod exceptions;
-
-mod destructuring;
-
-mod literals;
-
-mod object_literals;
-
-mod array_literals;
-
 mod debug;
-
+mod eval;
+mod hir_tests;
+mod limits;
+mod literals;
+mod modules;
+mod parameters;
+mod quickjs_diagnostics;
 mod raw_source;
+mod resolution_reuse;
+mod scopes;
+mod semantics_and_diagnostics;
+mod statements;
+mod syntax;

@@ -1,23 +1,15 @@
+//! Lazy pseudo-bindings (`this`, `new.target`, `home_object`, `this_active_func`)
+//! resolved into Register HIR prologues.
+
 use super::MAX_LOCAL_VARIABLES;
 use crate::engine::api::error::{Error, ErrorKind};
-use crate::engine::code::bytecode::Instruction;
-use crate::engine::code::function::metadata::EvalKind;
+use crate::engine::compiler::hir::{
+    BlockId, EvalKind, FunctionId, FunctionKind, HirInsn, HirOp, HirTree, VReg,
+};
 use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::model::bindings::ResolvedBinding;
-use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage};
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionTree;
-use crate::engine::compiler::model::ir::{FunctionId, IrOp, SpannedIrOp};
-use crate::engine::compiler::model::scope::ScopeId;
-use crate::engine::compiler::relocation::prepend_hoist_prefix;
-use crate::engine::compiler::resolution::find_or_create_own_binding;
+use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage, ResolvedBinding};
 use crate::engine::compiler::resolution::lookup_interned_name;
 
-// QuickJS `JS_ATOM_this`, `JS_ATOM_new_target`, and `JS_ATOM_home_object`
-// pseudo variables. Arrow functions never own these bindings: the resolver
-// lazily creates the local in the nearest authenticated owner and relays it
-// through ordinary closure slots. Source text cannot spell any identity as an
-// IdentifierName.
 pub(super) const THIS_LOCAL_NAME: &str = "<this>";
 pub(super) const NEW_TARGET_LOCAL_NAME: &str = "<new.target>";
 pub(super) const HOME_OBJECT_LOCAL_NAME: &str = "<home_object>";
@@ -52,218 +44,89 @@ impl PseudoBinding {
     }
 }
 
-pub(super) fn ensure_eval_visible_pseudo_bindings(
-    tree: &mut FunctionTree,
-    consuming_function: FunctionId,
-) -> Result<(), Error> {
-    let span = tree.functions[consuming_function].source.span;
-    if !ensure_pseudo_binding_path(tree, consuming_function, PseudoBinding::This, span)? {
-        return Err(Error::internal(
-            "direct eval environment has no authenticated this binding",
-        ));
-    }
-    if function_allows_new_target(tree, consuming_function)
-        && !ensure_pseudo_binding_path(tree, consuming_function, PseudoBinding::NewTarget, span)?
-    {
-        return Err(Error::internal(
-            "direct eval environment lost its new.target capability",
-        ));
-    }
-    if tree.functions[consuming_function].super_allowed
-        && !ensure_pseudo_binding_path(tree, consuming_function, PseudoBinding::HomeObject, span)?
-    {
-        return Err(Error::internal(
-            "direct eval environment lost its HomeObject capability",
-        ));
-    }
-    if tree.functions[consuming_function].super_call_allowed
-        && !ensure_pseudo_binding_path(
-            tree,
-            consuming_function,
-            PseudoBinding::ActiveFunction,
-            span,
-        )?
-    {
-        return Err(Error::internal(
-            "direct eval environment lost its active constructor binding",
-        ));
-    }
-
-    // Arrow functions do not own `arguments`. Force the lazy binding in the
-    // nearest ordinary-function or method owner so the eval descriptor can
-    // relay it through the same closure chain as an authored arrow reference.
-    let arguments_name = lookup_interned_name(tree, "arguments")?;
-    let mut arguments_owner = Some(consuming_function);
-    let mut definition_scope = None;
-    while let Some(function_id) = arguments_owner {
-        let function = &tree.functions[function_id];
-        if matches!(function.kind, FunctionKind::Ordinary | FunctionKind::Method) {
-            if function.arguments_forbidden {
-                definition_scope = function.parent.map(|parent| parent.definition_scope);
-                arguments_owner = function.parent.map(|parent| parent.function);
-                continue;
-            }
-            // A child created while a non-simple parameter list is executing
-            // cannot see that function's body-owned implicit `arguments`
-            // binding.  QuickJS stops at this nearest arguments owner instead
-            // of falling through to an enclosing function.  An authored
-            // parameter named `arguments` (or the synthetic alias installed
-            // for this owner's own direct eval) is already carried by the
-            // Parameter scope and needs no lazy root binding here.
-            if definition_scope.is_some_and(|scope| {
-                function
-                    .parameter_scope
-                    .is_some_and(|parameter| function.scope_is_within(scope, parameter))
-            }) {
-                break;
-            }
-            let span = function.source.span;
-            find_or_create_own_binding(tree, function_id, ScopeId(0), arguments_name, span)?;
-            break;
-        }
-        if matches!(function.kind, FunctionKind::Eval(EvalKind::Direct))
-            && function
-                .binding_from_scope(function.var_scope, arguments_name)
-                .is_some()
-        {
-            break;
-        }
-        definition_scope = function.parent.map(|parent| parent.definition_scope);
-        arguments_owner = function.parent.map(|parent| parent.function);
-    }
-
-    let mut cursor = Some(consuming_function);
-    while let Some(function_id) = cursor {
-        let (name, span, parent) = {
-            let function = &tree.functions[function_id];
-            (
-                if function.private_name_binding {
-                    function.function_name
-                } else {
-                    None
-                },
-                function.source.span,
-                function.parent,
-            )
+/// Prepend hidden pseudo-local initializations to the entry block of each
+/// function that lazily allocated them. Derived `this` stays in TDZ until
+/// `super()` initializes it.
+#[cfg(test)]
+pub(super) fn install_pseudo_binding_prologues(tree: &mut HirTree) -> Result<(), Error> {
+    for slot in &mut tree.functions {
+        let Some(function) = slot.as_deref_mut() else {
+            continue;
         };
-        if let Some(name) = name {
-            find_or_create_own_binding(tree, function_id, ScopeId(0), name, span)?;
-        }
-        cursor = parent.map(|parent| parent.function);
+        install_pseudo_binding_prologues_single(function)?;
     }
     Ok(())
 }
 
-fn function_allows_new_target(tree: &FunctionTree, mut function_id: FunctionId) -> bool {
-    let Some(new_target_name) = tree.names.lookup(NEW_TARGET_LOCAL_NAME) else {
-        return false;
-    };
-    loop {
-        let function = &tree.functions[function_id];
-        match function.kind {
-            FunctionKind::Ordinary | FunctionKind::Method => return true,
-            FunctionKind::Script
-            | FunctionKind::Module
-            | FunctionKind::Eval(EvalKind::Indirect) => return false,
-            FunctionKind::Eval(EvalKind::Direct) => {
-                return function
-                    .binding_from_scope(function.var_scope, new_target_name)
-                    .is_some();
-            }
-            FunctionKind::Eval(EvalKind::None) => return false,
-            FunctionKind::Arrow => {
-                let Some(parent) = function.parent else {
-                    return false;
-                };
-                function_id = parent.function;
-            }
-        }
+pub(super) fn install_pseudo_binding_prologues_single(
+    function: &mut crate::engine::compiler::hir::HirFunction,
+) -> Result<(), Error> {
+    if function.pseudo_binding_prologues_installed {
+        return Err(Error::internal(
+            "pseudo-binding prologues were installed more than once",
+        ));
     }
-}
-
-fn ensure_pseudo_binding_path(
-    tree: &mut FunctionTree,
-    mut function_id: FunctionId,
-    pseudo: PseudoBinding,
-    span: Span,
-) -> Result<bool, Error> {
-    loop {
-        if find_or_create_own_pseudo_binding(tree, function_id, pseudo, span)?.is_some() {
-            return Ok(true);
-        }
-        let Some(parent) = tree.functions[function_id].parent else {
-            return Ok(false);
-        };
-        function_id = parent.function;
+    let mut prefix = Vec::new();
+    if let Some(local) = function.home_object_local {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::HomeObject));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
     }
-}
-
-/// Initialize QuickJS's lazily selected HomeObject, active function,
-/// `new.target`, and ordinary `this` pseudo locals before authored body code
-/// can publish or invoke descendant closures. Derived `this` deliberately
-/// remains in its frame-initial Uninitialized state until `super()` succeeds.
-pub(super) fn install_pseudo_binding_prologues(tree: &mut FunctionTree) -> Result<(), Error> {
-    for function in &mut tree.functions {
-        if function.pseudo_binding_prologues_installed {
-            return Err(Error::internal(
-                "pseudo-binding prologues were installed more than once",
-            ));
-        }
-        let mut prefix = Vec::with_capacity(
-            usize::from(function.home_object_local.is_some()) * 2
-                + usize::from(function.active_function_local.is_some()) * 2
-                + usize::from(function.new_target_local.is_some()) * 2
-                + usize::from(function.this_local.is_some() && !function.derived_class_constructor)
-                    * 2,
-        );
-        if let Some(local) = function.home_object_local {
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PushHomeObject),
-                pc_site: None,
-            });
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutLocal(local)),
-                pc_site: None,
-            });
-        }
-        if let Some(local) = function.active_function_local {
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PushActiveFunction),
-                pc_site: None,
-            });
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutLocal(local)),
-                pc_site: None,
-            });
-        }
-        if let Some(local) = function.new_target_local {
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PushNewTarget),
-                pc_site: None,
-            });
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutLocal(local)),
-                pc_site: None,
-            });
-        }
-        if let Some(local) = function
-            .this_local
-            .filter(|_| !function.derived_class_constructor)
-        {
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PushThis),
-                pc_site: None,
-            });
-            prefix.push(SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::PutLocal(local)),
-                pc_site: None,
-            });
-        }
-        if !prefix.is_empty() {
-            prepend_hoist_prefix(function, prefix)?;
-        }
-        function.pseudo_binding_prologues_installed = true;
+    if let Some(local) = function.active_function_local {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::ActiveFunction));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
     }
+    if let Some(local) = function.new_target_local {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::NewTarget));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if let Some(local) = function
+        .this_local
+        .filter(|_| !function.derived_class_constructor)
+    {
+        let v = function.fresh_vreg();
+        prefix.push(HirInsn::new(v, None, HirOp::This));
+        prefix.push(HirInsn::new(
+            VReg::NONE,
+            None,
+            HirOp::PutLocal {
+                local,
+                val: v,
+                check: false,
+            },
+        ));
+    }
+    if !prefix.is_empty() {
+        let entry = &mut function.blocks[BlockId::ENTRY.index()].ops;
+        entry.splice(0..0, prefix);
+    }
+    function.pseudo_binding_prologues_installed = true;
     Ok(())
 }
 
@@ -289,20 +152,14 @@ pub(super) const fn function_owns_pseudo_binding(
     }
 }
 
-/// QuickJS `resolve_pseudo_var`: materialize a hidden frame local only in a
-/// function which owns the corresponding binding. Arrow functions and direct
-/// eval roots instead continue through their parent/imported closure chain.
 pub(super) fn find_or_create_own_pseudo_binding(
-    tree: &mut FunctionTree,
+    tree: &mut HirTree,
     function_id: FunctionId,
     pseudo: PseudoBinding,
     span: Span,
 ) -> Result<Option<ResolvedBinding>, Error> {
     let name = lookup_interned_name(tree, pseudo.name())?;
-    let function = tree
-        .functions
-        .get(function_id)
-        .ok_or_else(|| Error::internal("pseudo-binding owner is out of bounds"))?;
+    let function = tree.func(function_id);
     if let Some(binding) = function.binding_from_scope(function.var_scope, name) {
         let derived_this = pseudo == PseudoBinding::This
             && function.super_call_allowed
@@ -318,7 +175,7 @@ pub(super) fn find_or_create_own_pseudo_binding(
         return Ok(None);
     }
 
-    let function = &mut tree.functions[function_id];
+    let function = tree.func_mut(function_id);
     if function.locals.len() >= MAX_LOCAL_VARIABLES {
         return Err(Error::new(ErrorKind::JsInternal, "too many local variables").with_span(span));
     }

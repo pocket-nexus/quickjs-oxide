@@ -2,24 +2,20 @@ use crate::engine::compiler::parser::diagnostics::IdentifierContext;
 use crate::engine::compiler::parser::diagnostics::source_offset;
 
 use crate::engine::api::error::Error;
-use crate::engine::code::bytecode::{DefineMethodKind, Instruction};
-use crate::engine::code::function::metadata::FunctionKind as BytecodeFunctionKind;
+use crate::engine::compiler::hir::{
+    BlockId, DefineMethodKind, ExecutionKind, FunctionBodyKind, FunctionHirOptions, FunctionId,
+    FunctionKind, FunctionSourceInfo, HirConstant, HirInsn, HirOp, ParentLink, SuperCapabilities,
+    VReg,
+};
 use crate::engine::compiler::lexer::Identifier;
 use crate::engine::compiler::lexer::LexContext;
 use crate::engine::compiler::lexer::Punctuator;
 use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::function::FunctionIrOptions;
-use crate::engine::compiler::model::ir::function::FunctionKind;
-use crate::engine::compiler::model::ir::function::FunctionSourceInfo;
-use crate::engine::compiler::model::ir::function::ParentLink;
-use crate::engine::compiler::model::ir::function::SuperCapabilities;
-use crate::engine::compiler::model::ir::{FunctionId, IrConstant, IrOp, SpannedIrOp};
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::builder::FunctionBuilder;
 use crate::engine::compiler::parser::context::AnonymousFunctionDefinition;
 use crate::engine::compiler::parser::context::Parser;
-use crate::engine::compiler::relocation::insert_hoist_fragment;
 use crate::engine::compiler::stack_guard::ParserStackFrame;
 use crate::source::SourceOffset;
 
@@ -32,17 +28,17 @@ pub(super) struct ParsedFunctionDefinition {
 pub(super) struct FunctionDefinitionHeader<'source> {
     pub(super) span: Span,
     pub(super) name: Option<(Identifier<'source>, Span)>,
-    pub(super) execution_kind: BytecodeFunctionKind,
+    pub(super) execution_kind: ExecutionKind,
     parent_context: LexContext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FunctionDefinitionOptions {
-    kind: FunctionKind,
-    execution_kind: BytecodeFunctionKind,
-    private_name_binding: bool,
-    class_constructor: bool,
-    derived_class_constructor: bool,
+pub(in crate::engine::compiler) struct FunctionDefinitionOptions {
+    pub(in crate::engine::compiler) kind: FunctionKind,
+    pub(in crate::engine::compiler) execution_kind: ExecutionKind,
+    pub(in crate::engine::compiler) private_name_binding: bool,
+    pub(in crate::engine::compiler) class_constructor: bool,
+    pub(in crate::engine::compiler) derived_class_constructor: bool,
     reject_duplicate_parameters: bool,
     allow_trailing_parameter_comma: bool,
     object_method_kind: Option<DefineMethodKind>,
@@ -53,7 +49,7 @@ impl FunctionDefinitionOptions {
     const fn ordinary(private_name_binding: bool) -> Self {
         Self {
             kind: FunctionKind::Ordinary,
-            execution_kind: BytecodeFunctionKind::Normal,
+            execution_kind: ExecutionKind::Normal,
             private_name_binding,
             class_constructor: false,
             derived_class_constructor: false,
@@ -67,7 +63,7 @@ impl FunctionDefinitionOptions {
     const fn object_method(method_kind: DefineMethodKind) -> Self {
         Self {
             kind: FunctionKind::Method,
-            execution_kind: BytecodeFunctionKind::Normal,
+            execution_kind: ExecutionKind::Normal,
             private_name_binding: false,
             class_constructor: false,
             derived_class_constructor: false,
@@ -88,7 +84,7 @@ impl FunctionDefinitionOptions {
     const fn generator_method() -> Self {
         Self {
             kind: FunctionKind::Method,
-            execution_kind: BytecodeFunctionKind::Generator,
+            execution_kind: ExecutionKind::Generator,
             private_name_binding: false,
             class_constructor: false,
             derived_class_constructor: false,
@@ -101,13 +97,13 @@ impl FunctionDefinitionOptions {
 
     const fn async_method() -> Self {
         let mut options = Self::object_method(DefineMethodKind::Method);
-        options.execution_kind = BytecodeFunctionKind::Async;
+        options.execution_kind = ExecutionKind::Async;
         options
     }
 
     const fn async_generator_method() -> Self {
         let mut options = Self::generator_method();
-        options.execution_kind = BytecodeFunctionKind::AsyncGenerator;
+        options.execution_kind = ExecutionKind::AsyncGenerator;
         options
     }
 }
@@ -115,7 +111,7 @@ impl FunctionDefinitionOptions {
 impl<'source> Parser<'source> {
     pub(super) fn parse_function_expression(&mut self) -> Result<(), Error> {
         let parsed = self.parse_function_definition(false, true)?;
-        self.emit(IrOp::MakeClosure(parsed.constant))?;
+        self.emit_push_at(HirOp::MakeClosure(parsed.constant), None);
         self.anonymous_function_definition = parsed
             .name
             .is_none()
@@ -160,14 +156,14 @@ impl<'source> Parser<'source> {
         let execution_kind = if self.is_punctuator(Punctuator::Multiply) {
             self.advance()?;
             if async_function {
-                BytecodeFunctionKind::AsyncGenerator
+                ExecutionKind::AsyncGenerator
             } else {
-                BytecodeFunctionKind::Generator
+                ExecutionKind::Generator
             }
         } else if async_function {
-            BytecodeFunctionKind::Async
+            ExecutionKind::Async
         } else {
-            BytecodeFunctionKind::Normal
+            ExecutionKind::Normal
         };
         let name = match self.current().kind {
             TokenKind::Identifier(identifier) => {
@@ -242,7 +238,7 @@ impl<'source> Parser<'source> {
         if private_name_binding
             && matches!(
                 header.execution_kind,
-                BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+                ExecutionKind::Generator | ExecutionKind::AsyncGenerator
             )
             && let Some((identifier, span)) = &header.name
             && self.identical_name(identifier, "yield")
@@ -259,7 +255,7 @@ impl<'source> Parser<'source> {
         if private_name_binding
             && matches!(
                 header.execution_kind,
-                BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
+                ExecutionKind::Async | ExecutionKind::AsyncGenerator
             )
             && let Some((identifier, span)) = &header.name
             && self.identical_name(identifier, "await")
@@ -288,12 +284,12 @@ impl<'source> Parser<'source> {
             FunctionDefinitionHeader {
                 span: function_span,
                 name: None,
-                execution_kind: BytecodeFunctionKind::Normal,
+                execution_kind: ExecutionKind::Normal,
                 parent_context: self.lexer.context(),
             },
             FunctionDefinitionOptions::object_method(method_kind),
         )?;
-        self.emit(IrOp::MakeClosure(parsed.constant))?;
+        self.emit_push_at(HirOp::MakeClosure(parsed.constant), None);
         self.anonymous_function_definition = None;
         Ok(parsed.child)
     }
@@ -312,12 +308,12 @@ impl<'source> Parser<'source> {
             FunctionDefinitionHeader {
                 span: function_span,
                 name: None,
-                execution_kind: BytecodeFunctionKind::Generator,
+                execution_kind: ExecutionKind::Generator,
                 parent_context: self.lexer.context(),
             },
             FunctionDefinitionOptions::generator_method(),
         )?;
-        self.emit(IrOp::MakeClosure(parsed.constant))?;
+        self.emit_push_at(HirOp::MakeClosure(parsed.constant), None);
         self.anonymous_function_definition = None;
         Ok(parsed.child)
     }
@@ -337,12 +333,12 @@ impl<'source> Parser<'source> {
             FunctionDefinitionHeader {
                 span: function_span,
                 name: None,
-                execution_kind: BytecodeFunctionKind::Async,
+                execution_kind: ExecutionKind::Async,
                 parent_context: self.lexer.context(),
             },
             FunctionDefinitionOptions::async_method(),
         )?;
-        self.emit(IrOp::MakeClosure(parsed.constant))?;
+        self.emit_push_at(HirOp::MakeClosure(parsed.constant), None);
         self.anonymous_function_definition = None;
         Ok(parsed.child)
     }
@@ -362,12 +358,12 @@ impl<'source> Parser<'source> {
             FunctionDefinitionHeader {
                 span: function_span,
                 name: None,
-                execution_kind: BytecodeFunctionKind::AsyncGenerator,
+                execution_kind: ExecutionKind::AsyncGenerator,
                 parent_context: self.lexer.context(),
             },
             FunctionDefinitionOptions::async_generator_method(),
         )?;
-        self.emit(IrOp::MakeClosure(parsed.constant))?;
+        self.emit_push_at(HirOp::MakeClosure(parsed.constant), None);
         self.anonymous_function_definition = None;
         Ok(parsed.child)
     }
@@ -388,7 +384,7 @@ impl<'source> Parser<'source> {
             FunctionDefinitionHeader {
                 span: function_span,
                 name: None,
-                execution_kind: BytecodeFunctionKind::Normal,
+                execution_kind: ExecutionKind::Normal,
                 parent_context: self.lexer.context(),
             },
             options,
@@ -416,6 +412,22 @@ impl<'source> Parser<'source> {
         let function_name = function_name_token
             .as_ref()
             .map(|(identifier, _)| self.intern_identifier(identifier));
+
+        if self.is_single_function() {
+            let (child, resume_cp) = self.next_skipped_child()?;
+            let resume_cp = resume_cp.ok_or_else(|| {
+                Error::internal("skipped function child has no resume checkpoint")
+            })?;
+            self.restore_checkpoint(resume_cp)?;
+            let constant = self.add_constant(HirConstant::Child(child))?;
+            return Ok(ParsedFunctionDefinition {
+                constant,
+                child,
+                name: function_name_token
+                    .map(|(identifier, span)| (self.intern_identifier(&identifier), span)),
+            });
+        }
+
         let child = self.functions.len();
         let parent_scope = self.functions[parent].context.current_scope;
         let super_capabilities = match options.kind {
@@ -430,45 +442,109 @@ impl<'source> Parser<'source> {
                 ));
             }
         };
+        let hir_options = FunctionHirOptions {
+            function_name,
+            private_name_binding: options.private_name_binding && function_name_token.is_some(),
+            class_constructor: options.class_constructor,
+            derived_class_constructor: options.derived_class_constructor,
+            defined_argument_count: 0,
+            has_simple_parameter_list: true,
+            rest_parameter: None,
+            parameters: Vec::new(),
+            strict: parent_strict,
+            super_capabilities,
+        };
+        let source_info = FunctionSourceInfo {
+            span: function_span,
+            definition: source_offset(function_span)?,
+            range: None,
+        };
         // Parameter initializers are function code. Establish the child before
         // consuming `(` so every initializer, nested closure and pseudo-binding
         // reference is authored in the callee rather than its parent.
-        self.functions.push(FunctionBuilder::new(
-            Some(ParentLink {
-                function: parent,
-                definition_scope: parent_scope,
-            }),
-            options.kind,
-            FunctionSourceInfo {
-                span: function_span,
-                definition: source_offset(function_span)?,
-                range: None,
-            },
-            FunctionIrOptions {
-                function_name,
-                private_name_binding: options.private_name_binding && function_name_token.is_some(),
-                class_constructor: options.class_constructor,
-                derived_class_constructor: options.derived_class_constructor,
-                defined_argument_count: 0,
-                has_simple_parameter_list: true,
-                rest_parameter: None,
-                parameters: Vec::new(),
-                strict: parent_strict,
-                super_capabilities,
-            },
-            &mut self.names,
-        )?);
+        let builder = if self.is_summary() {
+            let entry = self.checkpoint();
+            let name_span = function_name_token
+                .as_ref()
+                .map(|(_, span)| (function_name.expect("name interned"), *span));
+            FunctionBuilder::new_summary(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                options.kind,
+                source_info,
+                hir_options,
+                &mut self.names,
+                FunctionBodyKind::Function {
+                    entry,
+                    options,
+                    function_span,
+                    function_name: name_span,
+                    parent_context,
+                    parent_strict,
+                },
+            )?
+        } else {
+            FunctionBuilder::new(
+                Some(ParentLink {
+                    function: parent,
+                    definition_scope: parent_scope,
+                }),
+                options.kind,
+                source_info,
+                hir_options,
+                &mut self.names,
+            )?
+        };
+        self.functions.push(builder);
+        self.record_direct_child(parent, child);
         self.functions[child].execution_kind = options.execution_kind;
         self.current_function = child;
+        self.parse_function_body_inner(
+            child,
+            options,
+            function_span,
+            function_name_token.as_ref(),
+            parent_context,
+            parent_strict,
+        )?;
+        if self.is_summary() {
+            let resume = self.checkpoint();
+            if let Some(outline) = self.functions[child].hir.outline.as_deref_mut() {
+                outline.resume_checkpoint = Some(resume);
+            }
+        }
+        self.functions[child].finish_parsing()?;
+        self.current_function = parent;
+
+        let constant = self.add_constant(HirConstant::Child(child))?;
+        Ok(ParsedFunctionDefinition {
+            constant,
+            child,
+            name: function_name_token
+                .map(|(identifier, span)| (self.intern_identifier(&identifier), span)),
+        })
+    }
+
+    pub(in crate::engine::compiler) fn parse_function_body_inner(
+        &mut self,
+        child: FunctionId,
+        options: FunctionDefinitionOptions,
+        function_span: Span,
+        function_name_token: Option<&(Identifier<'source>, Span)>,
+        parent_context: LexContext,
+        parent_strict: bool,
+    ) -> Result<(), Error> {
         let mut child_context = parent_context;
         child_context.strict = parent_strict;
         child_context.generator = matches!(
             options.execution_kind,
-            BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+            ExecutionKind::Generator | ExecutionKind::AsyncGenerator
         );
         child_context.async_function = matches!(
             options.execution_kind,
-            BytecodeFunctionKind::Async | BytecodeFunctionKind::AsyncGenerator
+            ExecutionKind::Async | ExecutionKind::AsyncGenerator
         );
         self.relex_current_with_context(child_context)?;
         let parameter_scan = self.parenthesized_parameter_scan();
@@ -649,56 +725,43 @@ impl<'source> Parser<'source> {
         if options.derived_class_constructor {
             self.functions[child].allocate_derived_constructor_pseudo_bindings(&mut self.names)?;
         }
-        if options.class_constructor {
-            // Parameter parsing may replace the initial body scope with a
-            // parentless Parameter Environment or a FunctionRoot pattern
-            // segment. Install the guard only after that shape is final: it
-            // must follow the Parameter Environment's TDZ reset, but precede
-            // every default, destructuring, and rest initializer. Emitting it
-            // before parsing would both block BindingPattern activation and
-            // let the later rest-prologue pass move Rest ahead of the guard.
-            let guard_at = if let Some(parameter_scope) = self.functions[child].parameter_scope {
-                self.functions[child]
-                    .ops
+        if options.class_constructor && !self.is_summary() {
+            let parameter_scope = self.functions[child].parameter_scope;
+            let entry_ops = &mut self.functions[child].hir.blocks[BlockId::ENTRY.index()].ops;
+            let guard_at = if let Some(parameter_scope) = parameter_scope {
+                entry_ops
                     .iter()
-                    .position(|operation| {
-                        matches!(operation.op, IrOp::EnterScope(scope) if scope == parameter_scope)
-                    })
+                    .position(|insn| insn.op == HirOp::EnterScope(parameter_scope))
                     .and_then(|entry| entry.checked_add(1))
                     .ok_or_else(|| Error::internal("class constructor lost its parameter scope"))?
             } else {
                 0
             };
-            let mut guard = vec![SpannedIrOp {
-                op: IrOp::Bytecode(Instruction::CheckCtor),
-                pc_site: None,
-            }];
+            let mut guard = vec![HirInsn::new(VReg::NONE, None, HirOp::CheckCtor)];
             if !options.derived_class_constructor {
+                let this_v = self.functions[child].hir.fresh_vreg();
+                let active_v = self.functions[child].hir.fresh_vreg();
                 guard.extend([
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::PushThis),
-                        pc_site: None,
-                    },
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::PushActiveFunction),
-                        pc_site: None,
-                    },
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::CallClassInstanceInitializer),
-                        pc_site: None,
-                    },
-                    SpannedIrOp {
-                        op: IrOp::Bytecode(Instruction::Drop),
-                        pc_site: None,
-                    },
+                    HirInsn::new(this_v, None, HirOp::This),
+                    HirInsn::new(active_v, None, HirOp::ActiveFunction),
+                    HirInsn::new(
+                        VReg::NONE,
+                        None,
+                        HirOp::InitFields {
+                            recv: this_v,
+                            ctor: active_v,
+                        },
+                    ),
                 ]);
             }
-            insert_hoist_fragment(&mut self.functions[child], guard_at, guard)?;
+            self.functions[child].hir.blocks[BlockId::ENTRY.index()]
+                .ops
+                .splice(guard_at..guard_at, guard);
         }
         self.finish_identifier_parameter_environment()?;
         if matches!(
             options.execution_kind,
-            BytecodeFunctionKind::Generator | BytecodeFunctionKind::AsyncGenerator
+            ExecutionKind::Generator | ExecutionKind::AsyncGenerator
         ) {
             self.insert_generator_initial_yield()?;
         }
@@ -712,15 +775,6 @@ impl<'source> Parser<'source> {
                 ..SourceOffset::try_from_usize(closing_brace.end.byte_offset)
                     .map_err(|error| Error::internal(error.to_string()))?,
         );
-        self.functions[child].finish_parsing()?;
-        self.current_function = parent;
-
-        let constant = self.add_constant(IrConstant::Child(child))?;
-        Ok(ParsedFunctionDefinition {
-            constant,
-            child,
-            name: function_name_token
-                .map(|(identifier, span)| (self.intern_identifier(&identifier), span)),
-        })
+        Ok(())
     }
 }

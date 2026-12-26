@@ -404,20 +404,12 @@ impl View<'_> {
             compile_script(&mut compiler, source, filename, debug_info)
         };
         match lowered {
-            Ok(lowered) => Ok(FunctionBytecodeRef::new(
-                self.lift_object(lowered.function),
-                #[cfg(test)]
-                source,
-                #[cfg(test)]
-                filename,
-                #[cfg(test)]
-                debug_info,
-            )),
+            Ok(lowered) => Ok(FunctionBytecodeRef::new(self.lift_object(lowered.function))),
             Err(ScriptCompileError::Front(error)) => {
                 Err(self.throw_compile_error(&error, source, filename))
             }
             Err(ScriptCompileError::Lower(error)) => match error {
-                crate::engine::compiler::register::LowerError::Syntax(message) => {
+                crate::engine::compiler::backend::LowerError::Syntax(message) => {
                     let error = Error::new(crate::engine::api::error::ErrorKind::Syntax, message);
                     Err(self.throw_compile_error(&error, source, filename))
                 }

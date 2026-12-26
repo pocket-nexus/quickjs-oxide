@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 
 use crate::engine::api::error::Error;
-use crate::engine::code::function::metadata::EvalKind;
+use crate::engine::compiler::hir::EvalKind;
+use crate::engine::compiler::hir::FunctionKind;
+use crate::engine::compiler::hir::LexerCheckpoint;
 
 use crate::engine::compiler::lexer::Identifier;
 use crate::engine::compiler::lexer::Keyword;
@@ -16,7 +18,6 @@ use crate::engine::compiler::lexer::TemplatePartKind;
 use crate::engine::compiler::lexer::Token;
 use crate::engine::compiler::lexer::TokenKind;
 use crate::engine::compiler::lexer::quickjs_simple_lookahead_is_of;
-use crate::engine::compiler::model::ir::function::FunctionKind;
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::ForHeadDelimiter;
 use crate::engine::compiler::parser::context::ForIterationKind;
@@ -325,6 +326,17 @@ impl<'source> Parser<'source> {
         if !self.is_punctuator(Punctuator::LeftParen) {
             return false;
         }
+        let paren_start = self.current().span.start.byte_offset;
+        let context = self.lexer.context();
+        if self.is_single_function()
+            && let Some(hint) = self.lookup_pass2_for_head_hint(paren_start, context)
+        {
+            if let Some(iter_kind) = hint.iteration_hint {
+                self.lookahead.borrow_mut().iteration_hint =
+                    Some((hint.inner_start as usize, context, Some(iter_kind)));
+            }
+            return hint.has_semicolon;
+        }
 
         let mut lexer = self.lexer.clone();
         lexer.seek(self.current().span.start);
@@ -444,8 +456,15 @@ impl<'source> Parser<'source> {
             // A failed/depth-limited scan has not ruled out a later delimiter.
             // Only positive hints can replace the unlimited iteration probe.
             self.lookahead.borrow_mut().iteration_hint =
-                iteration_hint.map(|hint| (start, self.lexer.context(), Some(hint)));
+                iteration_hint.map(|hint| (start, context, Some(hint)));
         }
+        self.record_summary_for_head_hint(
+            paren_start,
+            context,
+            has_semicolon,
+            inner_start,
+            iteration_hint,
+        );
         has_semicolon
     }
 
@@ -501,7 +520,7 @@ impl<'source> Parser<'source> {
         let TokenKind::Identifier(identifier) = &self.current().kind else {
             return None;
         };
-        if identifier.escaped_reserved_word {
+        if identifier.escaped_reserved_word || !self.colon_may_follow_current() {
             return None;
         }
         let mut lexer = self.lexer.clone();
@@ -511,6 +530,24 @@ impl<'source> Parser<'source> {
         };
         matches!(next.kind, TokenKind::Punctuator(Punctuator::Colon))
             .then(|| self.identifier_text(identifier).into_owned())
+    }
+
+    /// Reject ordinary ASCII non-label cases before cloning the lexer and
+    /// touching `LookaheadCache`. Comments (including Annex B HTML comments)
+    /// and non-ASCII whitespace/line terminators still fall back to full lexing.
+    fn colon_may_follow_current(&self) -> bool {
+        let bytes = self.lexer.source().as_bytes();
+        let mut offset = self.current().span.end.byte_offset;
+        while matches!(
+            bytes.get(offset),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+        ) {
+            offset += 1;
+        }
+        matches!(
+            bytes.get(offset),
+            Some(b':' | b'/' | b'<' | b'-' | 0x80..=0xff)
+        )
     }
 
     /// QuickJS gates generator and pseudo-keyword `async function` declarations
@@ -567,6 +604,13 @@ impl<'source> Parser<'source> {
     /// parents. A direct-eval root authenticates the inherited capability by
     /// carrying the hidden imported binding in its root environment.
     pub(in crate::engine::compiler) fn current_new_target_allowed(&self) -> bool {
+        if let Some(allowed) = self
+            .single_skip
+            .as_ref()
+            .and_then(|skip| skip.new_target_allowed)
+        {
+            return allowed;
+        }
         let mut function_id = self.current_function;
         loop {
             let function = &self.functions[function_id];
@@ -581,7 +625,7 @@ impl<'source> Parser<'source> {
                         .lookup(NEW_TARGET_LOCAL_NAME)
                         .is_some_and(|name| {
                             function
-                                .binding_from_scope(function.ir.var_scope, name)
+                                .binding_from_scope(function.hir.var_scope, name)
                                 .is_some()
                         });
                 }
@@ -676,6 +720,34 @@ impl<'source> Parser<'source> {
         let mut context = self.lexer.context();
         context.strict = strict;
         self.relex_current_with_context(context)
+    }
+
+    pub(in crate::engine::compiler) fn checkpoint(&self) -> LexerCheckpoint {
+        LexerCheckpoint {
+            token_start: self.token.span.start,
+            token_lex_context: self.token_context.0,
+            token_goal: self.token_context.1,
+            future_lex_context: self.lexer.context(),
+            line_terminator_before: self.token.line_terminator_before,
+            previous_end: self.previous_end,
+        }
+    }
+
+    pub(in crate::engine::compiler) fn restore_checkpoint(
+        &mut self,
+        cp: LexerCheckpoint,
+    ) -> Result<(), Error> {
+        self.lookahead_invalidate_from(0);
+        self.lexer.seek(cp.token_start);
+        self.lexer.set_context(cp.token_lex_context);
+        self.lexer
+            .next_token_into(cp.token_goal, &mut self.token)
+            .map_err(lex_error)?;
+        self.token.line_terminator_before = cp.line_terminator_before;
+        self.token_context = (cp.token_lex_context, cp.token_goal);
+        self.lexer.set_context(cp.future_lex_context);
+        self.previous_end = cp.previous_end;
+        Ok(())
     }
 
     /// Rescan the current token and all future tokens under one complete

@@ -114,7 +114,7 @@ def instructions(command: list, env: dict, cpu: int, path: Path) -> int:
 
 def hook(binary: str) -> tuple:
     """The root crate's measurement hook."""
-    command = [binary, "--exact", "engine::compiler::register::run_tests::run_probe_file",
+    command = [binary, "--exact", "engine::compiler::backend::run_tests::run_probe_file",
                "--ignored", "--nocapture", "--test-threads=1"]
     return command, {"PROBE_FILE": "{file}"}
 

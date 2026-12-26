@@ -84,11 +84,11 @@ def rust_code_only(source: str) -> str:
 root = Path(__file__).resolve().parents[2]
 src = root / "src"
 errors = []
-# The front end (`compiler`, its stack instructions and unlinked records in
-# `code`, its primitive values in `value`) and the embedding API over
-# `quickjs-oxide-core` (`api`); the engine itself is the `quickjs-oxide-core` crate (`core/`)
-# and the regular-expression engine the `quickjs-oxide-regexp` crate (`regexp/`).
-expected = {"compiler", "code", "value", "api"}
+# The front end and Register HIR compiler (`compiler`), its primitive values
+# (`value`), and the embedding API over `quickjs-oxide-core` (`api`); the
+# engine itself is the `quickjs-oxide-core` crate (`core/`) and the
+# regular-expression engine the `quickjs-oxide-regexp` crate (`regexp/`).
+expected = {"compiler", "value", "api"}
 if {p.name for p in src.glob("*.rs")} != {"lib.rs"}:
     errors.append("src must contain only lib.rs as a top-level Rust source")
 if {p.name for p in src.iterdir() if p.is_dir()} != {"engine", "source"}:
@@ -111,8 +111,7 @@ core_api = rust_code_only((src / "engine/api/core/mod.rs").read_text())
 if set(re.findall(r"\bpub\s+mod\s+(\w+)", core_api)) - {"test262"}:
     errors.append("engine::api::core must not expose its implementation modules")
 allowed_reexports = (
-    "crate::engine::api::error::", "crate::engine::code::debug::",
-    "crate::engine::code::module::", "crate::engine::compiler::",
+    "crate::engine::api::error::", "crate::engine::compiler::",
     "crate::engine::value::", "oxide_core::",
 )
 for path in re.findall(r"\bpub\s+use\s+((?:crate|oxide_core)::[\w:]*)", core_api):

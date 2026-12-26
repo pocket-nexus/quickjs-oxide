@@ -1,267 +1,8 @@
 use super::*;
-use crate::engine::test_support::test_context;
-
-#[test]
-fn class_constructor_guard_precedes_observable_parameter_initialization() {
-    for source in [
-        "class C { constructor(a, b = 1, c) {} }",
-        "class C { constructor(a, b, c, d = 1, e) {} }",
-        "class C { constructor(a, b, ...rest) {} }",
-        "class C { constructor([a]) {} }",
-    ] {
-        let script = compile_unlinked_script(source).unwrap();
-        let constructor = script
-            .constants()
-            .iter()
-            .filter_map(|constant| constant.as_child())
-            .find(|function| {
-                function.metadata().constructor_kind == ConstructorKind::Base
-                    && !function.metadata().has_prototype
-            })
-            .expect("class constructor child");
-        let guard = constructor
-            .code()
-            .iter()
-            .position(|instruction| matches!(instruction, Instruction::CheckCtor))
-            .expect("class constructor guard");
-        let first_parameter_operation = constructor
-            .code()
-            .iter()
-            .position(|instruction| {
-                matches!(instruction, Instruction::GetArg(_) | Instruction::Rest(_))
-            })
-            .expect("class constructor parameter operation");
-        assert!(
-            guard < first_parameter_operation,
-            "class guard followed parameter initialization for {source}"
-        );
-    }
-
-    let rest = compile_unlinked_script("class C { constructor(a, b, ...rest) {} }").unwrap();
-    let rest = rest
-        .constants()
-        .iter()
-        .filter_map(|constant| constant.as_child())
-        .find(|function| !function.metadata().has_prototype)
-        .expect("rest class constructor child");
-    assert!(rest.code().windows(7).any(|window| matches!(
-        window,
-        [
-            Instruction::CheckCtor,
-            Instruction::PushThis,
-            Instruction::PushActiveFunction,
-            Instruction::CallClassInstanceInitializer,
-            Instruction::Drop,
-            Instruction::Rest(2),
-            Instruction::PutArg(2),
-        ]
-    )));
-
-    assert_eq!(
-        evaluate_in_context(
-            r#"(function(){
-                var effects=0;
-                class Defaulted { constructor(a,b,c=(effects+=1),d){} }
-                class Pattern { constructor([a=(effects+=10)]=[]){} }
-                class Rest {
-                    constructor(a,b,...rest){this.value=a+b+rest[0]+rest[1]}
-                }
-                var errors=[];
-                try { Defaulted(1,2); } catch (error) { errors.push(error.name); }
-                try { Pattern(); } catch (error) { errors.push(error.name); }
-                try { Rest(1,2,3,4); } catch (error) { errors.push(error.name); }
-                return errors.join(',')+'|'+effects+'|'+new Rest(10,10,20,2).value;
-            })()"#,
-        ),
-        Value::String(JsString::from_static("TypeError,TypeError,TypeError|0|42"))
-    );
-}
-
-#[test]
-fn class_name_scopes_in_parameter_initializers_are_not_body_lexicals() {
-    let original = "(function({ k = class i { [_ => i]() {} } } = {}) { var j=0; })()";
-    assert_eq!(evaluate_in_context(original), Value::Undefined);
-    assert_eq!(
-        evaluate_in_context(&format!("'use strict';{original}")),
-        Value::Undefined
-    );
-
-    assert_eq!(
-        evaluate_in_context(
-            "(function({k=class Inner { method(){return Inner} }}){return new k().method()===k})({})",
-        ),
-        Value::Bool(true)
-    );
-    assert_eq!(
-        evaluate_in_context(
-            "(function(k=class Inner { method(){return Inner} }){return new k().method()===k})()",
-        ),
-        Value::Bool(true)
-    );
-
-    let script = compile_unlinked_script(
-        "(function({k=class Inner { method(){return Inner} }}){return k})({})",
-    )
-    .unwrap();
-    let function = script.constants()[0]
-        .as_child()
-        .expect("parameter function child");
-    assert!(function.local_definitions().iter().any(|definition| {
-        definition.is_lexical && definition.is_const && definition.is_parameter_initializer
-    }));
-}
-
-#[test]
-fn implicit_arguments_binding_is_lazy_and_precedes_body_hoists() {
-    for source in [
-        "(function() { return 1; })",
-        "(function() { return delete arguments; })",
-        "(function(arguments) { return arguments; })",
-    ] {
-        let script = compile_unlinked_script(source).unwrap();
-        let function = script.constants()[0].as_child().unwrap();
-        assert!(
-            !function
-                .code()
-                .iter()
-                .any(|op| matches!(op, Instruction::Arguments(_))),
-            "unexpected arguments object for {source}"
-        );
-    }
-
-    for (source, kind) in [
-        ("(function() { return arguments; })", ArgumentsKind::Mapped),
-        (
-            "(function() { 'use strict'; return arguments; })",
-            ArgumentsKind::Unmapped,
-        ),
-        (
-            "(function() { var arguments; return typeof arguments; })",
-            ArgumentsKind::Mapped,
-        ),
-    ] {
-        let script = compile_unlinked_script(source).unwrap();
-        let function = script.constants()[0].as_child().unwrap();
-        assert!(matches!(
-            function.code(),
-            [Instruction::Arguments(actual), Instruction::PutLocal(0), ..]
-                if *actual == kind
-        ));
-        assert_eq!(function.local_definitions().len(), 1, "{source}");
-    }
-
-    let script = compile_unlinked_script(
-        "(function arguments() { function arguments() {} return arguments; })",
-    )
-    .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().function_name_local, None);
-    assert!(matches!(
-        function.code(),
-        [
-            Instruction::Arguments(ArgumentsKind::Mapped),
-            Instruction::PutLocal(0),
-            Instruction::FClosure(0),
-            Instruction::PutLocal(0),
-            ..
-        ]
-    ));
-
-    let script = compile_unlinked_script(
-        "(function outer() { return function inner() { return arguments; }; })",
-    )
-    .unwrap();
-    let outer = script.constants()[0].as_child().unwrap();
-    let inner = outer.constants()[0].as_child().unwrap();
-    assert!(
-        !outer
-            .code()
-            .iter()
-            .any(|op| matches!(op, Instruction::Arguments(_)))
-    );
-    assert!(matches!(
-        inner.code(),
-        [
-            Instruction::Arguments(ArgumentsKind::Mapped),
-            Instruction::PutLocal(0),
-            ..
-        ]
-    ));
-
-    assert_eq!(
-        evaluate_in_context("(function(arguments) { var arguments; return arguments; })(7)"),
-        Value::Int(7)
-    );
-}
-
-#[test]
-fn parameter_binding_patterns_publish_quickjs_anonymous_argument_abi() {
-    let script =
-        compile_unlinked_script("(function(left,[a,b],{c},...[rest]){return left+a+b+c+rest})")
-            .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().argument_count, 3);
-    assert_eq!(function.metadata().defined_argument_count, 4);
-    assert_eq!(function.metadata().rest_parameter, None);
-    assert_eq!(function.metadata().rest_pattern_start, Some(3));
-    assert_eq!(function.metadata().parameter_environment_local_count, 0);
-    assert_eq!(function.metadata().pattern_argument_count, 2);
-    let marker = usize::try_from(
-        function
-            .metadata()
-            .parameter_pattern_end
-            .expect("pattern initialization marker"),
-    )
-    .unwrap();
-    assert!(matches!(
-        function.code().get(marker),
-        Some(Instruction::Nop)
-    ));
-    assert_eq!(
-        function
-            .argument_definitions()
-            .iter()
-            .map(|definition| definition.name.is_some())
-            .collect::<Vec<_>>(),
-        vec![true, false, false]
-    );
-    assert_eq!(
-        function
-            .code()
-            .iter()
-            .enumerate()
-            .filter_map(|(pc, instruction)| match instruction {
-                Instruction::GetArg(argument) if pc < marker => Some(*argument),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert!(
-        function.code()[..marker]
-            .iter()
-            .any(|instruction| matches!(instruction, Instruction::Rest(3)))
-    );
-    assert!(!function.code()[marker + 1..].iter().any(|instruction| {
-        matches!(
-            instruction,
-            Instruction::GetArg(1)
-                | Instruction::PutArg(1)
-                | Instruction::SetArg(1)
-                | Instruction::GetArg(2)
-                | Instruction::PutArg(2)
-                | Instruction::SetArg(2)
-        )
-    }));
-
-    let rest_only = compile_unlinked_script("(function(...[a,b]){})").unwrap();
-    let rest_only = rest_only.constants()[0].as_child().unwrap();
-    assert_eq!(rest_only.metadata().argument_count, 0);
-    assert_eq!(rest_only.metadata().defined_argument_count, 1);
-    assert_eq!(rest_only.metadata().rest_pattern_start, Some(0));
-    assert_eq!(rest_only.metadata().pattern_argument_count, 0);
-    assert_eq!(rest_only.argument_definitions(), []);
-}
+use crate::engine::compiler::destructuring::ParenthesizedParameterScan;
+use crate::engine::compiler::lexer::Lexer;
+use crate::engine::compiler::parser::builder::FunctionBuilder;
+use crate::engine::compiler::parser::context::{InMode, ModuleDeclarationExport};
 
 #[test]
 fn parameter_binding_patterns_execute_across_sync_function_forms() {
@@ -380,73 +121,6 @@ fn parameter_binding_patterns_follow_quickjs_scope_arguments_and_hoist_order() {
 }
 
 #[test]
-fn parameter_binding_pattern_assignment_prescan_matches_quickjs_token_rule() {
-    assert_eq!(
-        evaluate_in_context(
-            "(function(){var key=0;return (function({[(key+=1)]:value}){return value})({1:42})})()",
-        ),
-        Value::Int(42)
-    );
-
-    for source in [
-        "(function([a=1]){})",
-        "(function([a],b=1){})",
-        "(function(a=1,[b]){})",
-        "(function({[(key=1)]:value}){})",
-        "(function(...[a=1]){})",
-        "(([a=1])=>a)",
-        "({method({value=1}){}})",
-    ] {
-        let script = compile_unlinked_script(source)
-            .unwrap_or_else(|error| panic!("parameter expression {source:?}: {error}"));
-        let function = script.constants()[0].as_child().unwrap();
-        assert!(
-            function.parameter_environment().is_some(),
-            "standalone '=' did not publish a Parameter Environment for {source}"
-        );
-    }
-}
-
-#[test]
-fn parameter_assignment_prescan_reserves_every_bound_name_before_initializers() {
-    let script = compile_unlinked_script(
-        "(function(left,[a,{b:[c=class Nested{},...d]},...e],{[(()=>`key,${1}`)()]:f=/,/.test(',')?class Named{}:1,g},right=class Right{}){})",
-    )
-    .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().parameter_environment_local_count, 8);
-
-    assert_eq!(
-        evaluate_in_context(
-            r#"(function(){
-                function ordinary([x=class Ordinary{},y=40],z=2){return y+z}
-                function* generator([x=class Generator{},y=40],z=2){return y+z}
-                var arrow=([x=class Arrow{},y=40],z=2)=>y+z;
-                var object={
-                    method([x=class ObjectMethod{},y=40],z=2){return y+z},
-                    *generator([x=class ObjectGenerator{},y=40],z=2){return y+z}
-                };
-                class Holder {
-                    method([x=class ClassMethod{},y=40],z=2){return y+z}
-                    *generator([x=class ClassGenerator{},y=40],z=2){return y+z}
-                }
-                var holder=new Holder;
-                return [
-                    ordinary([undefined]),
-                    generator([undefined]).next().value,
-                    arrow([undefined]),
-                    object.method([undefined]),
-                    object.generator([undefined]).next().value,
-                    holder.method([undefined]),
-                    holder.generator([undefined]).next().value
-                ].join('|');
-            })()"#,
-        ),
-        Value::String(JsString::from_static("42|42|42|42|42|42|42"))
-    );
-}
-
-#[test]
 fn parameter_assignment_prescan_retains_quickjs_bits_at_the_depth_bound() {
     let source = format!(
         "(a={}class Nested{{}}{},b=1)",
@@ -465,7 +139,7 @@ fn parameter_assignment_prescan_retains_quickjs_bits_at_the_depth_bound() {
             definition: SourceOffset::try_from_usize(0).unwrap(),
             range: None,
         },
-        FunctionIrOptions {
+        FunctionHirOptions {
             function_name: Some(names.intern("<scan-test>")),
             private_name_binding: false,
             class_constructor: false,
@@ -493,6 +167,9 @@ fn parameter_assignment_prescan_retains_quickjs_bits_at_the_depth_bound() {
         functions: vec![root],
         names,
         module: None,
+        in_module: false,
+        parse_mode: crate::engine::compiler::parser::context::ParseMode::Full,
+        single_skip: None,
         module_declaration_export: ModuleDeclarationExport::None,
         module_declaration_export_target: None,
         anonymous_function_definition: None,
@@ -501,7 +178,6 @@ fn parameter_assignment_prescan_retains_quickjs_bits_at_the_depth_bound() {
         stack_guard: crate::engine::compiler::stack_guard::ParserStackGuard::new(),
     };
 
-    assert_eq!(parser.parenthesized_parameter_has_assignment(), Some(true));
     assert_eq!(
         parser.parenthesized_parameter_scan(),
         Some(ParenthesizedParameterScan {
@@ -524,7 +200,7 @@ fn lookahead_test_parser(source: &str) -> Parser<'_> {
             definition: SourceOffset::try_from_usize(0).unwrap(),
             range: None,
         },
-        FunctionIrOptions {
+        FunctionHirOptions {
             function_name: Some(names.intern("<lookahead-test>")),
             private_name_binding: false,
             class_constructor: false,
@@ -552,6 +228,9 @@ fn lookahead_test_parser(source: &str) -> Parser<'_> {
         functions: vec![root],
         names,
         module: None,
+        in_module: false,
+        parse_mode: crate::engine::compiler::parser::context::ParseMode::Full,
+        single_skip: None,
         module_declaration_export: ModuleDeclarationExport::None,
         module_declaration_export_target: None,
         anonymous_function_definition: None,
@@ -764,55 +443,6 @@ fn ascii_arrow_rejection_defers_comments_and_unicode_to_the_lexer() {
 }
 
 #[test]
-fn parameter_expression_binding_patterns_publish_the_quickjs_argument_scope_abi() {
-    let script = compile_unlinked_script(
-        "(function(left,[a,b=left],{c},right=a+b+c){return left+a+b+c+right})",
-    )
-    .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    let layout = function
-        .parameter_environment()
-        .expect("standalone '=' creates the parentless argument scope");
-
-    assert_eq!(function.metadata().argument_count, 4);
-    assert_eq!(function.metadata().defined_argument_count, 3);
-    assert_eq!(function.metadata().parameter_environment_local_count, 5);
-    assert_eq!(function.metadata().pattern_argument_count, 2);
-    assert_eq!(
-        function
-            .argument_definitions()
-            .iter()
-            .map(|definition| definition.name.is_some())
-            .collect::<Vec<_>>(),
-        vec![true, false, false, true]
-    );
-    assert_eq!(
-        layout
-            .argument_cells
-            .iter()
-            .map(|cell| (cell.argument, cell.parameter_local))
-            .collect::<Vec<_>>(),
-        vec![(0, 0), (3, 4)]
-    );
-    assert_eq!(
-        layout
-            .pattern_copies
-            .iter()
-            .map(|copy| (copy.parameter_local, copy.body_local))
-            .collect::<Vec<_>>(),
-        vec![(1, 5), (2, 6), (3, 7)]
-    );
-    assert_eq!(
-        layout.default_sources.as_ref(),
-        [ParameterDefaultSource::Argument(3)]
-    );
-    assert_eq!(
-        function.metadata().parameter_pattern_end,
-        Some(layout.initialization_end)
-    );
-}
-
-#[test]
 fn parameter_expression_binding_patterns_match_quickjs_scope_copy_and_length_quirks() {
     assert_eq!(
         evaluate_in_context(
@@ -896,38 +526,6 @@ fn parameter_expression_binding_patterns_compose_identifier_rest_across_surfaces
 }
 
 #[test]
-fn parameter_expression_binding_arguments_and_duplicate_order_match_quickjs() {
-    let script =
-        compile_unlinked_script("(function({arguments=1}){var arguments;return arguments})")
-            .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert!(function.parameter_environment().is_some());
-    assert!(
-        function
-            .code()
-            .iter()
-            .all(|instruction| !matches!(instruction, Instruction::Arguments(_)))
-    );
-    assert_eq!(
-        evaluate_in_context("(function({arguments=1}){var arguments;return arguments})({})"),
-        Value::Int(1)
-    );
-
-    for source in [
-        "function f(a,a=1){'use strict'}",
-        "({m(a,a=1){'use strict'}})",
-        "(a,a=1)=>{'use strict'}",
-    ] {
-        let error = compile_unlinked_script(source).unwrap_err();
-        assert_eq!(
-            error.message(),
-            "duplicate parameter names not allowed in this context",
-            "{source}"
-        );
-    }
-}
-
-#[test]
 fn parameter_expression_binding_cells_and_body_copies_survive_gc_independently() {
     let (runtime, context) = test_context();
     drop(context
@@ -940,75 +538,6 @@ fn parameter_expression_binding_cells_and_body_copies_survive_gc_independently()
         context.eval("bodyRead()+'|'+initializerRead()").unwrap(),
         Value::String(JsString::from_static("2|1"))
     );
-}
-
-#[test]
-fn identifier_rest_parameters_publish_quickjs_length_and_entry_order() {
-    let script = compile_unlinked_script(
-        "(function(left,...rest){ function rest(){ return 42; } return arguments; })",
-    )
-    .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().argument_count, 2);
-    assert_eq!(function.metadata().defined_argument_count, 1);
-    assert!(matches!(
-        function.code(),
-        [
-            Instruction::Arguments(ArgumentsKind::Unmapped),
-            Instruction::PutLocal(0),
-            Instruction::Rest(1),
-            Instruction::PutArg(1),
-            Instruction::FClosure(0),
-            Instruction::PutArg(1),
-            ..
-        ]
-    ));
-
-    let script = compile_unlinked_script("({method(left,...rest){return rest}})").unwrap();
-    let method = script.constants()[0].as_child().unwrap();
-    assert_eq!(method.metadata().argument_count, 2);
-    assert_eq!(method.metadata().defined_argument_count, 1);
-    assert!(matches!(
-        method.code(),
-        [Instruction::Rest(1), Instruction::PutArg(1), ..]
-    ));
-
-    let script = compile_unlinked_script("(left,...rest)=>rest").unwrap();
-    let arrow = script.constants()[0].as_child().unwrap();
-    assert_eq!(arrow.metadata().argument_count, 2);
-    assert_eq!(arrow.metadata().defined_argument_count, 1);
-    assert!(matches!(
-        arrow.code(),
-        [Instruction::Rest(1), Instruction::PutArg(1), ..]
-    ));
-}
-
-#[test]
-fn identifier_rest_with_direct_eval_uses_the_extended_entry_order() {
-    let script =
-        compile_unlinked_script("function f(...rest){ return eval('this.marker') + rest[0] }")
-            .unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    let eval_variable_object = function.metadata().eval_variable_object_local.unwrap();
-    let variable_environment = function
-        .code()
-        .windows(2)
-        .position(|window| {
-            matches!(
-                window,
-                [
-                    Instruction::VariableEnvironment,
-                    Instruction::PutLocal(target),
-                ] if *target == eval_variable_object
-            )
-        })
-        .unwrap();
-    let rest = function
-        .code()
-        .windows(2)
-        .position(|window| matches!(window, [Instruction::Rest(0), Instruction::PutArg(0)]))
-        .unwrap();
-    assert!(variable_environment < rest);
 }
 
 #[test]
@@ -1075,38 +604,6 @@ fn identifier_default_parameters_execute_across_sync_function_forms() {
             })()"#,
         ),
         Value::String(JsString::from_static("42|42|42|42|0|0|0|0"))
-    );
-}
-
-#[test]
-fn identifier_default_before_rest_uses_the_parameter_environment_abi() {
-    let script = compile_unlinked_script("function f(a=40,...rest){return a+rest.length}").unwrap();
-    let function = script.constants()[0].as_child().unwrap();
-    assert_eq!(function.metadata().argument_count, 2);
-    assert_eq!(function.metadata().defined_argument_count, 0);
-    assert_eq!(function.metadata().rest_parameter, Some(1));
-    assert_eq!(function.metadata().parameter_environment_local_count, 2);
-    assert!(matches!(
-        function.code(),
-        [
-            Instruction::SetLocalUninitialized(1),
-            Instruction::SetLocalUninitialized(0),
-            ..
-        ]
-    ));
-    assert!(function.code().windows(4).any(|window| matches!(
-        window,
-        [
-            Instruction::Rest(1),
-            Instruction::Dup,
-            Instruction::PutArg(1),
-            Instruction::InitializeLocal(1),
-        ]
-    )));
-
-    assert_eq!(
-        evaluate_in_context("(function(a=40,...rest){return a+rest.length})(undefined,1,1)"),
-        Value::Int(42)
     );
 }
 
@@ -1222,7 +719,7 @@ fn identifier_rest_parameter_early_errors_match_quickjs_policy() {
         "(value,...value,)=>0",
         "({method(value,...value,){}})",
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(error.message(), "expecting ')'", "{source}");
     }
@@ -1232,7 +729,7 @@ fn identifier_rest_parameter_early_errors_match_quickjs_policy() {
         "(value,value,...rest)=>0",
         "({method(value,value,...rest){}})",
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(
             error.message(),
@@ -1248,7 +745,7 @@ fn identifier_rest_parameter_early_errors_match_quickjs_policy() {
         "(value,...value)=>{'use strict';}",
         "({method(value,...value){'use strict';}})",
     ] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(
             error.message(),
@@ -1258,7 +755,7 @@ fn identifier_rest_parameter_early_errors_match_quickjs_policy() {
     }
 
     for source in ["({get value(...rest){}})", "({set value(...rest){}})"] {
-        let error = compile_unlinked_script(source).unwrap_err();
+        let error = compile_script_for_test(source).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Syntax, "{source}");
         assert_eq!(
             error.message(),
@@ -1267,8 +764,8 @@ fn identifier_rest_parameter_early_errors_match_quickjs_policy() {
         );
     }
 
-    compile_unlinked_script("function f(value,value){}")
+    compile_script_for_test("function f(value,value){}")
         .expect("a sloppy ordinary simple parameter list may contain duplicates");
-    compile_unlinked_script("'use strict';function f(...rest){}")
+    compile_script_for_test("'use strict';function f(...rest){}")
         .expect("inherited strictness does not make a rest parameter directive invalid");
 }

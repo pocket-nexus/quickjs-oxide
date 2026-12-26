@@ -1,6 +1,17 @@
 use crate::engine::api::error::Error;
 use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::Instruction;
+use crate::engine::compiler::hir::CmpOp;
+use crate::engine::compiler::hir::HirConstant;
+use crate::engine::compiler::hir::HirOp;
+use crate::engine::compiler::hir::HirRegionKind;
+use crate::engine::compiler::hir::HirTerminator;
+use crate::engine::compiler::hir::IdentAccess;
+use crate::engine::compiler::hir::IterVar;
+use crate::engine::compiler::hir::PrivateAccess;
+use crate::engine::compiler::hir::SuperPutOp;
+use crate::engine::compiler::hir::UnaryOp;
+use crate::engine::compiler::hir::VReg;
+use crate::engine::compiler::hir::VRegRange;
 use crate::engine::compiler::lexer::Identifier;
 use crate::engine::compiler::lexer::Keyword;
 use crate::engine::compiler::lexer::LexicalGoal;
@@ -10,10 +21,6 @@ use crate::engine::compiler::lexer::Span;
 use crate::engine::compiler::lexer::TemplatePartKind;
 use crate::engine::compiler::lexer::Token;
 use crate::engine::compiler::lexer::TokenKind;
-use crate::engine::compiler::model::ir::IdentifierAccess;
-use crate::engine::compiler::model::ir::IdentifierReferenceAccess;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::PrivateFieldAccess;
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::ForAssignmentDeclaration;
 use crate::engine::compiler::parser::context::ForAssignmentTargetInfo;
@@ -51,6 +58,7 @@ enum ObjectBindingPropertyKey<'source> {
         shorthand: Option<Identifier<'source>>,
     },
     Computed {
+        key: VReg,
         span: Span,
     },
 }
@@ -283,25 +291,14 @@ impl<'source, I: Iterator<Item = Result<Token<'source>, ()>>> FormalParameterBou
     }
 }
 
-/// Prepared DestructuringAssignmentTarget.  The operands represented here
-/// stay above the active iterator record until its next value has been
-/// produced; the final write deliberately uses QuickJS's NOKEEP shape.
+/// Prepared DestructuringAssignmentTarget. All evaluated sub-expressions are
+/// held directly in single-assignment [`VReg`]s.
 enum DestructuringAssignmentReference {
     Identifier(IdentifierReference),
     Member(MemberReference),
 }
 
 impl DestructuringAssignmentReference {
-    fn depth(&self) -> u8 {
-        match self {
-            Self::Identifier(reference) => u8::from(reference.object_environment),
-            Self::Member(MemberReference::Field { .. }) => 1,
-            Self::Member(MemberReference::Computed { .. }) => 2,
-            Self::Member(MemberReference::Super { .. }) => 3,
-            Self::Member(MemberReference::Private { .. }) => 1,
-        }
-    }
-
     fn inferred_name(&self) -> Option<NameId> {
         match self {
             Self::Identifier(reference) => Some(reference.name),
@@ -314,8 +311,8 @@ impl DestructuringAssignmentReference {
             Self::Identifier(reference) => source_offset(reference.span),
             Self::Member(
                 MemberReference::Field { site, .. }
-                | MemberReference::Computed { site }
-                | MemberReference::Super { site }
+                | MemberReference::Computed { site, .. }
+                | MemberReference::Super { site, .. }
                 | MemberReference::Private { site, .. },
             ) => Ok(*site),
         }
@@ -324,9 +321,9 @@ impl DestructuringAssignmentReference {
 
 impl<'source> Parser<'source> {
     /// Lower a direct AssignmentPattern while preserving the complete
-    /// right-hand-side value as the AssignmentExpression result.  Parsing is
-    /// control-inverted: the pattern fragment is emitted first, then the RHS
-    /// is parsed in source order and duplicated before jumping back into it.
+    /// right-hand-side value as the AssignmentExpression result. Parsing is
+    /// control-inverted: the pattern block is emitted first, then the RHS
+    /// block is parsed in source order and passes its `VReg` into the pattern.
     pub(super) fn parse_array_assignment_expression(&mut self) -> Result<(), Error> {
         self.parse_assignment_pattern_expression(BindingPatternKind::Array)
     }
@@ -339,65 +336,55 @@ impl<'source> Parser<'source> {
         &mut self,
         pattern: BindingPatternKind,
     ) -> Result<(), Error> {
-        let entry_depth = self.current_ir().context.stack_depth;
-        let initializer_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-        let assignment_target = self.current_ir().ops.len();
+        let init_bb = self.alloc_block();
+        let assign_bb = self.alloc_block();
+        let rhs_param = self.current_ir_mut().hir.add_block_param(assign_bb);
+        let done_bb = self.alloc_block();
 
-        // The backward edge carries the retained expression result below the
-        // separate value consumed by the destructuring pattern.
-        self.current_ir_mut().context.stack_depth = entry_depth
-            .checked_add(2)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-        self.parse_assignment_pattern(pattern)?;
-        self.require_stack_depth(entry_depth + 1, "assignment pattern")?;
-        let done_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+        self.seal_with_goto(init_bb, &[]);
 
-        let initializer_target = self.current_ir().ops.len();
-        self.patch_jump(initializer_jump, initializer_target)?;
-        self.current_ir_mut().context.stack_depth = entry_depth;
+        self.switch_to_block(assign_bb);
+        self.parse_assignment_pattern(pattern, rhs_param)?;
+        self.seal_with_goto(done_bb, &[]);
+
+        self.switch_to_block(init_bb);
         self.expect_punctuator(Punctuator::Equal)?;
         // QuickJS restores PF_IN_ACCEPTED for a destructuring RHS even when
         // the enclosing expression is an ExpressionNoIn.
         self.parse_assignment_allow_in()?;
+        let rhs = self.pop_val()?;
         self.anonymous_function_definition = None;
-        self.emit_instruction(Instruction::Dup)?;
-        self.require_stack_depth(entry_depth + 2, "assignment pattern initializer")?;
-        self.emit_instruction(Instruction::Goto(
-            u32::try_from(assignment_target)
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?,
-        ))?;
+        self.seal_with_goto(assign_bb, &[rhs]);
 
-        let done_target = self.current_ir().ops.len();
-        self.patch_jump(done_jump, done_target)?;
-        self.current_ir_mut().context.stack_depth = entry_depth + 1;
-        self.current_ir_mut().context.last_member_reference = None;
-        self.current_ir_mut().context.last_identifier_reference = None;
-        self.current_ir_mut().context.last_optional_chain = None;
+        self.switch_to_block(done_bb);
+        self.push_val(rhs_param);
+        self.clear_tail_refs();
         Ok(())
     }
 
-    /// Consume the value delivered by a synchronous for-in/of edge.  Unlike
-    /// the direct expression path there is no retained RHS copy beneath the
-    /// surrounding enumeration record.
+    /// Consume the value delivered by a synchronous for-in/of edge.
     pub(super) fn parse_for_array_assignment_pattern(
         &mut self,
         _iteration_kind: ForIterationKind,
     ) -> Result<ForAssignmentTargetInfo, Error> {
-        self.parse_for_assignment_pattern(BindingPatternKind::Array)
+        let val = self.pop_val()?;
+        self.parse_for_assignment_pattern(BindingPatternKind::Array, val)
     }
 
     pub(super) fn parse_for_object_assignment_pattern(
         &mut self,
         _iteration_kind: ForIterationKind,
     ) -> Result<ForAssignmentTargetInfo, Error> {
-        self.parse_for_assignment_pattern(BindingPatternKind::Object)
+        let val = self.pop_val()?;
+        self.parse_for_assignment_pattern(BindingPatternKind::Object, val)
     }
 
     fn parse_for_assignment_pattern(
         &mut self,
         pattern: BindingPatternKind,
+        val: VReg,
     ) -> Result<ForAssignmentTargetInfo, Error> {
-        self.parse_assignment_pattern(pattern)?;
+        self.parse_assignment_pattern(pattern, val)?;
         Ok(ForAssignmentTargetInfo {
             declaration: ForAssignmentDeclaration::Assignment,
             var_initializer: None,
@@ -406,11 +393,7 @@ impl<'source> Parser<'source> {
     }
 
     /// Parse a BindingPattern whose initializer appears after the pattern in
-    /// source order. QuickJS's `js_parse_destructuring_element`
-    /// emits the assignment fragment first, jumps forward to compile/evaluate
-    /// the initializer, then jumps back with its value. Keep the same control
-    /// inversion so binding registration remains a single parser pass without
-    /// evaluating iterator machinery before the right-hand side.
+    /// source order.
     pub(super) fn parse_array_binding_declaration(
         &mut self,
         declaration: ForAssignmentDeclaration,
@@ -429,11 +412,7 @@ impl<'source> Parser<'source> {
 
     /// Consume the exception value delivered at a Catch target and initialize
     /// every BoundName as a mutable lexical in the statically selected catch
-    /// scope. The exceptional edge deliberately skips that scope's EnterScope
-    /// instruction, matching the pinned QuickJS catch-entry layout.
-    /// QuickJS deliberately uses TOK_LET here rather than TOK_CATCH: only a
-    /// simple `catch (identifier)` receives the Annex-B var-redeclaration
-    /// exception represented by `IrBinding::is_catch_parameter`.
+    /// scope.
     pub(super) fn parse_catch_array_binding_pattern(&mut self) -> Result<(), Error> {
         self.parse_catch_binding_pattern(BindingPatternKind::Array)
     }
@@ -443,21 +422,15 @@ impl<'source> Parser<'source> {
     }
 
     fn parse_catch_binding_pattern(&mut self, pattern: BindingPatternKind) -> Result<(), Error> {
-        let entry_depth = self.current_ir().context.stack_depth;
-        let expected_depth = entry_depth
-            .checked_sub(1)
-            .ok_or_else(|| Error::internal("catch binding pattern has no exception value"))?;
-        // QuickJS invokes the common destructuring-element parser with
-        // hasval=true and allow_initializer=true for a CatchParameter, so the
-        // complete pattern itself may carry a default initializer.
+        let exc = self.pop_val()?;
         self.parse_nested_binding_element(
             ForAssignmentDeclaration::Lexical,
             false,
             BindingSite::Catch,
             false,
             pattern,
-        )?;
-        self.require_stack_depth(expected_depth, "catch binding pattern")
+            exc,
+        )
     }
 
     fn parse_binding_declaration(
@@ -479,28 +452,24 @@ impl<'source> Parser<'source> {
         if !self.binding_initializer_ahead(pattern) {
             return Err(Error::syntax("variable name expected", pattern_span));
         }
-        let entry_depth = self.current_ir().context.stack_depth;
-        let initializer_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-        let assignment_target = self.current_ir().ops.len();
+        let init_bb = self.alloc_block();
+        let assign_bb = self.alloc_block();
+        let rhs_param = self.current_ir_mut().hir.add_block_param(assign_bb);
+        let done_bb = self.alloc_block();
 
-        // The backward edge from the initializer carries exactly its value.
-        self.current_ir_mut().context.stack_depth = entry_depth
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-        match pattern {
-            BindingPatternKind::Array => {
-                self.parse_array_binding_pattern(declaration, is_const, BindingSite::Declaration)?;
-            }
-            BindingPatternKind::Object => {
-                self.parse_object_binding_pattern(declaration, is_const, BindingSite::Declaration)?;
-            }
-        }
-        self.require_stack_depth(entry_depth, "binding pattern assignment")?;
-        let done_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
+        self.seal_with_goto(init_bb, &[]);
 
-        let initializer_target = self.current_ir().ops.len();
-        self.patch_jump(initializer_jump, initializer_target)?;
-        self.current_ir_mut().context.stack_depth = entry_depth;
+        self.switch_to_block(assign_bb);
+        self.parse_binding_pattern(
+            pattern,
+            declaration,
+            is_const,
+            BindingSite::Declaration,
+            rhs_param,
+        )?;
+        self.seal_with_goto(done_bb, &[]);
+
+        self.switch_to_block(init_bb);
         if !self.consume_punctuator(Punctuator::Equal)? {
             if let TokenKind::Punctuator(punctuator) = self.current().kind {
                 return Err(self.syntax_here(format!(
@@ -514,18 +483,13 @@ impl<'source> Parser<'source> {
         // the whole-pattern initializer, including inside a classic-for NoIn
         // head. Ordinary identifier declarators continue to use NoIn.
         self.parse_assignment_allow_in()?;
+        let rhs = self.pop_val()?;
         // NamedEvaluation applies to a default initializer at an individual
         // binding leaf, not to the iterable which feeds the whole pattern.
         self.anonymous_function_definition = None;
-        self.require_stack_depth(entry_depth + 1, "binding pattern initializer")?;
-        self.emit_instruction(Instruction::Goto(
-            u32::try_from(assignment_target)
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?,
-        ))?;
+        self.seal_with_goto(assign_bb, &[rhs]);
 
-        let done_target = self.current_ir().ops.len();
-        self.patch_jump(done_jump, done_target)?;
-        self.current_ir_mut().context.stack_depth = entry_depth;
+        self.switch_to_block(done_bb);
         Ok(())
     }
 
@@ -601,15 +565,6 @@ impl<'source> Parser<'source> {
     fn object_binding_has_rest(&self) -> bool {
         self.binding_pattern_scan(Punctuator::LeftBrace)
             .is_some_and(|scan| scan.has_object_rest)
-    }
-
-    /// QuickJS pre-scans the complete parenthesized FormalParameters before
-    /// parsing the first binding. Any standalone `=` token at any delimiter
-    /// depth selects the independent parentless argument scope.
-    #[cfg(test)]
-    pub(super) fn parenthesized_parameter_has_assignment(&self) -> Option<bool> {
-        self.parenthesized_parameter_scan()
-            .map(|scan| scan.has_assignment)
     }
 
     pub(super) fn parenthesized_parameter_scan(&self) -> Option<ParenthesizedParameterScan> {
@@ -989,18 +944,14 @@ impl<'source> Parser<'source> {
                 "binding pattern received a non-declaration target",
             ));
         }
-        match pattern {
-            BindingPatternKind::Array => self.parse_array_binding_pattern(
-                declaration,
-                is_const,
-                BindingSite::Iteration(iteration_kind),
-            )?,
-            BindingPatternKind::Object => self.parse_object_binding_pattern(
-                declaration,
-                is_const,
-                BindingSite::Iteration(iteration_kind),
-            )?,
-        }
+        let val = self.pop_val()?;
+        self.parse_binding_pattern(
+            pattern,
+            declaration,
+            is_const,
+            BindingSite::Iteration(iteration_kind),
+            val,
+        )?;
         Ok(ForAssignmentTargetInfo {
             declaration,
             var_initializer: None,
@@ -1041,8 +992,8 @@ impl<'source> Parser<'source> {
         start: u16,
         pattern: BindingPatternKind,
     ) -> Result<bool, Error> {
-        self.emit_instruction(Instruction::Rest(start))?;
-        self.parse_parameter_binding_pattern_value(pattern)
+        let (_, val) = self.emit_val_op_at(HirOp::Rest(start), None);
+        self.parse_parameter_binding_pattern_value(val, pattern)
     }
 
     fn parse_parameter_binding_pattern(
@@ -1050,12 +1001,13 @@ impl<'source> Parser<'source> {
         argument: u16,
         pattern: BindingPatternKind,
     ) -> Result<bool, Error> {
-        self.emit_instruction(Instruction::GetArg(argument))?;
-        self.parse_parameter_binding_pattern_value(pattern)
+        let (_, val) = self.emit_val_op_at(HirOp::GetArg(argument), None);
+        self.parse_parameter_binding_pattern_value(val, pattern)
     }
 
     fn parse_parameter_binding_pattern_value(
         &mut self,
+        val: VReg,
         pattern: BindingPatternKind,
     ) -> Result<bool, Error> {
         let opening = match pattern {
@@ -1071,61 +1023,144 @@ impl<'source> Parser<'source> {
                 ForAssignmentDeclaration::Var,
                 false,
                 BindingSite::Parameter,
+                val,
             )?;
             return Ok(false);
         }
 
-        let value_depth = self.current_ir().context.stack_depth;
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::Undefined)?;
-        self.emit_instruction(Instruction::StrictEq)?;
-        let use_initializer = self.emit_instruction(Instruction::IfTrue(u32::MAX))?;
-        let assignment_target = self.current_ir().ops.len();
+        let assign_bb = self.alloc_block();
+        let elem_val = self.current_ir_mut().hir.add_block_param(assign_bb);
+        let init_bb = self.alloc_block();
+        let done_bb = self.alloc_block();
 
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+        let (_, is_undef) = self.emit_val_op_at(
+            HirOp::Compare {
+                op: CmpOp::StrictEq,
+                lhs: val,
+                rhs: undef,
+            },
+            None,
+        );
+        let else_args = self.current_ir_mut().hir.push_args(&[val]);
+        self.terminate(
+            HirTerminator::Branch {
+                cond: is_undef,
+                then_block: init_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: assign_bb,
+                else_args,
+            },
+            None,
+        );
+
+        self.switch_to_block(assign_bb);
         self.parse_binding_pattern(
             pattern,
             ForAssignmentDeclaration::Var,
             false,
             BindingSite::Parameter,
+            elem_val,
         )?;
-        self.require_stack_depth(value_depth - 1, "parameter BindingPattern assignment")?;
         self.expect_punctuator(Punctuator::Equal)?;
+        self.seal_with_goto(done_bb, &[]);
 
-        let done_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-        let initializer_target = self.current_ir().ops.len();
-        self.patch_jump(use_initializer, initializer_target)?;
-        self.current_ir_mut().context.stack_depth = value_depth;
-        self.emit_instruction(Instruction::Drop)?;
+        self.switch_to_block(init_bb);
         self.parse_assignment_allow_in()?;
+        let def_val = self.pop_val()?;
         self.anonymous_function_definition = None;
-        self.require_stack_depth(value_depth, "parameter BindingPattern initializer")?;
-        self.emit_instruction(Instruction::Goto(
-            u32::try_from(assignment_target)
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?,
-        ))?;
+        self.seal_with_goto(assign_bb, &[def_val]);
 
-        let done_target = self.current_ir().ops.len();
-        self.patch_jump(done_jump, done_target)?;
-        self.current_ir_mut().context.stack_depth = value_depth - 1;
+        self.switch_to_block(done_bb);
         Ok(true)
     }
 
-    fn parse_assignment_pattern(&mut self, pattern: BindingPatternKind) -> Result<(), Error> {
+    fn emit_default_value(
+        &mut self,
+        val: VReg,
+        inferred_name: Option<NameId>,
+    ) -> Result<VReg, Error> {
+        if !self.consume_punctuator(Punctuator::Equal)? {
+            return Ok(val);
+        }
+        let def_bb = self.alloc_block();
+        let join_bb = self.alloc_block();
+        let join_val = self.current_ir_mut().hir.add_block_param(join_bb);
+
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+        let (_, is_undef) = self.emit_val_op_at(
+            HirOp::Compare {
+                op: CmpOp::StrictEq,
+                lhs: val,
+                rhs: undef,
+            },
+            None,
+        );
+        let else_args = self.current_ir_mut().hir.push_args(&[val]);
+        self.terminate(
+            HirTerminator::Branch {
+                cond: is_undef,
+                then_block: def_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: join_bb,
+                else_args,
+            },
+            None,
+        );
+
+        self.switch_to_block(def_bb);
+        // QuickJS parses an individual destructuring default with
+        // PF_IN_ACCEPTED even when the enclosing classic-for initializer uses
+        // the NoIn grammar.
+        self.parse_assignment_allow_in()?;
+        let def_val = self.pop_val()?;
+        let anonymous_default = self.take_anonymous_function_definition();
+        if let (Some(definition), Some(name)) = (anonymous_default, inferred_name) {
+            let js_name = JsString::try_from_utf8(self.names.name(name))?;
+            let name_constant =
+                self.add_constant(HirConstant::Primitive(Value::String(js_name)))?;
+            self.emit_anonymous_set_name_fixed(definition, def_val, name_constant)?;
+        }
+        self.seal_with_goto(join_bb, &[def_val]);
+
+        self.switch_to_block(join_bb);
+        Ok(join_val)
+    }
+
+    fn parse_assignment_pattern(
+        &mut self,
+        pattern: BindingPatternKind,
+        val: VReg,
+    ) -> Result<(), Error> {
         match pattern {
-            BindingPatternKind::Array => self.parse_array_assignment_pattern(),
-            BindingPatternKind::Object => self.parse_object_assignment_pattern(),
+            BindingPatternKind::Array => self.parse_array_assignment_pattern(val),
+            BindingPatternKind::Object => self.parse_object_assignment_pattern(val),
         }
     }
 
     /// Consume one already-evaluated value with an ArrayAssignmentPattern.
-    /// Each leaf prepares its complete lvalue before IteratorStep; therefore
-    /// getters, computed-key expressions, and authored `with` selection have
-    /// the same ordering as pinned QuickJS.  The prepared operand count is
-    /// passed to ForOfNext instead of being encoded through synthetic locals.
-    fn parse_array_assignment_pattern(&mut self) -> Result<(), Error> {
+    /// Each leaf prepares its complete lvalue before IteratorStep.
+    fn parse_array_assignment_pattern(&mut self, iterable: VReg) -> Result<(), Error> {
         self.expect_punctuator(Punctuator::LeftBracket)?;
-        self.emit_instruction(Instruction::ForOfStart)?;
-        self.push_destructuring_iterator_control()?;
+        let outer_region = self.current_region();
+        let iter = self.acquire_iter_var()?;
+        let iter_region = self.current_ir_mut().hir.push_region(
+            outer_region,
+            HirRegionKind::Iterator { iter },
+            None,
+        );
+        self.emit_void_at(
+            HirOp::IterStart {
+                iter,
+                iterable,
+                generic: false,
+            },
+            None,
+        );
+        let iter_bb = self.alloc_block_in(iter_region);
+        self.seal_with_goto(iter_bb, &[]);
+        self.switch_to_block(iter_bb);
+        self.push_destructuring_iterator_control(outer_region, iter);
 
         while !self.is_punctuator(Punctuator::RightBracket) {
             let is_rest = self.consume_punctuator(Punctuator::Ellipsis)?;
@@ -1163,27 +1198,20 @@ impl<'source> Parser<'source> {
                         element_span,
                     ));
                 }
-                if is_rest {
-                    // The outer rest drain runs before the nested pattern is
-                    // entered, so QuickJS retains the preceding outer marker.
-                    self.emit_array_rest(0, None)?;
+                let elem = if is_rest {
+                    self.emit_array_rest(iter, None)?
                 } else {
-                    // The parent step runs before recursion and therefore
-                    // retains the preceding outer marker.
-                    self.emit_instruction(Instruction::ForOfNext(0))?;
-                    self.emit_instruction(Instruction::Drop)?;
-                }
-                self.parse_nested_assignment_element(pattern, is_rest)?;
+                    let done_dst = self.current_ir_mut().hir.fresh_vreg();
+                    self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, None)
+                        .1
+                };
+                self.parse_nested_assignment_element(pattern, is_rest, elem)?;
             } else if !is_rest && self.consume_punctuator(Punctuator::Comma)? {
-                // QuickJS leaves an elision unmarked: a leading hole inherits
-                // the pattern opener, while a later hole retains the most
-                // recent target/default site.
-                self.emit_instruction(Instruction::ForOfNext(0))?;
-                self.emit_instruction(Instruction::Drop)?;
-                self.emit_instruction(Instruction::Drop)?;
+                let done_dst = self.current_ir_mut().hir.fresh_vreg();
+                let _ = self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, None);
                 continue;
             } else {
-                self.parse_array_assignment_leaf(is_rest)?;
+                self.parse_array_assignment_leaf(iter, is_rest)?;
             }
 
             if self.is_punctuator(Punctuator::RightBracket) {
@@ -1196,49 +1224,35 @@ impl<'source> Parser<'source> {
         }
 
         self.expect_punctuator(Punctuator::RightBracket)?;
-        self.emit_instruction(Instruction::IteratorClose)?;
+        let close_bb = self.alloc_block_in(outer_region);
+        self.seal_with_goto(close_bb, &[]);
+        self.switch_to_block(close_bb);
+        self.emit_void_at(HirOp::IterClose(iter), None);
         self.pop_destructuring_iterator_control()?;
+        self.release_iter_var(iter);
         self.anonymous_function_definition = None;
         Ok(())
     }
 
-    fn parse_array_assignment_leaf(&mut self, is_rest: bool) -> Result<(), Error> {
+    fn parse_array_assignment_leaf(&mut self, iter: IterVar, is_rest: bool) -> Result<(), Error> {
         let target = self.parse_destructuring_assignment_reference()?;
-        let reference_depth = target.depth();
         let inferred_name = target.inferred_name();
         let target_site = target.site()?;
 
-        if is_rest {
-            self.emit_array_assignment_rest(reference_depth, target_site)?;
+        let val = if is_rest {
+            self.emit_array_rest(iter, Some(target_site))?
         } else {
-            self.emit_instruction_at(Instruction::ForOfNext(reference_depth), target_site)?;
-            self.emit_instruction(Instruction::Drop)?;
-            if self.consume_punctuator(Punctuator::Equal)? {
-                self.emit_instruction(Instruction::Dup)?;
-                self.emit_instruction(Instruction::Undefined)?;
-                self.emit_instruction(Instruction::StrictEq)?;
-                let has_value = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-                self.emit_instruction(Instruction::Drop)?;
-                self.parse_assignment_allow_in()?;
-                let anonymous_default = self.take_anonymous_function_definition();
-                if let (Some(definition), Some(name)) = (anonymous_default, inferred_name) {
-                    let js_name = JsString::try_from_utf8(self.names.name(name))?;
-                    let name_constant =
-                        self.add_constant(IrConstant::Primitive(Value::String(js_name)))?;
-                    self.emit_anonymous_set_name(definition, Instruction::SetName(name_constant))?;
-                }
-                let has_value_target = self.current_ir().ops.len();
-                self.patch_jump(has_value, has_value_target)?;
-            }
-        }
+            let done_dst = self.current_ir_mut().hir.fresh_vreg();
+            let (_, elem) =
+                self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, Some(target_site));
+            self.emit_default_value(elem, inferred_name)?
+        };
 
-        self.emit_destructuring_assignment_put(target)
+        self.emit_destructuring_assignment_put(target, val)
     }
 
     /// Parse a syntactic LeftHandSideExpression and leave only its Reference
-    /// operands on the stack.  Computed property keys intentionally remain in
-    /// their raw form here: PutArrayEl/PutSuperValue performs ToPropertyKey
-    /// after IteratorStep has produced the replacement value.
+    /// operands as `VReg`s.
     fn parse_destructuring_assignment_reference(
         &mut self,
     ) -> Result<DestructuringAssignmentReference, Error> {
@@ -1256,53 +1270,76 @@ impl<'source> Parser<'source> {
         Err(self.syntax_here("invalid destructuring target"))
     }
 
-    /// QuickJS PUT_LVALUE_NOKEEP: consume both the prepared Reference and the
-    /// assigned value.  A direct destructuring expression obtains its result
-    /// from the independent RHS copy below the iterator, never from this put.
+    /// Consume both the prepared Reference and the assigned value.
     fn emit_destructuring_assignment_put(
         &mut self,
         target: DestructuringAssignmentReference,
+        val: VReg,
     ) -> Result<(), Error> {
         match target {
             DestructuringAssignmentReference::Identifier(target) => {
-                if target.object_environment {
-                    self.emit_identifier_reference_inherited(
-                        target.name,
-                        target.span,
-                        target.scope,
-                        IdentifierReferenceAccess::Set,
-                    )?;
-                    self.emit_instruction(Instruction::Drop)?;
+                self.emit_ident_write(
+                    target.name,
+                    target.span,
+                    target.scope,
+                    IdentAccess::Put,
+                    val,
+                    None,
+                )?;
+            }
+            DestructuringAssignmentReference::Member(MemberReference::Field { obj, key, site }) => {
+                self.emit_void_at(
+                    HirOp::PutField {
+                        obj,
+                        name: key,
+                        val,
+                    },
+                    Some(site),
+                );
+            }
+            DestructuringAssignmentReference::Member(MemberReference::Computed {
+                obj,
+                key,
+                site,
+            }) => {
+                self.emit_void_at(HirOp::PutElem { obj, key, val }, Some(site));
+            }
+            DestructuringAssignmentReference::Member(MemberReference::Super {
+                recv,
+                base,
+                key,
+                site,
+            }) => {
+                if self.is_summary() {
+                    self.emit_void_at(HirOp::PutSuperValue(0), Some(site));
                 } else {
-                    self.emit_identifier_inherited(
-                        target.name,
-                        target.span,
-                        target.scope,
-                        IdentifierAccess::Put,
+                    let idx = u32::try_from(self.current_ir().hir.cold.super_puts.len()).map_err(
+                        |_| Error::new(ErrorKind::JsInternal, "too many compiler operands"),
                     )?;
+                    self.current_ir_mut().hir.cold.super_puts.push(SuperPutOp {
+                        recv,
+                        base,
+                        key,
+                        val,
+                    });
+                    self.emit_void_at(HirOp::PutSuperValue(idx), Some(site));
                 }
             }
-            DestructuringAssignmentReference::Member(MemberReference::Field { key, site }) => {
-                self.emit_instruction_at(Instruction::PutField(key), site)?;
-            }
-            DestructuringAssignmentReference::Member(MemberReference::Computed { site }) => {
-                self.emit_instruction_at(Instruction::PutArrayEl, site)?;
-            }
-            DestructuringAssignmentReference::Member(MemberReference::Super { site }) => {
-                self.emit_instruction_at(Instruction::PutSuperValue, site)?;
-            }
             DestructuringAssignmentReference::Member(MemberReference::Private {
+                obj,
                 name,
                 span,
                 scope,
                 site,
             }) => {
-                self.emit_private_field_operation(
+                self.emit_unresolved_private(
                     name,
                     span,
                     scope,
-                    PrivateFieldAccess::Put,
-                    site,
+                    PrivateAccess::Put,
+                    obj,
+                    val,
+                    Some(site),
                 )?;
             }
         }
@@ -1311,86 +1348,96 @@ impl<'source> Parser<'source> {
     }
 
     /// A default following a nested pattern is parsed after that complete
-    /// pattern in source order but must execute before its inner ForOfStart.
-    /// Emit the recursive fragment first and use the same backward-edge shape
-    /// as QuickJS's `js_parse_destructuring_element`.
+    /// pattern in source order but must execute before its inner IterStart.
     fn parse_nested_assignment_element(
         &mut self,
         pattern: BindingPatternKind,
         is_rest: bool,
+        val: VReg,
     ) -> Result<(), Error> {
-        let value_depth = self.current_ir().context.stack_depth;
-        if value_depth == 0 {
-            return Err(Error::internal(
-                "nested assignment pattern has no value to consume",
-            ));
-        }
-
         if is_rest {
-            self.parse_assignment_pattern(pattern)?;
+            self.parse_assignment_pattern(pattern, val)?;
             if self.is_punctuator(Punctuator::Equal) {
                 return Err(self.syntax_here("rest element cannot have a default value"));
             }
             return Ok(());
         }
 
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::Undefined)?;
-        self.emit_instruction(Instruction::StrictEq)?;
-        let use_initializer = self.emit_instruction(Instruction::IfTrue(u32::MAX))?;
-        let assignment_target = self.current_ir().ops.len();
+        let entry_bb = self.current_block();
+        let assign_bb = self.alloc_block();
+        let elem_val = self.current_ir_mut().hir.add_block_param(assign_bb);
+        let init_bb = self.alloc_block();
+        let done_bb = self.alloc_block();
 
-        self.parse_assignment_pattern(pattern)?;
-        self.require_stack_depth(value_depth - 1, "nested assignment pattern")?;
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+        let (_, is_undef) = self.emit_val_op_at(
+            HirOp::Compare {
+                op: CmpOp::StrictEq,
+                lhs: val,
+                rhs: undef,
+            },
+            None,
+        );
+        let else_args = self.current_ir_mut().hir.push_args(&[val]);
+        self.terminate(
+            HirTerminator::Branch {
+                cond: is_undef,
+                then_block: init_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: assign_bb,
+                else_args,
+            },
+            None,
+        );
+
+        self.switch_to_block(assign_bb);
+        self.parse_assignment_pattern(pattern, elem_val)?;
+        self.seal_with_goto(done_bb, &[]);
 
         if self.consume_punctuator(Punctuator::Equal)? {
-            let done_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-            let initializer_target = self.current_ir().ops.len();
-            self.patch_jump(use_initializer, initializer_target)?;
-
-            self.current_ir_mut().context.stack_depth = value_depth;
-            self.emit_instruction(Instruction::Drop)?;
+            self.switch_to_block(init_bb);
             self.parse_assignment_allow_in()?;
+            let def_val = self.pop_val()?;
             self.anonymous_function_definition = None;
-            self.require_stack_depth(value_depth, "nested assignment pattern initializer")?;
-            self.emit_instruction(Instruction::Goto(
-                u32::try_from(assignment_target)
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?,
-            ))?;
-
-            let done_target = self.current_ir().ops.len();
-            self.patch_jump(done_jump, done_target)?;
-            self.current_ir_mut().context.stack_depth = value_depth - 1;
-        } else {
-            self.patch_jump(use_initializer, assignment_target)?;
+            self.seal_with_goto(assign_bb, &[def_val]);
+        } else if !self.is_summary() {
+            // No default: rewrite entry_bb directly to Goto(assign_bb, [val]).
+            let args = self.current_ir_mut().hir.push_args(&[val]);
+            self.current_ir_mut().hir.blocks[entry_bb.index()].term = HirTerminator::Goto {
+                target: assign_bb,
+                args,
+            };
         }
+
+        self.switch_to_block(done_bb);
         Ok(())
     }
 
     /// Consume one already-evaluated value with an ObjectAssignmentPattern.
-    /// Ordinary leaves prepare their complete target Reference before reading
-    /// the source property. Nested patterns deliberately do the opposite:
-    /// they read the outer property before recursively preparing inner
-    /// References, matching QuickJS's unified destructuring lowering.
-    fn parse_object_assignment_pattern(&mut self) -> Result<(), Error> {
+    fn parse_object_assignment_pattern(&mut self, val: VReg) -> Result<(), Error> {
         let pattern_span = self.current().span;
         let has_rest = self.object_binding_has_rest();
         self.expect_punctuator(Punctuator::LeftBrace)?;
-        self.emit_instruction_at(Instruction::ToObject, source_offset(pattern_span)?)?;
-        if has_rest {
-            // source exclusion -> exclusion source
-            self.emit_instruction(Instruction::Object)?;
-            self.emit_instruction(Instruction::Insert2)?;
-            self.emit_instruction(Instruction::Drop)?;
-        }
+        let (_, source) = self.emit_val_op_at(
+            HirOp::Unary {
+                op: UnaryOp::ToObject,
+                src: val,
+            },
+            Some(source_offset(pattern_span)?),
+        );
+        let excluded = if has_rest {
+            Some(self.emit_val_op_at(HirOp::NewObject(0), None).1)
+        } else {
+            None
+        };
 
         while !self.is_punctuator(Punctuator::RightBrace) {
             if self.is_punctuator(Punctuator::Ellipsis) {
-                self.parse_object_assignment_rest(has_rest)?;
+                self.parse_object_assignment_rest(source, excluded)?;
                 break;
             }
 
-            let property = self.parse_object_binding_property_name()?;
+            let mut property = self.parse_object_binding_property_name()?;
             let shorthand = matches!(
                 &property,
                 ObjectBindingPropertyKey::Fixed {
@@ -1399,23 +1446,21 @@ impl<'source> Parser<'source> {
                 }
             );
             if !shorthand {
-                // Keep the same malformed-pattern error priority as object
-                // binding lowering and pinned QuickJS.
                 self.advance()?;
             }
 
             let computed_key_is_canonical =
-                self.emit_object_binding_exclusion(&property, has_rest)?;
+                self.emit_object_binding_exclusion(&mut property, excluded)?;
             let nested_pattern = if shorthand {
                 None
             } else {
                 self.nested_binding_pattern_kind(Punctuator::RightBrace)
             };
             if let Some(pattern) = nested_pattern {
-                self.emit_nested_object_property_value(&property)?;
-                self.parse_nested_assignment_element(pattern, false)?;
+                let prop_val = self.emit_nested_object_property_value(source, &property)?;
+                self.parse_nested_assignment_element(pattern, false, prop_val)?;
             } else {
-                self.parse_object_assignment_leaf(property, computed_key_is_canonical)?;
+                self.parse_object_assignment_leaf(source, property, computed_key_is_canonical)?;
             }
 
             if self.is_punctuator(Punctuator::RightBrace) {
@@ -1425,79 +1470,73 @@ impl<'source> Parser<'source> {
         }
 
         self.expect_punctuator(Punctuator::RightBrace)?;
-        self.emit_instruction(Instruction::Drop)?;
-        if has_rest {
-            self.emit_instruction(Instruction::Drop)?;
-        }
         self.anonymous_function_definition = None;
         Ok(())
     }
 
     fn parse_object_assignment_leaf(
         &mut self,
+        source: VReg,
         property: ObjectBindingPropertyKey<'source>,
         computed_key_is_canonical: bool,
     ) -> Result<(), Error> {
-        let (fixed_key, property_span, shorthand) = match property {
+        let (fixed_key, computed_key, property_span, shorthand) = match property {
             ObjectBindingPropertyKey::Fixed {
                 key,
                 token,
                 shorthand,
             } => (
                 Some(key),
+                None,
                 token.span,
                 shorthand.map(|identifier| (token, identifier)),
             ),
-            ObjectBindingPropertyKey::Computed { span } => (None, span, None),
+            ObjectBindingPropertyKey::Computed { key, span } => (None, Some(key), span, None),
         };
 
-        if fixed_key.is_some() {
-            // retained source, source-to-read
-            self.emit_instruction(Instruction::Dup)?;
-        } else {
-            if !computed_key_is_canonical {
-                self.emit_instruction_at(Instruction::ToPropKey, source_offset(property_span)?)?;
+        let computed_key = if let Some(raw_key) = computed_key {
+            if computed_key_is_canonical {
+                Some(raw_key)
+            } else {
+                let (_, key) = self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::ToPropKey,
+                        src: raw_key,
+                    },
+                    Some(source_offset(property_span)?),
+                );
+                Some(key)
             }
-            // retained source, source-to-read, canonical key
-            self.emit_instruction(Instruction::Dup1)?;
-        }
+        } else {
+            None
+        };
 
         let target = if let Some((token, identifier)) = shorthand {
             self.prepare_shorthand_assignment_reference(token, identifier)?
         } else {
             self.parse_destructuring_assignment_reference()?
         };
-        let reference_depth = target.depth();
         let inferred_name = target.inferred_name();
         let target_site = target.site()?;
-        self.emit_object_assignment_read_reorder(fixed_key.is_none(), reference_depth)?;
 
-        if let Some(key) = fixed_key {
-            let key = self.add_constant(IrConstant::Primitive(Value::String(key)))?;
-            self.emit_instruction_at(Instruction::GetField(key), target_site)?;
+        let prop_val = if let Some(key) = fixed_key {
+            let key = self.add_constant(HirConstant::Primitive(Value::String(key)))?;
+            self.emit_val_op_at(
+                HirOp::GetField {
+                    obj: source,
+                    name: key,
+                },
+                Some(target_site),
+            )
+            .1
         } else {
-            self.emit_instruction_at(Instruction::GetArrayEl, target_site)?;
-        }
+            let key = computed_key.expect("computed property has key");
+            self.emit_val_op_at(HirOp::GetElem { obj: source, key }, Some(target_site))
+                .1
+        };
 
-        if self.consume_punctuator(Punctuator::Equal)? {
-            self.emit_instruction(Instruction::Dup)?;
-            self.emit_instruction(Instruction::Undefined)?;
-            self.emit_instruction(Instruction::StrictEq)?;
-            let has_value = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-            self.emit_instruction(Instruction::Drop)?;
-            self.parse_assignment_allow_in()?;
-            let anonymous_default = self.take_anonymous_function_definition();
-            if let (Some(definition), Some(name)) = (anonymous_default, inferred_name) {
-                let name_constant = self.add_constant(IrConstant::Primitive(Value::String(
-                    JsString::try_from_utf8(self.names.name(name))?,
-                )))?;
-                self.emit_anonymous_set_name(definition, Instruction::SetName(name_constant))?;
-            }
-            let has_value_target = self.current_ir().ops.len();
-            self.patch_jump(has_value, has_value_target)?;
-        }
-
-        self.emit_destructuring_assignment_put(target)
+        let val = self.emit_default_value(prop_val, inferred_name)?;
+        self.emit_destructuring_assignment_put(target, val)
     }
 
     fn prepare_shorthand_assignment_reference(
@@ -1521,110 +1560,69 @@ impl<'source> Parser<'source> {
         }
 
         let scope = self.current_ir().context.current_scope;
-        let object_environment =
-            self.parser_scope_has_authored_with(self.current_function, scope)?;
         let reference = IdentifierReference {
             name: self.intern_identifier(&identifier),
             span: token.span,
             scope,
-            object_environment,
         };
-        if object_environment {
-            self.emit_identifier_reference_inherited(
-                reference.name,
-                reference.span,
-                reference.scope,
-                IdentifierReferenceAccess::Prepare,
-            )?;
-        }
         Ok(DestructuringAssignmentReference::Identifier(reference))
     }
 
-    /// Move the retained source[/key] above a prepared Reference so the
-    /// non-keeping property read leaves `reference..., value`. All sequences
-    /// keep the same peak stack depth; no extra VM opcode is needed.
-    fn emit_object_assignment_read_reorder(
+    fn parse_object_assignment_rest(
         &mut self,
-        computed: bool,
-        reference_depth: u8,
+        source: VReg,
+        excluded: Option<VReg>,
     ) -> Result<(), Error> {
-        match (computed, reference_depth) {
-            (_, 0) => {}
-            (false, 1) => {
-                self.emit_instruction(Instruction::Insert2)?;
-                self.emit_instruction(Instruction::Drop)?;
-            }
-            (false, 2) => {
-                self.emit_instruction(Instruction::Perm3)?;
-                self.emit_instruction(Instruction::Insert2)?;
-                self.emit_instruction(Instruction::Drop)?;
-            }
-            (false, 3) => {
-                self.emit_instruction(Instruction::Rot4Left)?;
-            }
-            (true, 1) => {
-                self.emit_instruction(Instruction::Insert2)?;
-                self.emit_instruction(Instruction::Drop)?;
-                self.emit_instruction(Instruction::Perm3)?;
-            }
-            (true, 2) => {
-                self.emit_instruction(Instruction::Rot4Left)?;
-                self.emit_instruction(Instruction::Rot4Left)?;
-            }
-            (true, 3) => {
-                self.emit_instruction(Instruction::Rot4Left)?;
-                self.emit_instruction(Instruction::Perm5)?;
-                self.emit_instruction(Instruction::Perm5)?;
-                self.emit_instruction(Instruction::Perm5)?;
-            }
-            _ => return Err(Error::internal("unsupported destructuring Reference depth")),
-        }
-        Ok(())
-    }
-
-    fn parse_object_assignment_rest(&mut self, has_rest: bool) -> Result<(), Error> {
         self.advance()?;
         let target = self.parse_destructuring_assignment_reference()?;
         if !self.is_punctuator(Punctuator::RightBrace) {
             return Err(self.syntax_here("assignment rest property must be last"));
         }
-        if !has_rest {
-            return Err(Error::internal(
-                "object rest assignment was absent from its pattern skip-scan",
-            ));
-        }
+        let excluded = excluded.ok_or_else(|| {
+            Error::internal("object rest assignment was absent from its pattern skip-scan")
+        })?;
 
-        let reference_depth = target.depth();
         let target_site = target.site()?;
-        self.emit_instruction(Instruction::Object)?;
-        self.emit_instruction_at(
-            Instruction::CopyDataPropertiesExcluded {
-                target_depth: 0,
-                source_depth: reference_depth
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?,
-                excluded_depth: reference_depth
-                    .checked_add(2)
-                    .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?,
+        let (_, rest_obj) = self.emit_val_op_at(HirOp::NewObject(0), None);
+        self.emit_void_at(
+            HirOp::CopyDataExcluded {
+                dst: rest_obj,
+                src: source,
+                excluded,
             },
-            target_site,
-        )?;
-        self.emit_destructuring_assignment_put(target)
+            Some(target_site),
+        );
+        self.emit_destructuring_assignment_put(target, rest_obj)
     }
 
     /// Consume one already-evaluated value and initialize an ArrayBindingPattern.
-    /// Every nested array opens its own `ForOfStart` region, so abrupt inner
-    /// iteration unwinds the inner iterator before the outer one while normal
-    /// completion closes exactly the innermost record.
     fn parse_array_binding_pattern(
         &mut self,
         declaration: ForAssignmentDeclaration,
         is_const: bool,
         site: BindingSite,
+        iterable: VReg,
     ) -> Result<(), Error> {
         self.expect_punctuator(Punctuator::LeftBracket)?;
-        self.emit_instruction(Instruction::ForOfStart)?;
-        self.push_destructuring_iterator_control()?;
+        let outer_region = self.current_region();
+        let iter = self.acquire_iter_var()?;
+        let iter_region = self.current_ir_mut().hir.push_region(
+            outer_region,
+            HirRegionKind::Iterator { iter },
+            None,
+        );
+        self.emit_void_at(
+            HirOp::IterStart {
+                iter,
+                iterable,
+                generic: false,
+            },
+            None,
+        );
+        let iter_bb = self.alloc_block_in(iter_region);
+        self.seal_with_goto(iter_bb, &[]);
+        self.switch_to_block(iter_bb);
+        self.push_destructuring_iterator_control(outer_region, iter);
 
         while !self.is_punctuator(Punctuator::RightBracket) {
             let is_rest = self.consume_punctuator(Punctuator::Ellipsis)?;
@@ -1652,13 +1650,21 @@ impl<'source> Parser<'source> {
                         object_binding_span,
                     ));
                 }
-                if is_rest {
-                    self.emit_array_binding_rest(0)?;
+                let elem = if is_rest {
+                    self.emit_array_rest(iter, None)?
                 } else {
-                    self.emit_instruction(Instruction::ForOfNext(0))?;
-                    self.emit_instruction(Instruction::Drop)?;
-                }
-                self.parse_nested_object_binding_element(declaration, is_const, site, is_rest)?;
+                    let done_dst = self.current_ir_mut().hir.fresh_vreg();
+                    self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, None)
+                        .1
+                };
+                self.parse_nested_binding_element(
+                    declaration,
+                    is_const,
+                    site,
+                    is_rest,
+                    BindingPatternKind::Object,
+                    elem,
+                )?;
 
                 if self.is_punctuator(Punctuator::RightBracket) {
                     break;
@@ -1694,13 +1700,21 @@ impl<'source> Parser<'source> {
                         nested_array_span,
                     ));
                 }
-                if is_rest {
-                    self.emit_array_binding_rest(0)?;
+                let elem = if is_rest {
+                    self.emit_array_rest(iter, None)?
                 } else {
-                    self.emit_instruction(Instruction::ForOfNext(0))?;
-                    self.emit_instruction(Instruction::Drop)?;
-                }
-                self.parse_nested_array_binding_element(declaration, is_const, site, is_rest)?;
+                    let done_dst = self.current_ir_mut().hir.fresh_vreg();
+                    self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, None)
+                        .1
+                };
+                self.parse_nested_binding_element(
+                    declaration,
+                    is_const,
+                    site,
+                    is_rest,
+                    BindingPatternKind::Array,
+                    elem,
+                )?;
 
                 if self.is_punctuator(Punctuator::RightBracket) {
                     break;
@@ -1713,9 +1727,8 @@ impl<'source> Parser<'source> {
             }
 
             if !is_rest && self.consume_punctuator(Punctuator::Comma)? {
-                self.emit_instruction(Instruction::ForOfNext(0))?;
-                self.emit_instruction(Instruction::Drop)?;
-                self.emit_instruction(Instruction::Drop)?;
+                let done_dst = self.current_ir_mut().hir.fresh_vreg();
+                let _ = self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, None);
                 continue;
             }
 
@@ -1763,8 +1776,6 @@ impl<'source> Parser<'source> {
                 }
                 ForAssignmentDeclaration::Var => {
                     if site == BindingSite::Parameter {
-                        // QuickJS checks a duplicate element parameter before
-                        // advancing past its name.
                         self.register_pattern_parameter_binding(name, token.span, token.span)?;
                     } else {
                         self.register_var_binding(name, token.span, self.current().span)?;
@@ -1775,74 +1786,23 @@ impl<'source> Parser<'source> {
                 }
             }
 
-            // QuickJS materializes a var Reference before IteratorStep so a
-            // getter/next side effect cannot retarget a sloppy `with` or global
-            // assignment. Lexical bindings have a fixed cell and need no
-            // reference operand.
             let reference_scope = self.current_ir().context.current_scope;
             let parameter_lexical = declaration == ForAssignmentDeclaration::Var
                 && site == BindingSite::Parameter
                 && self.current_ir().parameter_scope.is_some();
-            let next_offset = if declaration == ForAssignmentDeclaration::Var && !parameter_lexical
-            {
-                self.emit_identifier_reference_inherited(
-                    name,
-                    token.span,
-                    reference_scope,
-                    IdentifierReferenceAccess::Prepare,
-                )?;
-                1
+            let val = if is_rest {
+                self.emit_array_rest(iter, None)?
             } else {
-                0
+                let done_dst = self.current_ir_mut().hir.fresh_vreg();
+                let (_, elem) = self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, None);
+                self.emit_default_value(elem, Some(name))?
             };
-            if is_rest {
-                self.emit_array_binding_rest(next_offset)?;
+            let access = if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
+                IdentAccess::Put
             } else {
-                self.emit_instruction(Instruction::ForOfNext(next_offset))?;
-                self.emit_instruction(Instruction::Drop)?;
-                if self.consume_punctuator(Punctuator::Equal)? {
-                    self.emit_instruction(Instruction::Dup)?;
-                    self.emit_instruction(Instruction::Undefined)?;
-                    self.emit_instruction(Instruction::StrictEq)?;
-                    let has_value = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-                    self.emit_instruction(Instruction::Drop)?;
-                    // QuickJS parses an individual destructuring default with
-                    // PF_IN_ACCEPTED even when the enclosing classic-for
-                    // initializer is using the NoIn grammar.
-                    self.parse_assignment_allow_in()?;
-                    if let Some(definition) = self.take_anonymous_function_definition() {
-                        let js_name = JsString::try_from_utf8(self.names.name(name))?;
-                        let name_constant =
-                            self.add_constant(IrConstant::Primitive(Value::String(js_name)))?;
-                        self.emit_anonymous_set_name(
-                            definition,
-                            Instruction::SetName(name_constant),
-                        )?;
-                    }
-                    let has_value_target = self.current_ir().ops.len();
-                    self.patch_jump(has_value, has_value_target)?;
-                }
-            }
-            if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-                self.emit_identifier_reference_inherited(
-                    name,
-                    token.span,
-                    reference_scope,
-                    IdentifierReferenceAccess::Set,
-                )?;
-                self.emit_instruction(Instruction::Drop)?;
-            } else {
-                // QuickJS's put_lvalue emits no source marker here. In
-                // particular, a following normal IteratorClose failure keeps
-                // the preceding initializer marker instead of moving to the
-                // binding identifier.
-                self.emit_identifier_inherited(
-                    name,
-                    token.span,
-                    reference_scope,
-                    IdentifierAccess::Initialize,
-                )?;
-            }
+                IdentAccess::Initialize
+            };
+            self.emit_ident_write(name, token.span, reference_scope, access, val, None)?;
 
             if self.is_punctuator(Punctuator::RightBracket) {
                 break;
@@ -1854,47 +1814,51 @@ impl<'source> Parser<'source> {
         }
 
         self.expect_punctuator(Punctuator::RightBracket)?;
-        self.emit_instruction(Instruction::IteratorClose)?;
+        let close_bb = self.alloc_block_in(outer_region);
+        self.seal_with_goto(close_bb, &[]);
+        self.switch_to_block(close_bb);
+        self.emit_void_at(HirOp::IterClose(iter), None);
         self.pop_destructuring_iterator_control()?;
+        self.release_iter_var(iter);
         Ok(())
     }
 
     /// Consume one already-evaluated value and initialize an ObjectBindingPattern.
-    /// The source Object remains below each property operation until the final
-    /// drop. Fixed and computed leaf reads deliberately prepare a sloppy `var`
-    /// Reference before invoking the getter, while nested patterns fetch their
-    /// outer value before recursively preparing any inner Reference.
     fn parse_object_binding_pattern(
         &mut self,
         declaration: ForAssignmentDeclaration,
         is_const: bool,
         site: BindingSite,
+        val: VReg,
     ) -> Result<(), Error> {
         let pattern_span = self.current().span;
         let has_rest = self.object_binding_has_rest();
         self.expect_punctuator(Punctuator::LeftBrace)?;
-        if site == BindingSite::Catch {
-            // QuickJS emits no source marker for CatchParameter ToObject. A
-            // top-level nullish throw therefore retains the original throw
-            // site's PC, while nested patterns inherit their preceding read.
-            self.emit_instruction(Instruction::ToObject)?;
+        let to_obj_site = if site == BindingSite::Catch {
+            None
         } else {
-            self.emit_instruction_at(Instruction::ToObject, source_offset(pattern_span)?)?;
-        }
-        if has_rest {
-            // source exclusion -> exclusion source
-            self.emit_instruction(Instruction::Object)?;
-            self.emit_instruction(Instruction::Insert2)?;
-            self.emit_instruction(Instruction::Drop)?;
-        }
+            Some(source_offset(pattern_span)?)
+        };
+        let (_, source) = self.emit_val_op_at(
+            HirOp::Unary {
+                op: UnaryOp::ToObject,
+                src: val,
+            },
+            to_obj_site,
+        );
+        let excluded = if has_rest {
+            Some(self.emit_val_op_at(HirOp::NewObject(0), None).1)
+        } else {
+            None
+        };
 
         while !self.is_punctuator(Punctuator::RightBrace) {
             if self.is_punctuator(Punctuator::Ellipsis) {
-                self.parse_object_binding_rest(declaration, is_const, site, has_rest)?;
+                self.parse_object_binding_rest(declaration, is_const, site, source, excluded)?;
                 break;
             }
 
-            let property = self.parse_object_binding_property_name()?;
+            let mut property = self.parse_object_binding_property_name()?;
             let shorthand = matches!(
                 &property,
                 ObjectBindingPropertyKey::Fixed {
@@ -1903,14 +1867,11 @@ impl<'source> Parser<'source> {
                 }
             );
             if !shorthand {
-                // Pinned QuickJS advances over the expected colon here rather
-                // than validating it in `js_parse_property_name`. Preserve its
-                // malformed-pattern error priority as well as the valid path.
                 self.advance()?;
             }
 
             let computed_key_is_canonical =
-                self.emit_object_binding_exclusion(&property, has_rest)?;
+                self.emit_object_binding_exclusion(&mut property, excluded)?;
 
             let nested_pattern = if shorthand {
                 None
@@ -1918,10 +1879,18 @@ impl<'source> Parser<'source> {
                 self.nested_binding_pattern_kind(Punctuator::RightBrace)
             };
             if let Some(pattern) = nested_pattern {
-                self.emit_nested_object_property_value(&property)?;
-                self.parse_nested_binding_element(declaration, is_const, site, false, pattern)?;
+                let prop_val = self.emit_nested_object_property_value(source, &property)?;
+                self.parse_nested_binding_element(
+                    declaration,
+                    is_const,
+                    site,
+                    false,
+                    pattern,
+                    prop_val,
+                )?;
             } else {
                 self.parse_object_binding_leaf(
+                    source,
                     property,
                     declaration,
                     is_const,
@@ -1937,50 +1906,54 @@ impl<'source> Parser<'source> {
         }
 
         self.expect_punctuator(Punctuator::RightBrace)?;
-        self.emit_instruction(Instruction::Drop)?;
-        if has_rest {
-            self.emit_instruction(Instruction::Drop)?;
-        }
         Ok(())
     }
 
-    /// Add one already-evaluated property name to the exclusion object kept
-    /// below the source. For computed names this is also the single observable
-    /// `ToPropertyKey` conversion shared by exclusion and the following Get.
+    /// Add one already-evaluated property name to the exclusion object. For
+    /// computed names this is also the single observable `ToPropertyKey`
+    /// conversion shared by exclusion and the following Get.
     fn emit_object_binding_exclusion(
         &mut self,
-        property: &ObjectBindingPropertyKey<'source>,
-        has_rest: bool,
+        property: &mut ObjectBindingPropertyKey<'source>,
+        excluded: Option<VReg>,
     ) -> Result<bool, Error> {
-        if !has_rest {
+        let Some(excluded) = excluded else {
             return Ok(false);
-        }
+        };
 
         match property {
             ObjectBindingPropertyKey::Fixed { key, token, .. } => {
-                // exclusion source -> source exclusion
-                self.emit_instruction(Instruction::Insert2)?;
-                self.emit_instruction(Instruction::Drop)?;
-                self.emit_instruction(Instruction::Null)?;
-                let key = self.add_constant(IrConstant::Primitive(Value::String(key.clone())))?;
-                self.emit_instruction_at(
-                    Instruction::DefineField(key),
-                    source_offset(token.span)?,
-                )?;
-                // source exclusion -> exclusion source
-                self.emit_instruction(Instruction::Insert2)?;
-                self.emit_instruction(Instruction::Drop)?;
+                let (_, null_v) = self.emit_val_op_at(HirOp::Null, None);
+                let key_const =
+                    self.add_constant(HirConstant::Primitive(Value::String(key.clone())))?;
+                self.emit_void_at(
+                    HirOp::DefineField {
+                        obj: excluded,
+                        name: key_const,
+                        val: null_v,
+                    },
+                    Some(source_offset(token.span)?),
+                );
                 Ok(false)
             }
-            ObjectBindingPropertyKey::Computed { span } => {
-                // exclusion source raw-key -> exclusion source key
-                self.emit_instruction_at(Instruction::ToPropKey, source_offset(*span)?)?;
-                // exclusion source key -> source exclusion key
-                self.emit_instruction(Instruction::Perm3)?;
-                self.emit_instruction(Instruction::Null)?;
-                self.emit_instruction(Instruction::DefineArrayEl)?;
-                // source exclusion key -> exclusion source key
-                self.emit_instruction(Instruction::Perm3)?;
+            ObjectBindingPropertyKey::Computed { key, span } => {
+                let (_, canon) = self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::ToPropKey,
+                        src: *key,
+                    },
+                    Some(source_offset(*span)?),
+                );
+                *key = canon;
+                let (_, null_v) = self.emit_val_op_at(HirOp::Null, None);
+                self.emit_void_at(
+                    HirOp::DefineElem {
+                        obj: excluded,
+                        key: canon,
+                        val: null_v,
+                    },
+                    None,
+                );
                 Ok(true)
             }
         }
@@ -1994,11 +1967,6 @@ impl<'source> Parser<'source> {
             TokenKind::Identifier(identifier) => {
                 let key = JsString::try_from_utf8(&self.identifier_text(&identifier))?;
                 self.advance()?;
-                // QuickJS's `js_parse_property_name` permits shorthand only
-                // for a non-reserved identifier. An escaped reserved spelling
-                // remains an Identifier token in this lexer, but must stay on
-                // the ordinary property-name path so the later target error
-                // wins at the same token as upstream.
                 let shorthand = (!identifier.escaped_reserved_word
                     && !self.is_punctuator(Punctuator::Colon))
                 .then_some(identifier);
@@ -2055,9 +2023,13 @@ impl<'source> Parser<'source> {
             TokenKind::Punctuator(Punctuator::LeftBracket) => {
                 self.advance_expression_start()?;
                 self.parse_assignment_allow_in()?;
+                let key = self.pop_val()?;
                 self.anonymous_function_definition = None;
                 self.expect_punctuator(Punctuator::RightBracket)?;
-                Ok(ObjectBindingPropertyKey::Computed { span: token.span })
+                Ok(ObjectBindingPropertyKey::Computed {
+                    key,
+                    span: token.span,
+                })
             }
             TokenKind::PrivateIdentifier(_) => {
                 Err(Error::syntax("invalid property name", token.span))
@@ -2090,40 +2062,57 @@ impl<'source> Parser<'source> {
 
     fn emit_nested_object_property_value(
         &mut self,
+        source: VReg,
         property: &ObjectBindingPropertyKey<'source>,
-    ) -> Result<(), Error> {
-        match property {
+    ) -> Result<VReg, Error> {
+        let val = match property {
             ObjectBindingPropertyKey::Fixed { key, token, .. } => {
-                let key = self.add_constant(IrConstant::Primitive(Value::String(key.clone())))?;
-                self.emit_instruction_at(Instruction::GetField2(key), source_offset(token.span)?)?;
+                let key = self.add_constant(HirConstant::Primitive(Value::String(key.clone())))?;
+                self.emit_val_op_at(
+                    HirOp::GetField {
+                        obj: source,
+                        name: key,
+                    },
+                    Some(source_offset(token.span)?),
+                )
+                .1
             }
-            ObjectBindingPropertyKey::Computed { span } => {
-                self.emit_instruction_at(Instruction::GetArrayEl2, source_offset(*span)?)?;
+            ObjectBindingPropertyKey::Computed { key, span } => {
+                self.emit_val_op_at(
+                    HirOp::GetElem {
+                        obj: source,
+                        key: *key,
+                    },
+                    Some(source_offset(*span)?),
+                )
+                .1
             }
-        }
+        };
         self.anonymous_function_definition = None;
-        Ok(())
+        Ok(val)
     }
 
     fn parse_object_binding_leaf(
         &mut self,
+        source: VReg,
         property: ObjectBindingPropertyKey<'source>,
         declaration: ForAssignmentDeclaration,
         is_const: bool,
         site: BindingSite,
         computed_key_is_canonical: bool,
     ) -> Result<(), Error> {
-        let (fixed_key, property_span, shorthand) = match property {
+        let (fixed_key, computed_key, property_span, shorthand) = match property {
             ObjectBindingPropertyKey::Fixed {
                 key,
                 token,
                 shorthand,
             } => (
                 Some(key),
+                None,
                 token.span,
                 shorthand.map(|identifier| (token, identifier)),
             ),
-            ObjectBindingPropertyKey::Computed { span } => (None, span, None),
+            ObjectBindingPropertyKey::Computed { key, span } => (None, Some(key), span, None),
         };
 
         let shorthand_binding = shorthand.is_some();
@@ -2153,8 +2142,6 @@ impl<'source> Parser<'source> {
         }
         let name = self.intern_identifier(&identifier);
         if self.current_ir().strict && matches!(self.names.name(name), "eval" | "arguments") {
-            // For shorthand properties QuickJS has already advanced to the
-            // token following the property name when it diagnoses this case.
             let span = if shorthand_binding {
                 self.current().span
             } else {
@@ -2172,9 +2159,6 @@ impl<'source> Parser<'source> {
             )?,
             ForAssignmentDeclaration::Var => {
                 if site == BindingSite::Parameter {
-                    // A shorthand property is checked after QuickJS has read
-                    // the property name; a `key: name` target is checked at
-                    // the name, before advancing.
                     let conflict_span = if shorthand_binding {
                         self.current().span
                     } else {
@@ -2194,72 +2178,45 @@ impl<'source> Parser<'source> {
         let parameter_lexical = declaration == ForAssignmentDeclaration::Var
             && site == BindingSite::Parameter
             && self.current_ir().parameter_scope.is_some();
-        if fixed_key.is_none() && !computed_key_is_canonical {
-            // A leaf computed key is canonicalized before a sloppy `var`
-            // Reference is prepared and before the property getter runs.
-            self.emit_instruction(Instruction::ToPropKey)?;
-        }
-        if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-            self.emit_identifier_reference_inherited(
-                name,
-                token.span,
-                reference_scope,
-                IdentifierReferenceAccess::Prepare,
-            )?;
-            if fixed_key.is_some() {
-                // source ref -> ref source
-                self.emit_instruction(Instruction::Insert2)?;
+
+        let prop_val = if let Some(key) = fixed_key {
+            let key = self.add_constant(HirConstant::Primitive(Value::String(key)))?;
+            self.emit_val_op_at(
+                HirOp::GetField {
+                    obj: source,
+                    name: key,
+                },
+                Some(source_offset(property_span)?),
+            )
+            .1
+        } else {
+            let raw_key = computed_key.expect("computed property has key");
+            let key = if computed_key_is_canonical {
+                raw_key
             } else {
-                // source key ref -> ref source key
-                self.emit_instruction(Instruction::Insert3)?;
-            }
-            self.emit_instruction(Instruction::Drop)?;
-        }
+                self.emit_val_op_at(
+                    HirOp::Unary {
+                        op: UnaryOp::ToPropKey,
+                        src: raw_key,
+                    },
+                    None,
+                )
+                .1
+            };
+            self.emit_val_op_at(
+                HirOp::GetElem { obj: source, key },
+                Some(source_offset(property_span)?),
+            )
+            .1
+        };
 
-        if let Some(key) = fixed_key {
-            let key = self.add_constant(IrConstant::Primitive(Value::String(key)))?;
-            self.emit_instruction_at(Instruction::GetField2(key), source_offset(property_span)?)?;
+        let val = self.emit_default_value(prop_val, Some(name))?;
+        let access = if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
+            IdentAccess::Put
         } else {
-            self.emit_instruction_at(Instruction::GetArrayEl2, source_offset(property_span)?)?;
-        }
-        if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-            // ref source value -> source ref value
-            self.emit_instruction(Instruction::Perm3)?;
-        }
-
-        if self.consume_punctuator(Punctuator::Equal)? {
-            self.emit_instruction(Instruction::Dup)?;
-            self.emit_instruction(Instruction::Undefined)?;
-            self.emit_instruction(Instruction::StrictEq)?;
-            let has_value = self.emit_instruction(Instruction::IfFalse(u32::MAX))?;
-            self.emit_instruction(Instruction::Drop)?;
-            self.parse_assignment_allow_in()?;
-            if let Some(definition) = self.take_anonymous_function_definition() {
-                let name_constant = self.add_constant(IrConstant::Primitive(Value::String(
-                    JsString::try_from_utf8(self.names.name(name))?,
-                )))?;
-                self.emit_anonymous_set_name(definition, Instruction::SetName(name_constant))?;
-            }
-            let has_value_target = self.current_ir().ops.len();
-            self.patch_jump(has_value, has_value_target)?;
-        }
-
-        if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-            self.emit_identifier_reference_inherited(
-                name,
-                token.span,
-                reference_scope,
-                IdentifierReferenceAccess::Set,
-            )?;
-            self.emit_instruction(Instruction::Drop)?;
-        } else {
-            self.emit_identifier_inherited(
-                name,
-                token.span,
-                reference_scope,
-                IdentifierAccess::Initialize,
-            )?;
-        }
+            IdentAccess::Initialize
+        };
+        self.emit_ident_write(name, token.span, reference_scope, access, val, None)?;
         if shorthand_binding {
             self.anonymous_function_definition = None;
         }
@@ -2271,7 +2228,8 @@ impl<'source> Parser<'source> {
         declaration: ForAssignmentDeclaration,
         is_const: bool,
         site: BindingSite,
-        has_rest: bool,
+        source: VReg,
+        excluded: Option<VReg>,
     ) -> Result<(), Error> {
         let rest_span = self.current().span;
         self.advance()?;
@@ -2318,96 +2276,30 @@ impl<'source> Parser<'source> {
                 unreachable!("object binding declaration was validated before parsing rest")
             }
         }
-        if !has_rest {
-            return Err(Error::internal(
-                "object rest binding was absent from its pattern skip-scan",
-            ));
-        }
+        let excluded = excluded.ok_or_else(|| {
+            Error::internal("object rest binding was absent from its pattern skip-scan")
+        })?;
 
         let reference_scope = self.current_ir().context.current_scope;
         let parameter_lexical = declaration == ForAssignmentDeclaration::Var
             && site == BindingSite::Parameter
             && self.current_ir().parameter_scope.is_some();
-        if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-            // QuickJS prepares a potentially dynamic sloppy-var Reference
-            // before allocating/enumerating the rest object.
-            self.emit_identifier_reference_inherited(
-                name,
-                token.span,
-                reference_scope,
-                IdentifierReferenceAccess::Prepare,
-            )?;
-        }
-        self.emit_instruction(Instruction::Object)?;
-        let (source_depth, excluded_depth) =
-            if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-                (2, 3)
-            } else {
-                (1, 2)
-            };
-        self.emit_instruction_at(
-            Instruction::CopyDataPropertiesExcluded {
-                target_depth: 0,
-                source_depth,
-                excluded_depth,
+        let (_, rest_obj) = self.emit_val_op_at(HirOp::NewObject(0), None);
+        self.emit_void_at(
+            HirOp::CopyDataExcluded {
+                dst: rest_obj,
+                src: source,
+                excluded,
             },
-            source_offset(rest_span)?,
-        )?;
-        if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
-            self.emit_identifier_reference_inherited(
-                name,
-                token.span,
-                reference_scope,
-                IdentifierReferenceAccess::Set,
-            )?;
-            self.emit_instruction(Instruction::Drop)?;
+            Some(source_offset(rest_span)?),
+        );
+        let access = if declaration == ForAssignmentDeclaration::Var && !parameter_lexical {
+            IdentAccess::Put
         } else {
-            self.emit_identifier_inherited(
-                name,
-                token.span,
-                reference_scope,
-                IdentifierAccess::Initialize,
-            )?;
-        }
+            IdentAccess::Initialize
+        };
+        self.emit_ident_write(name, token.span, reference_scope, access, rest_obj, None)?;
         Ok(())
-    }
-
-    /// Parse a recursively nested array after its outer iterator has produced
-    /// the value. QuickJS emits the nested assignment fragment first, then
-    /// jumps forward to compile a following default initializer and back to
-    /// the fragment. Retaining that control inversion is essential: the
-    /// default must replace `undefined` before the nested `ForOfStart`, even
-    /// though its source text follows the complete nested pattern.
-    fn parse_nested_array_binding_element(
-        &mut self,
-        declaration: ForAssignmentDeclaration,
-        is_const: bool,
-        site: BindingSite,
-        is_rest: bool,
-    ) -> Result<(), Error> {
-        self.parse_nested_binding_element(
-            declaration,
-            is_const,
-            site,
-            is_rest,
-            BindingPatternKind::Array,
-        )
-    }
-
-    fn parse_nested_object_binding_element(
-        &mut self,
-        declaration: ForAssignmentDeclaration,
-        is_const: bool,
-        site: BindingSite,
-        is_rest: bool,
-    ) -> Result<(), Error> {
-        self.parse_nested_binding_element(
-            declaration,
-            is_const,
-            site,
-            is_rest,
-            BindingPatternKind::Object,
-        )
     }
 
     fn parse_nested_binding_element(
@@ -2417,58 +2309,62 @@ impl<'source> Parser<'source> {
         site: BindingSite,
         is_rest: bool,
         pattern: BindingPatternKind,
+        val: VReg,
     ) -> Result<(), Error> {
-        let value_depth = self.current_ir().context.stack_depth;
-        if value_depth == 0 {
-            return Err(Error::internal(
-                "nested binding pattern has no value to consume",
-            ));
-        }
-
         if is_rest {
-            self.parse_binding_pattern(pattern, declaration, is_const, site)?;
+            self.parse_binding_pattern(pattern, declaration, is_const, site, val)?;
             if self.is_punctuator(Punctuator::Equal) {
                 return Err(self.syntax_here("rest element cannot have a default value"));
             }
             return Ok(());
         }
 
-        self.emit_instruction(Instruction::Dup)?;
-        self.emit_instruction(Instruction::Undefined)?;
-        self.emit_instruction(Instruction::StrictEq)?;
-        let use_initializer = self.emit_instruction(Instruction::IfTrue(u32::MAX))?;
-        let assignment_target = self.current_ir().ops.len();
+        let entry_bb = self.current_block();
+        let assign_bb = self.alloc_block();
+        let elem_val = self.current_ir_mut().hir.add_block_param(assign_bb);
+        let init_bb = self.alloc_block();
+        let done_bb = self.alloc_block();
 
-        self.parse_binding_pattern(pattern, declaration, is_const, site)?;
-        self.require_stack_depth(value_depth - 1, "nested binding pattern assignment")?;
+        let (_, undef) = self.emit_val_op_at(HirOp::Undefined, None);
+        let (_, is_undef) = self.emit_val_op_at(
+            HirOp::Compare {
+                op: CmpOp::StrictEq,
+                lhs: val,
+                rhs: undef,
+            },
+            None,
+        );
+        let else_args = self.current_ir_mut().hir.push_args(&[val]);
+        self.terminate(
+            HirTerminator::Branch {
+                cond: is_undef,
+                then_block: init_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: assign_bb,
+                else_args,
+            },
+            None,
+        );
+
+        self.switch_to_block(assign_bb);
+        self.parse_binding_pattern(pattern, declaration, is_const, site, elem_val)?;
+        self.seal_with_goto(done_bb, &[]);
 
         if self.consume_punctuator(Punctuator::Equal)? {
-            let done_jump = self.emit_instruction(Instruction::Goto(u32::MAX))?;
-            let initializer_target = self.current_ir().ops.len();
-            self.patch_jump(use_initializer, initializer_target)?;
-
-            // The true edge of the undefined test retains the original value.
-            self.current_ir_mut().context.stack_depth = value_depth;
-            self.emit_instruction(Instruction::Drop)?;
+            self.switch_to_block(init_bb);
             self.parse_assignment_allow_in()?;
-            // A default attached to a BindingPattern does not perform
-            // identifier NamedEvaluation; only a leaf default does.
+            let def_val = self.pop_val()?;
             self.anonymous_function_definition = None;
-            self.require_stack_depth(value_depth, "nested binding pattern initializer")?;
-            self.emit_instruction(Instruction::Goto(
-                u32::try_from(assignment_target)
-                    .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?,
-            ))?;
-
-            let done_target = self.current_ir().ops.len();
-            self.patch_jump(done_jump, done_target)?;
-            self.current_ir_mut().context.stack_depth = value_depth - 1;
-        } else {
-            // The undefined test is deliberately retained as a side-effect-free
-            // branch. QuickJS nops it out, but both edges carry the same value
-            // and converge on the recursive assignment fragment.
-            self.patch_jump(use_initializer, assignment_target)?;
+            self.seal_with_goto(assign_bb, &[def_val]);
+        } else if !self.is_summary() {
+            let args = self.current_ir_mut().hir.push_args(&[val]);
+            self.current_ir_mut().hir.blocks[entry_bb.index()].term = HirTerminator::Goto {
+                target: assign_bb,
+                args,
+            };
         }
+
+        self.switch_to_block(done_bb);
         Ok(())
     }
 
@@ -2478,69 +2374,66 @@ impl<'source> Parser<'source> {
         declaration: ForAssignmentDeclaration,
         is_const: bool,
         site: BindingSite,
+        val: VReg,
     ) -> Result<(), Error> {
         match pattern {
             BindingPatternKind::Array => {
-                self.parse_array_binding_pattern(declaration, is_const, site)
+                self.parse_array_binding_pattern(declaration, is_const, site, val)
             }
             BindingPatternKind::Object => {
-                self.parse_object_binding_pattern(declaration, is_const, site)
+                self.parse_object_binding_pattern(declaration, is_const, site, val)
             }
         }
     }
 
-    /// QuickJS `js_emit_spread_code`: drain the active iterator into a fresh
-    /// Array while retaining any prepared var Reference below the result.
-    fn emit_array_binding_rest(&mut self, reference_depth: u8) -> Result<(), Error> {
-        self.emit_array_rest(reference_depth, None)
-    }
-
-    fn emit_array_assignment_rest(
-        &mut self,
-        reference_depth: u8,
-        site: SourceOffset,
-    ) -> Result<(), Error> {
-        self.emit_array_rest(reference_depth, Some(site))
-    }
-
+    /// Drain the active iterator into a fresh Array.
     fn emit_array_rest(
         &mut self,
-        reference_depth: u8,
+        iter: IterVar,
         site: Option<SourceOffset>,
-    ) -> Result<(), Error> {
-        self.emit_instruction(Instruction::ArrayFrom(0))?;
-        self.emit_instruction(Instruction::PushI32(0))?;
-        let next_target = self.current_ir().ops.len();
-        let next = Instruction::ForOfNext(
-            reference_depth
-                .checked_add(2)
-                .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?,
-        );
-        if let Some(site) = site {
-            self.emit_instruction_at(next, site)?;
-        } else {
-            self.emit_instruction(next)?;
-        }
-        let done_jump = self.emit_instruction(Instruction::IfTrue(u32::MAX))?;
-        self.emit_instruction(Instruction::DefineArrayEl)?;
-        self.emit_instruction(Instruction::Inc)?;
-        self.emit_instruction(Instruction::Goto(
-            u32::try_from(next_target)
-                .map_err(|_| Error::new(ErrorKind::JsInternal, "out of memory"))?,
-        ))?;
+    ) -> Result<VReg, Error> {
+        let (_, arr) = self.emit_val_op_at(HirOp::NewArray(VRegRange::EMPTY), None);
+        let (_, zero) = self.emit_val_op_at(HirOp::ConstInt(0), None);
+        let loop_bb = self.alloc_block();
+        let idx = self.current_ir_mut().hir.add_block_param(loop_bb);
+        let body_bb = self.alloc_block();
+        let done_bb = self.alloc_block();
 
-        let done_target = self.current_ir().ops.len();
-        self.patch_jump(done_jump, done_target)?;
-        // The true edge retains the terminal undefined value, whereas the
-        // linearly emitted false edge has already consumed its value.
-        self.current_ir_mut().context.stack_depth = self
-            .current_ir()
-            .context
-            .stack_depth
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::JsInternal, "stack overflow"))?;
-        self.emit_instruction(Instruction::Drop)?;
-        self.emit_instruction(Instruction::Drop)?;
-        Ok(())
+        self.seal_with_goto(loop_bb, &[zero]);
+
+        self.switch_to_block(loop_bb);
+        let done_dst = self.current_ir_mut().hir.fresh_vreg();
+        let (_, val) = self.emit_val_op_at(HirOp::IterNext { iter, done_dst }, site);
+        self.terminate(
+            HirTerminator::Branch {
+                cond: done_dst,
+                then_block: done_bb,
+                then_args: VRegRange::EMPTY,
+                else_block: body_bb,
+                else_args: VRegRange::EMPTY,
+            },
+            None,
+        );
+
+        self.switch_to_block(body_bb);
+        self.emit_void_at(
+            HirOp::DefineElem {
+                obj: arr,
+                key: idx,
+                val,
+            },
+            None,
+        );
+        let (_, next_idx) = self.emit_val_op_at(
+            HirOp::Unary {
+                op: UnaryOp::Inc,
+                src: idx,
+            },
+            None,
+        );
+        self.seal_with_goto(loop_bb, &[next_idx]);
+
+        self.switch_to_block(done_bb);
+        Ok(arr)
     }
 }

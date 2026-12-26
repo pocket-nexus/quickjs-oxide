@@ -1,32 +1,19 @@
-//! QuickJS-shaped private field, method, and accessor declaration
-//! lowering.
-//!
-//! Each `#name` owns a lexical cell in the class body's dedicated private-name
-//! scope. Data fields initialize that cell with a fresh private identity;
-//! methods initialize it with the callable whose HomeObject carries the class
-//! side's brand. Aggregate initializer children install the corresponding
-//! brand or consume field identities through `DefinePrivateField`.
+//! Private field, method, and accessor declaration lowering into Register HIR.
 
-use crate::engine::api::error::Error;
-use crate::engine::api::error::ErrorKind;
-use crate::engine::code::bytecode::Instruction;
+use super::{ClassElementState, ClassMethodFlavor};
+use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::MAX_LOCAL_VARIABLES;
-use crate::engine::compiler::lexer::Punctuator;
-use crate::engine::compiler::lexer::Span;
-use crate::engine::compiler::model::bindings::BindingKind;
-use crate::engine::compiler::model::bindings::BindingStorage;
-use crate::engine::compiler::model::ir::IrConstant;
-use crate::engine::compiler::model::ir::PrivateFieldAccess;
+use crate::engine::compiler::hir::{
+    ClassInitItem, DefineMethodKind, FunctionBodyKind, HirConstant, HirOp, PrivateAccess, VReg,
+};
+use crate::engine::compiler::lexer::{Punctuator, Span};
+use crate::engine::compiler::model::bindings::{BindingKind, BindingStorage};
 use crate::engine::compiler::model::scope::ScopeKind;
 use crate::engine::compiler::names::NameId;
 use crate::engine::compiler::parser::context::Parser;
 use crate::engine::compiler::parser::diagnostics::source_offset;
 use crate::engine::compiler::private_reference;
-use crate::engine::value::JsString;
-use crate::engine::value::PrimitiveValue as Value;
-
-use super::{ClassElementState, ClassMethodFlavor};
-use crate::engine::code::bytecode::DefineMethodKind;
+use crate::engine::value::{JsString, PrimitiveValue as Value};
 
 impl<'source> Parser<'source> {
     fn register_private_binding(
@@ -69,10 +56,6 @@ impl<'source> Parser<'source> {
         Ok(local)
     }
 
-    /// Preflight and register or pair the source-visible private accessor
-    /// binding. QuickJS performs this primary-name step before parsing the
-    /// accessor function, but reserves a setter's synthetic `<set>` storage
-    /// only after the complete parameter list and body have been accepted.
     fn register_private_accessor_primary(
         &mut self,
         name: NameId,
@@ -127,7 +110,6 @@ impl<'source> Parser<'source> {
             match storage {
                 BindingStorage::Local(local) => local,
                 BindingStorage::Argument(_)
-                | BindingStorage::External(_)
                 | BindingStorage::Module(_)
                 | BindingStorage::Global => {
                     return Err(Error::internal(
@@ -164,50 +146,73 @@ impl<'source> Parser<'source> {
 
         let local =
             self.register_private_binding(name, span, BindingKind::PrivateField { is_static })?;
-        // Unlike a normal lexical initializer, this opcode allocates and stores
-        // the private Atom without ever constructing a public Symbol Value.
-        self.emit_instruction_at(
-            Instruction::InitializePrivateName(local),
-            source_offset(span)?,
-        )?;
+        self.emit_void_at(HirOp::InitPrivateName(local), Some(source_offset(span)?));
 
         let child = self.ensure_class_initializer(elements, is_static, span)?;
-        let parent = self.enter_class_field_initializer(child);
-        self.emit_instruction(Instruction::PushThis)?;
-
-        if self.consume_punctuator(Punctuator::Equal)? {
-            self.parse_assignment()?;
-        } else {
-            self.emit_instruction(Instruction::Undefined)?;
+        if self.is_single_function() {
+            if self.consume_punctuator(Punctuator::Equal)? {
+                let resume = self.next_skipped_class_init()?;
+                self.restore_checkpoint(resume)?;
+            }
             self.anonymous_function_definition = None;
+            return self.consume_statement_terminator();
+        }
+        let parent = self.enter_class_field_initializer(child);
+        let (_, this_v) = self.emit_val_op_at(HirOp::This, None);
+        self.add_compat_depth(1);
+
+        let mut init_checkpoint = None;
+        let val = if self.consume_punctuator(Punctuator::Equal)? {
+            if self.is_summary() {
+                init_checkpoint = Some(self.checkpoint());
+            }
+            self.parse_assignment()?;
+            if self.is_summary() {
+                let resume = self.checkpoint();
+                self.record_skipped_class_init(parent.function, resume);
+            }
+            self.pop_val()?
+        } else {
+            self.anonymous_function_definition = None;
+            self.emit_val_op_at(HirOp::Undefined, None).1
+        };
+        if self.is_summary()
+            && let Some(outline) = self.functions[child].hir.outline.as_deref_mut()
+            && let FunctionBodyKind::ClassInitializer { items, .. } = &mut outline.body_kind
+        {
+            items.push(ClassInitItem::PrivateField {
+                name,
+                init: init_checkpoint,
+                span,
+            });
         }
 
         if let Some(definition) = self.take_anonymous_function_definition() {
             let js_name = JsString::try_from_utf8(self.names.name(name))?;
-            let name_constant = self.add_constant(IrConstant::Primitive(Value::String(js_name)))?;
-            self.emit_anonymous_set_name(definition, Instruction::SetName(name_constant))?;
+            let name_constant =
+                self.add_constant(HirConstant::Primitive(Value::String(js_name)))?;
+            self.emit_anonymous_set_name_fixed(definition, val, name_constant)?;
         }
         let scope = self.current_ir().context.current_scope;
         self.emit_private_field_operation(
             name,
             span,
             scope,
-            PrivateFieldAccess::Define,
+            PrivateAccess::Define,
+            this_v,
+            val,
             source_offset(span)?,
         )?;
-        self.emit_instruction(Instruction::Drop)?;
+        self.sub_compat_depth(1);
         self.leave_class_field_initializer(parent);
         self.anonymous_function_definition = None;
         self.consume_statement_terminator()
     }
 
-    /// Parse and publish an ordinary, async, generator, or async-generator
-    /// private method.
-    /// The body is parsed before the namespace binding is registered, matching
-    /// QuickJS's diagnostic priority when a malformed body and a duplicate
-    /// private spelling coexist.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn parse_private_class_method(
         &mut self,
+        home_obj: VReg,
         elements: &mut ClassElementState,
         is_static: bool,
         name: NameId,
@@ -231,34 +236,34 @@ impl<'source> Parser<'source> {
                 self.parse_async_generator_method_definition(function_span)?
             }
         };
-        // A private method needs HomeObject even when its authored body never
-        // mentions `super`: the runtime derives its unforgeable brand from the
-        // callable's HomeObject, as pinned QuickJS does.
-        self.functions[method].needs_home_object = true;
+        let method_val = self.pop_val()?;
+        if !self.is_single_function() {
+            self.functions[method].needs_home_object = true;
+        }
 
         let local =
             self.register_private_binding(name, span, BindingKind::PrivateMethod { is_static })?;
         let initializer = self.ensure_class_initializer(elements, is_static, span)?;
-        self.functions[initializer].class_private_brand = true;
+        if !self.is_single_function() {
+            self.functions[initializer].class_private_brand = true;
+        }
 
-        // The surrounding class stack already holds the relevant HomeObject
-        // immediately below the method closure. Initialization consumes the
-        // closure, preserves that HomeObject, and stores a typed callable cell.
-        self.emit_instruction_at(
-            Instruction::InitializePrivateMethod(local),
-            source_offset(span)?,
-        )?;
+        self.emit_void_at(
+            HirOp::InitPrivateMethod {
+                local,
+                home: home_obj,
+                method: method_val,
+            },
+            Some(source_offset(span)?),
+        );
         self.anonymous_function_definition = None;
         Ok(())
     }
 
-    /// Parse and publish a private getter or setter. QuickJS performs the
-    /// private-namespace duplicate/pairing check before parsing the accessor's
-    /// parameters and body, so a conflicting spelling wins over any malformed
-    /// function syntax. No `SetName` is emitted: pinned QuickJS leaves both
-    /// private accessor function names as the empty string.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn parse_private_class_accessor(
         &mut self,
+        home_obj: VReg,
         elements: &mut ClassElementState,
         is_static: bool,
         name: NameId,
@@ -277,9 +282,10 @@ impl<'source> Parser<'source> {
 
         let primary = self.register_private_accessor_primary(name, span, is_static, method_kind)?;
         let accessor = self.parse_object_method_definition(function_span, method_kind)?;
-        // Brand checks recover the private side's HomeObject from the callable
-        // even when the body itself never evaluates `super`.
-        self.functions[accessor].needs_home_object = true;
+        let accessor_val = self.pop_val()?;
+        if !self.is_single_function() {
+            self.functions[accessor].needs_home_object = true;
+        }
 
         let local = if method_kind == DefineMethodKind::Setter {
             self.register_private_setter_storage(name, span, is_static)?
@@ -288,11 +294,17 @@ impl<'source> Parser<'source> {
         };
 
         let initializer = self.ensure_class_initializer(elements, is_static, span)?;
-        self.functions[initializer].class_private_brand = true;
-        self.emit_instruction_at(
-            Instruction::InitializePrivateAccessor(local),
-            source_offset(span)?,
-        )?;
+        if !self.is_single_function() {
+            self.functions[initializer].class_private_brand = true;
+        }
+        self.emit_void_at(
+            HirOp::InitPrivateMethod {
+                local,
+                home: home_obj,
+                method: accessor_val,
+            },
+            Some(source_offset(span)?),
+        );
         self.anonymous_function_definition = None;
         Ok(())
     }
@@ -300,22 +312,15 @@ impl<'source> Parser<'source> {
 
 #[cfg(test)]
 mod tests {
-
+    use super::*;
+    use crate::engine::compiler::hir::{
+        FunctionHirOptions, FunctionKind, FunctionSourceInfo, SuperCapabilities,
+    };
     use crate::engine::compiler::lexer::Lexer;
-
-    use crate::engine::compiler::model::ir::function::FunctionIrOptions;
-    use crate::engine::compiler::model::ir::function::FunctionKind;
-    use crate::engine::compiler::model::ir::function::FunctionSourceInfo;
-    use crate::engine::compiler::model::ir::function::SuperCapabilities;
-
     use crate::engine::compiler::names::NameTable;
     use crate::engine::compiler::parser::builder::FunctionBuilder;
-    use crate::engine::compiler::parser::context::InMode;
-    use crate::engine::compiler::parser::context::ModuleDeclarationExport;
-
+    use crate::engine::compiler::parser::context::{InMode, ModuleDeclarationExport};
     use crate::source::SourceOffset;
-
-    use super::*;
 
     fn private_accessor_parser(source: &str) -> Parser<'_> {
         let mut lexer = Lexer::new(source);
@@ -330,7 +335,7 @@ mod tests {
                 definition: SourceOffset::try_from_usize(0).unwrap(),
                 range: None,
             },
-            FunctionIrOptions {
+            FunctionHirOptions {
                 function_name: Some(names.intern("<private-accessor-order-test>")),
                 private_name_binding: false,
                 class_constructor: false,
@@ -358,6 +363,9 @@ mod tests {
             functions: vec![root],
             names,
             module: None,
+            in_module: false,
+            parse_mode: crate::engine::compiler::parser::context::ParseMode::Full,
+            single_skip: None,
             module_declaration_export: ModuleDeclarationExport::None,
             module_declaration_export_target: None,
             anonymous_function_definition: None,
@@ -378,10 +386,12 @@ mod tests {
             .resize(MAX_LOCAL_VARIABLES - 1, padding);
         let span = parser.current().span;
         let mut elements = ClassElementState::default();
+        let dummy_home = parser.functions[0].hir.fresh_vreg();
 
         let value = parser.names.intern("#value");
         let error = parser
             .parse_private_class_accessor(
+                dummy_home,
                 &mut elements,
                 false,
                 value,
