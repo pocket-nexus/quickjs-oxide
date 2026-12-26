@@ -20,7 +20,6 @@ pub enum ValidateErrorKind {
     /// `register_count` is below `1 + parameters + locals`.
     LayoutOverflow,
     Register(u32),
-    WideRegister(u32),
     /// A call's callee, receiver or arguments reach past `register_count`.
     CallWindow,
     /// The element range of `NewArray` reaches past `register_count`.
@@ -210,12 +209,6 @@ pub fn validate<'a>(
                 register(insn.a)?;
                 register(insn.b)?;
                 target(insn.imm)?;
-            }
-            Format::AWide => {
-                register(insn.a)?;
-                if insn.imm >= registers {
-                    return fail(at, E::WideRegister(insn.imm));
-                }
             }
         }
         if insn.op == Opcode::FinishObjectLit

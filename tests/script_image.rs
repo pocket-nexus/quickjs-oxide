@@ -122,11 +122,12 @@ fn rejects_corrupt_or_incompatible_images_before_publication() {
             Err(LoadError::Rejected(_))
         ));
     }
+    assert_eq!(&image[..6], b"OXBC\x07\x00");
     let mut old = image;
-    old[4] = 1;
+    old[4] = 6;
     assert!(matches!(
         runtime.load_image(&old),
-        Err(LoadError::Rejected(ImageError::Version(1)))
+        Err(LoadError::Rejected(ImageError::Version(6)))
     ));
     assert!(runtime.code().is_empty());
 }

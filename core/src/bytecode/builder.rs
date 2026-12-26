@@ -155,11 +155,6 @@ impl CodeBuilder {
         self.push(Format::AShortJump, Insn::new(op, a, b, c, target))
     }
 
-    #[track_caller]
-    pub fn a_wide(&mut self, op: Opcode, a: u8, register: u32) -> u32 {
-        self.push(Format::AWide, Insn::new(op, a, 0, 0, register))
-    }
-
     /// Changes the destination register of the instruction at `pc` (the
     /// lowering's retargeting of a temporary into a local).
     pub fn retarget(&mut self, pc: u32, a: u8) {

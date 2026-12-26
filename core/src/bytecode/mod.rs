@@ -49,8 +49,8 @@ pub struct Insn {
 
 const _: () = assert!(size_of::<Insn>() == 8);
 
-/// Register operands address a 256-register window; registers above it are
-/// reached through `LoadWide` and `StoreWide`.
+/// Byte operands address a 256-register window. The compiler spills excess
+/// locals and temporaries to slots in a spill scope.
 pub const WINDOW: u32 = 256;
 
 impl Insn {

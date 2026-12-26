@@ -1,5 +1,4 @@
-//! The loop on hand-built units, for the opcodes no compiled program lowers to
-//! (the root crate's corpus runs the others), and the runtime's call API.
+//! The loop on hand-built units, including tail returns, and the runtime call API.
 //! Passes under `--features gc-stress`.
 
 use oxide_core::bytecode::builder::UnitLayout;
@@ -47,84 +46,45 @@ fn key(runtime: &mut Runtime, name: &str) -> PropertyKey {
 }
 
 #[test]
-fn wide_registers_shuttle_above_the_window() {
-    let mut runtime = runtime();
-    let root = publish(&mut runtime, layout(300), |b| {
-        b.a_int(Opcode::LoadInt, 1, 7);
-        b.a_wide(Opcode::StoreWide, 1, 290);
-        b.a_int(Opcode::LoadInt, 1, 0);
-        b.a_wide(Opcode::LoadWide, 2, 290);
-        b.a(Opcode::Return, 2);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::int32(7)));
-}
-
-#[test]
-fn return_undefined_and_nop() {
+fn return_undefined() {
     let mut runtime = runtime();
     let root = publish(&mut runtime, layout(1), |b| {
-        b.op(Opcode::Nop);
         b.op(Opcode::ReturnUndefined);
     });
     assert_eq!(run(&mut runtime, root), Ok(Value::UNDEFINED));
 }
 
-/// `t3 = t2 + IsUndefined(x) * 1 + IsNull(x) * 2 + …` over one value.
-fn tests_of(value: impl Fn(&mut CodeBuilder)) -> i32 {
-    let mut runtime = runtime();
-    let root = publish(&mut runtime, layout(6), |b| {
-        value(b);
-        b.a_int(Opcode::LoadInt, 2, 0);
-        for (bit, op) in [
-            Opcode::IsUndefined,
-            Opcode::IsNull,
-            Opcode::TypeOfIsUndefined,
-            Opcode::TypeOfIsFunction,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            b.ab(op, 3, 1);
-            let skip = b.a_jump(Opcode::JFalse, 3, 0);
-            b.ab_int(Opcode::AddI, 2, 2, 1 << bit);
-            let next = b.pc();
-            b.patch_target(skip, next);
-        }
-        let skip = b.a_jump(Opcode::JUndefinedOrNull, 1, 0);
-        b.ab_int(Opcode::AddI, 2, 2, 16);
-        let next = b.pc();
-        b.patch_target(skip, next);
-        b.a(Opcode::Return, 2);
-    });
-    run(&mut runtime, root).unwrap().as_int32().unwrap()
-}
-
 #[test]
-fn fused_nullish_and_typeof_tests() {
-    assert_eq!(
-        tests_of(|b| {
-            b.a(Opcode::LoadUndefined, 1);
-        }),
-        0b0101
+fn nullish_jump_distinguishes_falsy_values() {
+    let mut runtime = runtime();
+    let root = publish(
+        &mut runtime,
+        UnitLayout {
+            parameter_count: 1,
+            ..layout(3)
+        },
+        |b| {
+            b.a(Opcode::LoadTrue, 2);
+            b.a_jump(Opcode::JUndefinedOrNull, 1, 3);
+            b.a(Opcode::LoadFalse, 2);
+            b.a(Opcode::Return, 2);
+        },
     );
-    assert_eq!(
-        tests_of(|b| {
-            b.a(Opcode::LoadNull, 1);
-        }),
-        0b0010
-    );
-    assert_eq!(
-        tests_of(|b| {
-            b.a_int(Opcode::LoadInt, 1, 0);
-        }),
-        0b10000
-    );
-    assert_eq!(
-        tests_of(|b| {
-            b.a(Opcode::LoadFunction, 1);
-        }),
-        0b11000
-    );
+    let function = Value::object(runtime.instantiate(root, &[&[]]).unwrap());
+    let held = runtime.hold(function);
+    for (value, expected) in [
+        (Value::UNDEFINED, true),
+        (Value::NULL, true),
+        (Value::FALSE, false),
+        (Value::int32(0), false),
+        (function, false),
+    ] {
+        assert_eq!(
+            runtime.call(function, Value::UNDEFINED, &[value]),
+            Ok(Value::bool(expected))
+        );
+    }
+    runtime.release(held);
 }
 
 #[test]
@@ -137,7 +97,8 @@ fn delete_field_removes_an_own_property() {
         b.ab_key(Opcode::DefineField, 1, 2, x);
         b.ab_key(Opcode::DeleteField, 3, 1, x);
         b.ab_key(Opcode::GetField, 4, 1, x);
-        b.ab(Opcode::IsUndefined, 4, 4);
+        b.a(Opcode::LoadUndefined, 2);
+        b.abc(Opcode::StrictEq, 4, 4, 2);
         b.abc(Opcode::StrictEq, 5, 3, 4);
         b.a(Opcode::Return, 5);
     });
@@ -289,16 +250,31 @@ fn a_method_callee_at_register_256_fits_the_reserved_window() {
         b.a_int(Opcode::LoadInt, 1, 41);
         b.a(Opcode::Return, 1);
     });
-    let mut root_layout = layout(257);
-    root_layout.children = vec![child];
-    let root = publish(&mut runtime, root_layout, |b| {
-        b.a_child(Opcode::MakeClosure, 1, 0);
-        b.a_wide(Opcode::StoreWide, 1, 256);
-        b.a(Opcode::LoadUndefined, 255);
-        b.call(Opcode::CallMethod, 1, 255, 0);
-        b.a(Opcode::Return, 1);
-    });
-    assert_eq!(run(&mut runtime, root), Ok(Value::int32(41)));
+    // Byte operands end at r255. Supply the implicit callee at b + 1 through
+    // the last argument, just beyond the directly addressable window.
+    let root = publish(
+        &mut runtime,
+        UnitLayout {
+            parameter_count: 256,
+            ..layout(257)
+        },
+        |b| {
+            b.call(Opcode::CallMethod, 1, 255, 0);
+            b.a(Opcode::Return, 1);
+        },
+    );
+    let callee = Value::object(runtime.instantiate(child, &[&[]]).unwrap());
+    let held_callee = runtime.hold(callee);
+    let function = Value::object(runtime.instantiate(root, &[&[]]).unwrap());
+    let held = runtime.hold(function);
+    let mut args = [Value::UNDEFINED; 256];
+    args[255] = callee;
+    assert_eq!(
+        runtime.call(function, Value::UNDEFINED, &args),
+        Ok(Value::int32(41))
+    );
+    runtime.release(held);
+    runtime.release(held_callee);
 }
 
 #[test]
@@ -572,24 +548,6 @@ fn error_kinds_have_their_prototypes() {
         assert_eq!(runtime.display(error).unwrap(), kind.name());
         runtime.release(handle);
     }
-}
-
-/// `ThrowInternal` (a direct `eval` reached at run time) throws
-/// `InternalError` with its key's text.
-#[test]
-fn throw_internal_names_the_construct() {
-    let mut runtime = runtime();
-    let message = key(&mut runtime, "unsupported: eval");
-    let root = publish(&mut runtime, layout(1), |b| {
-        b.key(Opcode::ThrowInternal, message);
-    });
-    let thrown = run(&mut runtime, root).unwrap_err();
-    let handle = runtime.hold(thrown.0);
-    assert_eq!(
-        runtime.display(thrown.0).unwrap(),
-        "InternalError: unsupported: eval"
-    );
-    runtime.release(handle);
 }
 
 #[test]

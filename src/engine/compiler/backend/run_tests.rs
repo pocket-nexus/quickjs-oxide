@@ -249,23 +249,10 @@ fn fixed_probes_print_their_recorded_outputs() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Instructions supported by the core but never emitted by this backend.
+/// Hand-built units can request tail returns. Register HIR emits ordinary calls.
 const NOT_EMITTED: &[Opcode] = &[
-    Opcode::Nop,
-    Opcode::LoadWide,
-    Opcode::StoreWide,
     Opcode::TailCall,
     Opcode::TailCallMethod,
-    Opcode::IsUndefined,
-    Opcode::IsNull,
-    Opcode::IsUndefinedOrNull,
-    Opcode::TypeOfIsUndefined,
-    Opcode::TypeOfIsFunction,
-    Opcode::ThrowInternal,
-    Opcode::LoadNewTarget,
-    Opcode::DefineGetter,
-    Opcode::DefineSetter,
-    Opcode::GetRef,
     // Spilled temporaries force pairwise Add instead of ConcatN. Swap remains
     // reachable through multi-parameter edge moves such as `(o.x?.m)()`.
     #[cfg(feature = "register-stress")]

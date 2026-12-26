@@ -1,6 +1,5 @@
-// A function with more than 256 registers: its locals past the
-// register window are reached through LoadWide and StoreWide, captured or
-// not, `var` and `let`, and its temporaries stay in the window.
+// Locals beyond the register window use spill slots, including captured
+// bindings and both var and let declarations.
 function wide(seed) {
   var v0 = seed + 0;
   var v1 = seed + 1;

@@ -165,10 +165,10 @@ fn references_literals_and_caches_resolve_the_same_keys() {
         Insn::new(LoadInt, 1, 0, 0, 10),
         Insn::new(SetGlobal, 1, 4, 0, 0),
         Insn::new(GlobalRef, 2, 0, 0, 0),
-        Insn::new(GetRef, 3, 2, 0, 0),
+        Insn::new(GetGlobal, 3, 5, 0, 0),
         Insn::new(AddI, 3, 3, 0, 31),
         Insn::new(PutRef, 2, 3, 0, 0),
-        Insn::new(GetGlobal, 4, 5, 0, 0),
+        Insn::new(GetGlobal, 4, 6, 0, 0),
         Insn::new(NewObjectLit, 5, 0, 0, 1),
         Insn::new(InitField, 5, 4, 0, 1),
         Insn::new(FinishObjectLit, 5, 0, 0, 9),
@@ -184,7 +184,7 @@ fn references_literals_and_caches_resolve_the_same_keys() {
         rt.heap_mut().intern_pinned("romVar").unwrap(),
         rt.heap_mut().intern_pinned("literalField").unwrap(),
     ]);
-    let id = rt.publish(unit(CODE, &atoms, 6)).unwrap();
+    let id = rt.publish(unit(CODE, &atoms, 7)).unwrap();
     let script = rt.instantiate(id, &[&[]]).unwrap();
     let held = rt.hold(Value::object(script));
     for _ in 0..3 {

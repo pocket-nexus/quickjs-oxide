@@ -195,10 +195,6 @@ fn every_opcode_round_trips_through_the_disassembler() {
                 builder.a_short_jump(op, 1, -300, 0);
                 "p0, -300, @0".into()
             }
-            Format::AWide => {
-                builder.a_wide(op, 5, 300);
-                "t0, t295".into()
-            }
         };
         expected.push((op, operands));
     }
@@ -408,14 +404,6 @@ fn validator_rejects_each_malformation() {
             }),
             E::RegisterRange,
         ),
-        (
-            "wide register",
-            unit(6, |b| {
-                b.a_wide(Opcode::LoadWide, 5, 6);
-                ret(b);
-            }),
-            E::WideRegister(6),
-        ),
     ];
     for (name, unit, kind) in cases {
         assert_eq!(validate(&unit), Err(kind), "{name}");
@@ -486,7 +474,7 @@ fn validator_checks_handler_ranges_and_nesting() {
     let with = |handlers: &[Handler]| {
         let mut unit = unit(6, |b| {
             for _ in 0..5 {
-                b.op(Opcode::Nop);
+                b.a(Opcode::LoadUndefined, 1);
             }
             b.op(Opcode::ReturnUndefined);
         });

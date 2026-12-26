@@ -38,7 +38,7 @@ pub struct StaticImage {
 
 const MAGIC: &[u8; 4] = b"OXBC";
 /// OXBC revision. Earlier experimental formats are deliberately incompatible.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 const HEADER_SIZE: u16 = 28;
 const NONE: u32 = u32::MAX;
 
