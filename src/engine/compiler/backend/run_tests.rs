@@ -67,6 +67,26 @@ fn dispatch_hints_preserve_overflow_coercions_and_tdz_errors() {
 }
 
 #[test]
+fn double_tail_keeps_signed_zero_and_resumes_at_the_first_coercion() {
+    let source = r#"
+        function chain(a,b,c,d,e) { return (d + c * (a + b)) * e; }
+        print(chain(2147483647, 1, 2, 1, 3), 1 / chain(-0, -0, 2, -0, 3));
+        print(chain(0.5, 0.5, Infinity, -Infinity, 1), chain(1, 2, 3, 4, 5));
+        var log = "";
+        function arg(k, v) { return { valueOf() { log += k; return v; } }; }
+        print(chain(1.25, 0.25, arg("c", 2), arg("d", 1), arg("e", 5)), log);
+        print(chain(1.5, 0, 2, arg("D", "4"), 2), log);
+        try { chain(1.5, 0, 2, 1, arg("E", Symbol())); }
+        catch (err) { print(err instanceof TypeError, log); }
+        print(chain(1.5, 0, 2, 1, 5));
+    "#;
+    assert_eq!(
+        run_on_core(source),
+        "12884901891 -Infinity\nNaN 65\n20 cde\n86 cdeD\ntrue cdeDE\n20\n"
+    );
+}
+
+#[test]
 fn smoke() {
     assert_eq!(run_on_core("print(1 + 2)"), "3\n");
     assert_eq!(

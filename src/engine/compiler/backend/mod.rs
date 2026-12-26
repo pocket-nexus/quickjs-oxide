@@ -4688,22 +4688,33 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 }
 
-/// The consumer's unused `c` byte hints that the preceding dispatch may
-/// consume it. Keep both instructions and PCs, including on image reload.
+/// A pair uses the consumer's spare `c` byte. A chain uses the first
+/// Add's spare `imm` for the number of following operations. Keep every
+/// instruction and PC, including on image reload.
 /// Interior targets emitted by the backend are after a branch (edge moves
 /// or an inverted loop header), never after one of these producers.
 fn hint_dispatch(block: &mut [Insn]) {
     use Opcode::*;
     for i in 1..block.len() {
         let prev = block[i - 1];
-        let next = &mut block[i];
-        let pair = match (prev.op, next.op) {
-            (Inc, JmpBack) => true,
-            (CheckInit, Mov) | (Add | AddI | Sub | SubI, BitOrI) => prev.a == next.b,
-            _ => false,
-        };
-        if pair {
-            next.c = 1;
+        let next = block[i];
+        match (prev.op, next.op) {
+            (Inc, JmpBack) => block[i].c = 1,
+            (CheckInit, Mov) | (Add | AddI | Sub | SubI, BitOrI) if prev.a == next.b => {
+                block[i].c = 1;
+            }
+            (Add, Mul) if i >= 3 => {
+                let chain = &block[i - 3..=i];
+                if chain[0].op == Add
+                    && chain[1].op == Mul
+                    && chain
+                        .windows(2)
+                        .all(|w| w[0].a == w[1].b || w[0].a == w[1].c)
+                {
+                    block[i - 3].imm = 3;
+                }
+            }
+            _ => {}
         }
     }
 }

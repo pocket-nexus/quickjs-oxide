@@ -1872,6 +1872,39 @@ fn store_int(regs: &mut Window, dst: u8, value: i32, next: &Insn) -> usize {
     0
 }
 
+/// The preceding Add stored a double. Each dependent operation therefore
+/// has a double input, even when its other operand is an Int32. Recheck the
+/// shape as well as the types: a hint is never proof about an image.
+/// Commit in order, returning the length of the completed prefix so the
+/// first coercion or throw runs at its own PC with its inputs still rooted.
+#[inline(never)]
+fn double_tail(regs: &mut Window, mut dst: u8, tail: &[Insn]) -> usize {
+    let [first, second, third, ..] = tail else {
+        return 0;
+    };
+    for (i, (insn, op)) in [
+        (first, Opcode::Mul),
+        (second, Opcode::Add),
+        (third, Opcode::Mul),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if insn.op != op || (insn.b != dst && insn.c != dst) {
+            return i;
+        }
+        let (Some(x), Some(y)) = (
+            regs[insn.b as usize].as_f64(),
+            regs[insn.c as usize].as_f64(),
+        ) else {
+            return i;
+        };
+        dst = insn.a;
+        regs[dst as usize] = Value::number(if op == Opcode::Mul { x * y } else { x + y });
+    }
+    3
+}
+
 #[inline(always)]
 fn window(registers: &mut [Value], base: usize) -> &mut Window {
     (&mut registers[base..base + SPAN])
@@ -2511,6 +2544,9 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         }
                         if let (Some(f), Some(g)) = (x.as_f64(), y.as_f64()) {
                             reg!(insn.a) = Value::number(f + g);
+                            if insn.op == Opcode::Add && insn.imm == 3 {
+                                pc += double_tail(regs, insn.a, &code[pc..]);
+                            }
                             continue 'dispatch;
                         }
                         write!('dispatch, insn.a, ops::add(cx, x, y))

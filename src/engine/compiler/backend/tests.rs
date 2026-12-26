@@ -188,6 +188,27 @@ fn dispatch_hints_are_local_to_a_single_entry_and_handler_region() {
 }
 
 #[test]
+fn double_tail_never_spans_an_alternate_entry() {
+    use oxide_core::Opcode::*;
+    let (runtime, root) = lower(
+        "function chain(a,b,c,d,e) { return (d + c * (a + b)) * e; }
+         function join(a,b,c,d,e) { return (d + c * (a ? a + b : b + a)) * e; }",
+    )
+    .unwrap();
+    let ids = &runtime.code().get(root).children;
+    let chain = &runtime.code().get(ids[0]).code;
+    assert!(
+        chain
+            .windows(4)
+            .any(|w| w[0].imm == 3 && [w[0].op, w[1].op, w[2].op, w[3].op] == [Add, Mul, Add, Mul]),
+        "{}",
+        runtime.disassemble(ids[0])
+    );
+    let join = &runtime.code().get(ids[1]).code;
+    assert!(join.iter().all(|k| k.op != Add || k.imm == 0));
+}
+
+#[test]
 fn prefix_element_reads_keep_both_fault_positions() {
     let code = function("function f(a,k) { return a[++k]; }", "f");
     let body = body_after_stress_prologue(&code);
