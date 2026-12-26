@@ -44,7 +44,7 @@ fn run_with(source: &str, setup: impl FnOnce(&mut Runtime)) -> (String, u64) {
 }
 
 #[test]
-fn dispatch_hints_preserve_overflow_coercions_and_tdz_errors() {
+fn integer_masks_preserve_overflow_coercions_and_tdz_errors() {
     let source = r#"
         function add(x, y) { return (x + y) | 0; }
         function sub(x) { return (x - 1) | 4; }
@@ -67,7 +67,7 @@ fn dispatch_hints_preserve_overflow_coercions_and_tdz_errors() {
 }
 
 #[test]
-fn double_tail_keeps_signed_zero_and_resumes_at_the_first_coercion() {
+fn dependent_arithmetic_keeps_signed_zero_and_coercion_order() {
     let source = r#"
         function chain(a,b,c,d,e) { return (d + c * (a + b)) * e; }
         print(chain(2147483647, 1, 2, 1, 3), 1 / chain(-0, -0, 2, -0, 3));

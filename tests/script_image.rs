@@ -153,7 +153,7 @@ fn execution_failure_occurs_after_successful_admission() {
 }
 
 #[test]
-fn numeric_hints_round_trip_and_a_late_coercion_keeps_its_pc() {
+fn numeric_operations_round_trip_and_a_late_coercion_keeps_its_pc() {
     use quickjs_oxide::engine::api::image::compile_script_for_runtime;
 
     let source = br#"function chain(a, b, c, d, e) {

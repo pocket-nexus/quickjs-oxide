@@ -2,7 +2,7 @@
 //! Passes under `--features gc-stress`.
 
 use oxide_core::bytecode::builder::UnitLayout;
-use oxide_core::bytecode::{CodeBuilder, CodeUnitId, Handler, Insn, Opcode, SourcePosition, flags};
+use oxide_core::bytecode::{CodeBuilder, CodeUnitId, Handler, Opcode, flags};
 use oxide_core::heap::gc::HeapLimits;
 use oxide_core::{ErrorKind, PropertyKey, Runtime, Value};
 
@@ -275,78 +275,6 @@ fn a_method_callee_at_register_256_fits_the_reserved_window() {
     );
     runtime.release(held);
     runtime.release(held_callee);
-}
-
-#[test]
-fn a_branch_can_enter_the_second_pc_and_stale_hints_are_harmless() {
-    let mut runtime = runtime();
-    for (jump, expected) in [(false, 32), (true, 16)] {
-        let root = publish(&mut runtime, layout(5), |b| {
-            b.a_int(Opcode::LoadInt, 1, 5);
-            b.a_int(Opcode::LoadInt, 2, 2);
-            b.a(
-                if jump {
-                    Opcode::LoadTrue
-                } else {
-                    Opcode::LoadFalse
-                },
-                3,
-            );
-            b.a_jump(Opcode::JTrue, 3, 5);
-            b.ab_int(Opcode::AddI, 1, 1, 8);
-            b.raw(Insn::new(Opcode::BitOrI, 4, 1, 1, 2));
-            // The next hint names a different input from the sum.
-            b.abc(Opcode::Add, 1, 1, 2);
-            b.raw(Insn::new(Opcode::BitOrI, 3, 2, 1, 0));
-            b.abc(Opcode::Add, 4, 4, 3);
-            b.abc(Opcode::Add, 4, 4, 1);
-            b.a(Opcode::Return, 4);
-        });
-        assert_eq!(run(&mut runtime, root), Ok(Value::int32(expected)));
-    }
-}
-
-#[test]
-fn a_consumed_back_edge_still_polls_at_the_jump_pc() {
-    struct Stop;
-    impl oxide_core::host::Host for Stop {
-        fn interrupt(&mut self) -> bool {
-            true
-        }
-    }
-    for hint in [0, 1] {
-        let mut runtime = runtime();
-        runtime.set_host(Box::new(Stop));
-        let mut b = CodeBuilder::new();
-        b.a_int(Opcode::LoadInt, 1, 0);
-        b.a_short_jump(Opcode::JNltI, 1, 5000, 4);
-        b.ab(Opcode::Inc, 1, 1);
-        b.raw(Insn::new(Opcode::JmpBack, 0, 0, hint, 1));
-        b.a(Opcode::Return, 1);
-        let mut unit = b.finish(UnitLayout {
-            filename: Some("poll.js".into()),
-            ..layout(2)
-        });
-        unit.metadata_mut().positions = [
-            SourcePosition {
-                pc: 2,
-                line: 6,
-                column: 1,
-            },
-            SourcePosition {
-                pc: 3,
-                line: 7,
-                column: 3,
-            },
-        ]
-        .into();
-        let root = runtime.publish(unit).unwrap();
-        let thrown = run(&mut runtime, root).unwrap_err();
-        let summary = runtime.thrown_summary(thrown.0).unwrap();
-        assert_eq!(summary.message.as_deref(), Some("interrupted"));
-        let stack = summary.stack.unwrap();
-        assert!(stack.contains("poll.js:7:3"), "{stack}");
-    }
 }
 
 #[test]

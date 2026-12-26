@@ -4146,7 +4146,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             self.builder.patch_target(at, label);
         }
 
-        let mut block_end = self.builder.pc() as usize;
         // 2. Emit store stubs for spilled `ForInNext` / `Gosub`.
         for i in 0..self.store_stubs.len() {
             let (at, reg, dest_loc, target) = self.store_stubs[i];
@@ -4416,13 +4415,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             source: source_bytes,
             filename: self.cache.filename.clone(),
         });
-        // Only the body has HIR block boundaries. Leave the prologue and
-        // out-of-line stubs alone. Each block belongs to one handler region.
-        for &bb in self.rpo.iter().rev() {
-            let start = self.block_pc[bb.index()].expect("emitted block") as usize;
-            hint_dispatch(&mut unit.code[start..block_end]);
-            block_end = start;
-        }
         if !positions.is_empty() || definition.is_some() || !self.direct_eval_sites.is_empty() {
             let meta = unit.metadata_mut();
             meta.positions = positions;
@@ -4652,37 +4644,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             Box::<[SourcePosition]>::from(self.positions.as_slice())
         };
         Ok((boxed, definition))
-    }
-}
-
-/// A pair uses the consumer's spare `c` byte. A chain uses the first
-/// Add's spare `imm` for the number of following operations. Keep every
-/// instruction and PC, including on image reload.
-/// Interior targets emitted by the backend are after a branch (edge moves
-/// or an inverted loop header), never after one of these producers.
-fn hint_dispatch(block: &mut [Insn]) {
-    use Opcode::*;
-    for i in 1..block.len() {
-        let prev = block[i - 1];
-        let next = block[i];
-        match (prev.op, next.op) {
-            (Inc, JmpBack) => block[i].c = 1,
-            (CheckInit, Mov) | (Add | AddI | Sub | SubI, BitOrI) if prev.a == next.b => {
-                block[i].c = 1;
-            }
-            (Add, Mul) if i >= 3 => {
-                let chain = &block[i - 3..=i];
-                if chain[0].op == Add
-                    && chain[1].op == Mul
-                    && chain
-                        .windows(2)
-                        .all(|w| w[0].a == w[1].b || w[0].a == w[1].c)
-                {
-                    block[i - 3].imm = 3;
-                }
-            }
-            _ => {}
-        }
     }
 }
 
