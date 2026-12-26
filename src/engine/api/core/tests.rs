@@ -1022,7 +1022,7 @@ runChain(chainObj);
     let stack_key =
         super::PropertyKey::from_js_string(crate::engine::value::JsString::from_static("stack"));
     let stack = ctx
-        .get_property(&exc.as_object().unwrap(), &stack_key)
+        .get_property(exc.as_object().unwrap(), &stack_key)
         .unwrap();
     let stack_text = ctx.to_js_string(&stack).unwrap().to_utf8_lossy();
     assert!(
