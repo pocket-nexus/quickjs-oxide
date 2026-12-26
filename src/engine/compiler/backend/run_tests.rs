@@ -245,12 +245,11 @@ const NOT_EMITTED: &[Opcode] = &[
 ];
 
 /// Opcodes only emitted on unspilled register windows:
-/// - `ConcatN` falls back to pairwise `Add` whenever `layout.temps_spilled()` is true.
-/// - `Swap` breaks cycles in parallel moves when a consecutive call/literal window
-///   overlaps live/dead temp slots; under `register-stress` every consecutive run
-///   targets the disjoint `SCRATCH` pool above temps, so no window cycle occurs.
+/// `ConcatN` falls back to pairwise `Add` whenever `layout.temps_spilled()` is true.
+/// (`Swap` remains reachable under `register-stress` through multi-parameter block
+/// edge moves such as grouped optional-chain calls `(o.x?.m)()`, which `calls.js` covers.)
 #[cfg(feature = "register-stress")]
-const NOT_EMITTED_UNDER_REGISTER_STRESS: &[Opcode] = &[Opcode::Swap, Opcode::ConcatN];
+const NOT_EMITTED_UNDER_REGISTER_STRESS: &[Opcode] = &[Opcode::ConcatN];
 
 /// The corpus and probes lower to every opcode the lowering can emit, so the
 /// comparison with the recorded outputs runs each of them at least once.

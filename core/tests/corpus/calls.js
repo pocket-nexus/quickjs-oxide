@@ -29,3 +29,7 @@ try { var notFn = 5; notFn(); } catch (e) { print(e instanceof TypeError, e.mess
 try { ({}).missing(); } catch (e) { print(e instanceof TypeError); }
 function depth(n) { return n === 0 ? 0 : 1 + depth(n - 1); }
 print(depth(3000));
+function optMethodCall(o, v) { return (o.x?.m)(v); }
+var optTarget = { name: 'opt', m: function (v) { return (this === optTarget) + ':' + this.name + ':' + v; } };
+print(optMethodCall({ x: optTarget }, 7));
+try { optMethodCall({}, 7); } catch (e) { print(e instanceof TypeError); }
