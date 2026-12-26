@@ -161,7 +161,11 @@ check nothing.
 - The relational compare-jumps have negated forms (`JNlt`, `JNlte`, `JNgt`,
   `JNgte`): `if (!(a < b))` is not `a >= b` when an operand is NaN.
 - A handler entry stores the register the thrown value lands in.
-- `CheckInit` carries the binding's key for the `ReferenceError` message.
+- `CheckInit` and `CheckInitMov` carry the binding's key for the
+  `ReferenceError` message. `CheckInitMov` copies a checked local into the
+  destination on success.
+- `IncBack` leaves the following `JmpBack` addressable, including for a
+  due interrupt poll or an increment requiring JavaScript conversion.
 - `NewArray a, b, imm` takes its elements from the `imm` registers starting at
   `b`.
 - `Swap` exchanges two registers, for cyclic block-edge moves. `DeclareGlobal`,

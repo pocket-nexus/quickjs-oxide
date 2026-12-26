@@ -487,6 +487,11 @@ opcodes! {
     InitField: ABKey,
     /// Publishes the completed shape at the NewObjectLit instruction `imm`.
     FinishObjectLit: AInt,
+    /// `a = b` after checking `b` for the TDZ marker. The key names the binding.
+    CheckInitMov: ABKey,
+    /// An increment immediately before a loop back edge. The jump retains
+    /// its own PC for direct entry, slow increments and interrupt polls.
+    IncBack: AB,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in

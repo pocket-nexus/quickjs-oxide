@@ -153,6 +153,51 @@ fn execution_failure_occurs_after_successful_admission() {
 }
 
 #[test]
+fn a_checked_move_relocates_its_key_and_preserves_the_fault_position() {
+    use quickjs_oxide::engine::api::image::compile_script_for_runtime;
+
+    let source = br#"function work(early) {
+        if (early.value) return limit;
+        let limit = 5;
+        var n = 0;
+        while (n < limit) { n++; }
+        return n;
+    }
+    if (work(false) !== 5) throw 1;
+    work({value: true});"#;
+    let image = compile_script_image(source, "checked.js").unwrap();
+    let mut direct = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = compile_script_for_runtime(&mut direct, source, "checked.js").unwrap();
+    let err = direct.run_script(script).unwrap_err();
+    let expected = direct.thrown_summary(err.0).unwrap();
+    assert!(expected.message.as_deref().unwrap().contains("limit"));
+    assert!(
+        expected
+            .stack
+            .as_deref()
+            .unwrap()
+            .contains("checked.js:2:18"),
+        "{:?}",
+        expected.stack
+    );
+
+    let mut loaded = Runtime::new(RuntimeOptions::default()).unwrap();
+    loaded
+        .heap_mut()
+        .intern_pinned("different atom order")
+        .unwrap();
+    let script = loaded.load_image(&image).unwrap();
+    assert_eq!(
+        oxide_core::bytecode::image::encode_script(&loaded, script).unwrap(),
+        image
+    );
+    let err = loaded.run_script(script).unwrap_err();
+    let actual = loaded.thrown_summary(err.0).unwrap();
+    assert_eq!(actual.message, expected.message);
+    assert_eq!(actual.stack, expected.stack);
+}
+
+#[test]
 fn numeric_operations_round_trip_and_a_late_coercion_keeps_its_pc() {
     use quickjs_oxide::engine::api::image::compile_script_for_runtime;
 

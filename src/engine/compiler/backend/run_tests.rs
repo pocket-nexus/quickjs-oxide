@@ -44,6 +44,25 @@ fn run_with(source: &str, setup: impl FnOnce(&mut Runtime)) -> (String, u64) {
 }
 
 #[test]
+fn back_edge_increments_commit_once_before_the_next_test() {
+    let source = r#"
+        function count(n, limit) {
+            let end = limit;
+            while (n < end) { n++; }
+            return n;
+        }
+        var calls = 0;
+        let obj = { valueOf() { calls++; return 4; } };
+        print(count(2147483647, 2147483648), count(-0, 2), count("2", 4));
+        print(count(obj, 6), calls, count(2n, 4n) === 4n);
+        try {
+            count({ valueOf() { if (++calls === 4) throw 42; return 4; } }, 6);
+        } catch (e) { print(e, calls); }
+    "#;
+    assert_eq!(run_on_core(source), "2147483648 2 4\n6 2 true\n42 4\n");
+}
+
+#[test]
 fn integer_masks_preserve_overflow_coercions_and_tdz_errors() {
     let source = r#"
         function add(x, y) { return (x + y) | 0; }

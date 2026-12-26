@@ -2105,7 +2105,7 @@ fn top_frame(frames: &[Frame]) -> Frame {
 #[inline(never)]
 fn local_binding_error(cx: &mut Cx<'_>, insn: Insn) -> Throw {
     match insn.op {
-        Opcode::CheckInit | Opcode::CheckCellInit => {
+        Opcode::CheckInit | Opcode::CheckInitMov | Opcode::CheckCellInit => {
             key_error(cx, ErrorKind::Reference, insn, "", " is not initialized")
         }
         Opcode::ThrowConstAssign => key_error(cx, ErrorKind::Type, insn, "'", "' is read-only"),
@@ -2308,6 +2308,14 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         reg!(insn.a) = Value::object(current_frame!().function);
                         continue 'dispatch;
                     }
+                    Opcode::CheckInitMov => {
+                        let value = reg!(insn.b);
+                        if !value.is_empty() {
+                            reg!(insn.a) = value;
+                            continue 'dispatch;
+                        }
+                        Err(local_binding_error(cx, unit.resolve(*insn)))
+                    }
                     Opcode::CheckInit => {
                         if !reg!(insn.a).is_empty() {
                             continue 'dispatch;
@@ -2324,6 +2332,22 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             && let Some(value) = i.checked_add(1)
                         {
                             reg!(insn.a) = Value::int32(value);
+                            continue 'dispatch;
+                        }
+                        write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
+                    }
+                    Opcode::IncBack => {
+                        let x = reg!(insn.b);
+                        if let Some(i) = x.as_int32()
+                            && let Some(value) = i.checked_add(1)
+                        {
+                            reg!(insn.a) = Value::int32(value);
+                            // Leave a due poll to the actual jump. Check the
+                            // successor even for hand-built and reloaded code.
+                            if cx.heap.vm.poll > 1 && code[pc].op == Opcode::JmpBack {
+                                cx.heap.vm.poll -= 1;
+                                pc = code[pc].imm as usize;
+                            }
                             continue 'dispatch;
                         }
                         write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
