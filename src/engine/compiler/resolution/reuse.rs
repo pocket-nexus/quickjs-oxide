@@ -223,9 +223,13 @@ pub(in crate::engine::compiler) struct ResolvedIdentEntry {
 /// Compact per-function Pass-1 resolution cache stored on a skeleton
 /// [`HirFunction`] and consumed/dropped by Pass-2 `resolve_single_function_hir`.
 ///
-/// Packs `scope_count` (29 bits) + flags (3 bits) into one `u32` so the entire
-/// struct is 24 bytes in non-test builds with zero padding and at most one heap
-/// allocation (zero allocation when empty), retaining no `VReg`s or `SummaryRef`s.
+/// Packs `scope_count` (29 bits) + flags (3 bits) into one `u32` alongside
+/// `closure_count: u16`, `import_meta_slot: u16`, and
+/// `entries: Box<[ResolvedIdentEntry]>` (`2 * size_of::<usize>()` bytes) so the
+/// entire struct is `2 * size_of::<usize>() + 8` bytes in non-test builds
+/// (`24 B` on 64-bit, `16 B` on 32-bit targets such as `wasm32-unknown-unknown`)
+/// with zero padding and at most one heap allocation (zero allocation when
+/// empty), retaining no `VReg`s or `SummaryRef`s.
 #[derive(Debug)]
 pub(in crate::engine::compiler) struct ResolvedRefCache {
     entries: Box<[ResolvedIdentEntry]>,
@@ -236,8 +240,21 @@ pub(in crate::engine::compiler) struct ResolvedRefCache {
     live_guard: stats::CacheLiveGuard,
 }
 
+const RESOLVED_REF_CACHE_METADATA_BYTES: usize =
+    size_of::<u32>() + size_of::<u16>() + size_of::<u16>();
+const EXPECTED_NON_TEST_CACHE_SIZE: usize =
+    size_of::<Box<[ResolvedIdentEntry]>>() + RESOLVED_REF_CACHE_METADATA_BYTES;
+
 #[cfg(not(test))]
-const _: () = assert!(size_of::<ResolvedRefCache>() == 24);
+const _: () = {
+    assert!(size_of::<Box<[ResolvedIdentEntry]>>() == 2 * size_of::<usize>());
+    assert!(RESOLVED_REF_CACHE_METADATA_BYTES == 8);
+    assert!(size_of::<ResolvedRefCache>() == EXPECTED_NON_TEST_CACHE_SIZE);
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<ResolvedRefCache>() == 24);
+    #[cfg(target_pointer_width = "32")]
+    assert!(size_of::<ResolvedRefCache>() == 16);
+};
 
 impl Default for ResolvedRefCache {
     #[inline]
@@ -1116,12 +1133,23 @@ mod tests {
     fn compact_entry_and_target_sizes() {
         assert_eq!(size_of::<ResolvedIdentTarget>(), 4);
         assert_eq!(size_of::<ResolvedIdentEntry>(), 12);
-        // Non-test build enforces exact 24 bytes via compile-time const assert;
-        // test build adds `CacheLiveGuard` for Drop-based release verification.
+        assert_eq!(
+            size_of::<Box<[ResolvedIdentEntry]>>(),
+            2 * size_of::<usize>()
+        );
+        assert_eq!(RESOLVED_REF_CACHE_METADATA_BYTES, 8);
+        // Non-test builds enforce exact `2 * size_of::<usize>() + 8` bytes
+        // (24 B on 64-bit, 16 B on 32-bit / wasm32) via compile-time const
+        // asserts; test builds add `CacheLiveGuard` for Drop-based release
+        // verification.
         assert_eq!(
             size_of::<ResolvedRefCache>() - size_of::<stats::CacheLiveGuard>(),
-            24
+            EXPECTED_NON_TEST_CACHE_SIZE
         );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(EXPECTED_NON_TEST_CACHE_SIZE, 24);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(EXPECTED_NON_TEST_CACHE_SIZE, 16);
     }
 
     #[test]
