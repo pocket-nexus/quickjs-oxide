@@ -55,23 +55,54 @@ pub(super) fn function(source: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// Under `register-stress`, every function enters Tier 3 and starts with
+/// `NewSpill spill, <slots>`. Strip that single prologue instruction in stress
+/// mode while keeping default mode strict (no `NewSpill` allowed).
+fn body_after_stress_prologue(code: &[String]) -> &[String] {
+    if cfg!(feature = "register-stress") {
+        assert!(
+            code.first()
+                .is_some_and(|line| line.starts_with("NewSpill spill, ")),
+            "expected NewSpill prologue under register-stress: {code:#?}"
+        );
+        &code[1..]
+    } else {
+        code
+    }
+}
+
 #[test]
 fn locals_are_read_in_place_and_results_retarget_into_locals() {
     let code = function(
         "function work(n) { var sum = 0; while (n > 0) { sum = sum + 1; n = n - 1; } return sum; }",
         "work",
     );
-    assert_eq!(
-        code,
-        [
-            "LoadInt l0, 0",
-            "JNgtI p0, 0, @5",
-            "AddI l0, l0, 1",
-            "SubI p0, p0, 1",
-            "JGtI p0, 0, @2",
-            "Return l0",
-        ]
-    );
+    if cfg!(feature = "register-stress") {
+        assert_eq!(
+            code,
+            [
+                "NewSpill spill, 0",
+                "LoadInt l0, 0",
+                "JNgtI p0, 0, @6",
+                "AddI l0, l0, 1",
+                "SubI p0, p0, 1",
+                "JGtI p0, 0, @3",
+                "Return l0",
+            ]
+        );
+    } else {
+        assert_eq!(
+            code,
+            [
+                "LoadInt l0, 0",
+                "JNgtI p0, 0, @5",
+                "AddI l0, l0, 1",
+                "SubI p0, p0, 1",
+                "JGtI p0, 0, @2",
+                "Return l0",
+            ]
+        );
+    }
 }
 
 #[test]
@@ -82,24 +113,41 @@ fn a_counted_loop_is_a_compare_jump_and_an_increment() {
     );
     // One dispatch per iteration besides the body: the back edge repeats
     // the fused compare-jump, negated; `i++` is one increment in place.
-    assert_eq!(
-        code,
-        [
-            "LoadInt l0, 0",
-            "LoadInt l1, 0",
-            "JNlt l1, p0, @6",
-            "Add l0, l0, l1",
-            "Inc l1, l1",
-            "JLt l1, p0, @3",
-            "Return l0",
-        ]
-    );
+    if cfg!(feature = "register-stress") {
+        assert_eq!(
+            code,
+            [
+                "NewSpill spill, 0",
+                "LoadInt l0, 0",
+                "LoadInt l1, 0",
+                "JNlt l1, p0, @7",
+                "Add l0, l0, l1",
+                "Inc l1, l1",
+                "JLt l1, p0, @4",
+                "Return l0",
+            ]
+        );
+    } else {
+        assert_eq!(
+            code,
+            [
+                "LoadInt l0, 0",
+                "LoadInt l1, 0",
+                "JNlt l1, p0, @6",
+                "Add l0, l0, l1",
+                "Inc l1, l1",
+                "JLt l1, p0, @3",
+                "Return l0",
+            ]
+        );
+    }
 }
 
 #[test]
 fn prefix_element_reads_keep_both_fault_positions() {
     let code = function("function f(a,k) { return a[++k]; }", "f");
-    assert_eq!(code[..2], ["IncGetElem p1, p1", "GetElem t0, p0, p1"]);
+    let body = body_after_stress_prologue(&code);
+    assert_eq!(body[..2], ["IncGetElem p1, p1", "GetElem t0, p0, p1"]);
     let code = function("function f(a,k) { return a[k++]; }", "f");
     assert!(!code.iter().any(|line| line.starts_with("IncGetElem")));
 }
@@ -107,8 +155,9 @@ fn prefix_element_reads_keep_both_fault_positions() {
 #[test]
 fn rule_two_reads_the_old_value_before_a_write() {
     let code = function("function f(x) { return x + (x = 2); }", "f");
+    let body = body_after_stress_prologue(&code);
     assert_eq!(
-        code[..3],
+        body[..3],
         [
             "Mov t0, p0".to_owned(),
             "LoadInt p0, 2".to_owned(),
@@ -118,9 +167,10 @@ fn rule_two_reads_the_old_value_before_a_write() {
 
     // As an expression, the old value of `x++` is live.
     let code = function("function g(x) { x = x++ + x; return x; }", "g");
+    let body = body_after_stress_prologue(&code);
     // The old x is copied before the increment writes it back.
     assert_eq!(
-        code[..3],
+        body[..3],
         [
             "ToNumeric t0, p0".to_owned(),
             "Inc p0, t0".to_owned(),
@@ -137,7 +187,8 @@ fn lexical_reads_check_the_tdz_once_per_block() {
         .filter(|line| line.starts_with("CheckInit"))
         .count();
     assert!(checks <= 2, "{code:#?}");
-    assert!(code[0].starts_with("LoadEmpty"), "{code:#?}");
+    let body = body_after_stress_prologue(&code);
+    assert!(body[0].starts_with("LoadEmpty"), "{code:#?}");
 }
 
 #[test]
@@ -176,9 +227,15 @@ fn captured_parameters_are_boxed_and_outer_captures_relay() {
     let source = "function outer(a) { var b = 1; \
                   return function() { return function() { return a + b; }; }; }";
     let outer = function(source, "outer");
-    assert_eq!(outer[0], "NewCell p0, p0");
-    assert_eq!(outer[1], "NewCell l0, l0");
-    assert!(outer.contains(&"StoreCell l0, t0".to_owned()), "{outer:#?}");
+    let body = body_after_stress_prologue(&outer);
+    assert_eq!(body[0], "NewCell p0, p0");
+    assert_eq!(body[1], "NewCell l0, l0");
+    let expected_store = if cfg!(feature = "register-stress") {
+        "StoreCell l0, t3"
+    } else {
+        "StoreCell l0, t0"
+    };
+    assert!(outer.contains(&expected_store.to_owned()), "{outer:#?}");
     let units = disassemble(source);
     let innermost = units.last().unwrap();
     assert!(innermost.contains("capture c0 <- parent c0"), "{innermost}");
@@ -197,11 +254,19 @@ fn calls_overlap_the_callee_window() {
         code.contains(&"GetGlobal t0, .unit, ic0".to_owned()),
         "{code:#?}"
     );
-    assert!(code.contains(&"Call t0, t0, 0".to_owned()), "{code:#?}");
+    if cfg!(feature = "register-stress") {
+        // Under `register-stress`, calls stage arguments in the disjoint scratch
+        // pool (`t3..`) while still retargeting the result into `t0`.
+        assert!(code.contains(&"Mov t3, t0".to_owned()), "{code:#?}");
+        assert!(code.contains(&"Call t0, t3, 0".to_owned()), "{code:#?}");
+    } else {
+        assert!(code.contains(&"Call t0, t0, 0".to_owned()), "{code:#?}");
+    }
     assert!(code.contains(&"Add l0, l0, t0".to_owned()), "{code:#?}");
 
     // When a computed LHS temp (`o.x`) is live across the call at `t0`, the
-    // callee window shifts above it to `t1`.
+    // callee window shifts above it to `t1` (or the scratch pool under
+    // `register-stress`).
     let nested = function(
         "function unit() { return 1; } function g(o) { return o.x + unit(); }",
         "g",
@@ -214,22 +279,42 @@ fn calls_overlap_the_callee_window() {
         nested.contains(&"GetGlobal t1, .unit, ic1".to_owned()),
         "{nested:#?}"
     );
-    assert!(nested.contains(&"Call t1, t1, 0".to_owned()), "{nested:#?}");
+    if cfg!(feature = "register-stress") {
+        assert!(nested.contains(&"Mov t3, t1".to_owned()), "{nested:#?}");
+        assert!(nested.contains(&"Call t1, t3, 0".to_owned()), "{nested:#?}");
+    } else {
+        assert!(nested.contains(&"Call t1, t1, 0".to_owned()), "{nested:#?}");
+    }
     assert!(nested.contains(&"Add t0, t0, t1".to_owned()), "{nested:#?}");
 
     let code = function("function m(o) { return o.f(1, 2); }", "m");
-    // The method is read from the receiver in place into `t1`; the receiver is
-    // copied to `t0` (the base of the call window) with zero extra moves.
-    assert_eq!(
-        code[..5],
-        [
-            "GetField t1, p0, .f, ic0".to_owned(),
-            "Mov t0, p0".to_owned(),
-            "LoadInt t2, 1".to_owned(),
-            "LoadInt t3, 2".to_owned(),
-            "CallMethod t0, t0, 2".to_owned(),
-        ]
-    );
+    let body = body_after_stress_prologue(&code);
+    if cfg!(feature = "register-stress") {
+        assert_eq!(
+            body[..6],
+            [
+                "GetField t1, p0, .f, ic0".to_owned(),
+                "Mov t3, p0".to_owned(),
+                "Mov t4, t1".to_owned(),
+                "LoadInt t5, 1".to_owned(),
+                "LoadInt t6, 2".to_owned(),
+                "CallMethod t0, t3, 2".to_owned(),
+            ]
+        );
+    } else {
+        // The method is read from the receiver in place into `t1`; the receiver is
+        // copied to `t0` (the base of the call window) with zero extra moves.
+        assert_eq!(
+            body[..5],
+            [
+                "GetField t1, p0, .f, ic0".to_owned(),
+                "Mov t0, p0".to_owned(),
+                "LoadInt t2, 1".to_owned(),
+                "LoadInt t3, 2".to_owned(),
+                "CallMethod t0, t0, 2".to_owned(),
+            ]
+        );
+    }
 }
 
 #[test]
@@ -239,8 +324,14 @@ fn constructors_record_their_this_slots() {
     assert!(constructor.contains("this slots 2"), "{constructor}");
     let root = &units[0];
     // The result of the statement retargets into the script's completion
-    // local.
-    assert!(root.contains("New                 l0, t0, 1, ic"), "{root}");
+    // local (with the constructor call window in `t0`, or scratch `t3` under
+    // `register-stress`).
+    let expected_new = if cfg!(feature = "register-stress") {
+        "New                 l0, t3, 1, ic"
+    } else {
+        "New                 l0, t0, 1, ic"
+    };
+    assert!(root.contains(expected_new), "{root}");
 }
 
 #[test]
@@ -249,15 +340,18 @@ fn literals_reserve_their_slots_and_elements() {
         "function f(a) { var o = {x: 1, y: a}; return [a, 2, o]; }",
         "f",
     );
-    assert_eq!(code[0], "NewObjectLit t0, 2, ic0");
+    let body = body_after_stress_prologue(&code);
+    assert_eq!(body[0], "NewObjectLit t0, 2, ic0");
     assert!(
         code.contains(&"InitField t0, p0, .y".to_owned()),
         "{code:#?}"
     );
-    assert!(
-        code.contains(&"NewArray t0, [t0..t2]".to_owned()),
-        "{code:#?}"
-    );
+    let expected_array = if cfg!(feature = "register-stress") {
+        "NewArray t0, [t3..t5]"
+    } else {
+        "NewArray t0, [t0..t2]"
+    };
+    assert!(code.contains(&expected_array.to_owned()), "{code:#?}");
 }
 
 #[test]
@@ -510,33 +604,44 @@ fn call_plans_and_slot_reuse_stay_compact() {
             .map(|(_, u)| u)
             .unwrap_or_else(|| panic!("missing child {name}"))
     };
-    let set_v = find_unit("setV");
-    assert_eq!(
-        set_v.code.len(),
-        2,
-        "setV should be SetField + ReturnUndefined"
-    );
-    assert_eq!(set_v.code[0].op, Opcode::SetField);
-    assert_eq!(set_v.code[1].op, Opcode::ReturnUndefined);
+    fn body_code(unit: &oxide_core::bytecode::CodeUnit) -> &[oxide_core::bytecode::Insn] {
+        if cfg!(feature = "register-stress") {
+            assert_eq!(
+                unit.code.first().map(|i| i.op),
+                Some(Opcode::NewSpill),
+                "expected NewSpill prologue under register-stress"
+            );
+            &unit.code[1..]
+        } else {
+            &unit.code
+        }
+    }
 
-    let transfer = find_unit("transfer");
+    let set_v = body_code(find_unit("setV"));
+    assert_eq!(set_v.len(), 2, "setV should be SetField + ReturnUndefined");
+    assert_eq!(set_v[0].op, Opcode::SetField);
+    assert_eq!(set_v[1].op, Opcode::ReturnUndefined);
+
+    let transfer = body_code(find_unit("transfer"));
     assert_eq!(
-        transfer.code.len(),
+        transfer.len(),
         3,
         "transfer should be GetField + SetField + ReturnUndefined"
     );
-    assert_eq!(transfer.code[2].op, Opcode::ReturnUndefined);
+    assert_eq!(transfer[2].op, Opcode::ReturnUndefined);
 
-    let is_held = find_unit("isHeld");
+    let is_held = body_code(find_unit("isHeld"));
     assert_eq!(
-        is_held.code.len(),
+        is_held.len(),
         10,
         "isHeld should emit compact 10-insn JTrue pattern without redundant JFalse+Jmp: {:?}",
-        is_held.code.iter().map(|i| i.op).collect::<Vec<_>>()
+        is_held.iter().map(|i| i.op).collect::<Vec<_>>()
     );
-    assert_eq!(is_held.code[5].op, Opcode::JTrue);
+    assert_eq!(is_held[5].op, Opcode::JTrue);
 
-    // 2. call0 probe keeps exact register count without an unused clearing slot.
+    // 2. call0 probe keeps exact register count without an unused clearing slot
+    //    (under `register-stress`, Tier 3 adds 1 spill + 2 temp + 8 scratch
+    //    slots on top of the 4 prefix registers = 15).
     let call0_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/performance/probes/fixed/call0.js");
     let call0_src = std::fs::read_to_string(&call0_path).unwrap();
@@ -547,9 +652,14 @@ fn call_plans_and_slot_reuse_stay_compact() {
         .find(|(id, _)| call0_rt.disassemble(*id).starts_with("work:"))
         .map(|(_, u)| u)
         .expect("missing work");
+    let max_work_regs = if cfg!(feature = "register-stress") {
+        15
+    } else {
+        5
+    };
     assert!(
-        work.register_count <= 5,
-        "call0 work() should not waste temp registers: got {}",
+        work.register_count <= max_work_regs,
+        "call0 work() should not waste temp registers: got {} (limit {max_work_regs})",
         work.register_count
     );
 
@@ -566,12 +676,25 @@ fn call_plans_and_slot_reuse_stay_compact() {
         .units()
         .find(|(id, _)| *id == seq_root)
         .expect("missing seq root");
-    assert!(
-        seq_unit.register_count < 64 && seq_unit.spill_register == NO_SPILL,
-        "sequential try/catch + for-of should pool slots: registers={} spill_register={}",
-        seq_unit.register_count,
-        seq_unit.spill_register
-    );
+    if cfg!(feature = "register-stress") {
+        assert!(
+            seq_unit.register_count < 64
+                && seq_unit.spill_register != NO_SPILL
+                && seq_unit.spill_slots < 64,
+            "sequential try/catch + for-of should pool slots under register-stress: \
+             registers={} spill_register={} spill_slots={}",
+            seq_unit.register_count,
+            seq_unit.spill_register,
+            seq_unit.spill_slots
+        );
+    } else {
+        assert!(
+            seq_unit.register_count < 64 && seq_unit.spill_register == NO_SPILL,
+            "sequential try/catch + for-of should pool slots: registers={} spill_register={}",
+            seq_unit.register_count,
+            seq_unit.spill_register
+        );
+    }
 }
 
 #[test]
