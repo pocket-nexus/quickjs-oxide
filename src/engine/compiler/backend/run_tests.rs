@@ -244,6 +244,14 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::ImportCall,
 ];
 
+/// Opcodes only emitted on unspilled register windows:
+/// - `ConcatN` falls back to pairwise `Add` whenever `layout.temps_spilled()` is true.
+/// - `Swap` breaks cycles in parallel moves when a consecutive call/literal window
+///   overlaps live/dead temp slots; under `register-stress` every consecutive run
+///   targets the disjoint `SCRATCH` pool above temps, so no window cycle occurs.
+#[cfg(feature = "register-stress")]
+const NOT_EMITTED_UNDER_REGISTER_STRESS: &[Opcode] = &[Opcode::Swap, Opcode::ConcatN];
+
 /// The corpus and probes lower to every opcode the lowering can emit, so the
 /// comparison with the recorded outputs runs each of them at least once.
 #[test]
@@ -258,7 +266,18 @@ fn corpus_covers_every_emitted_opcode() {
     }
     let missing: Vec<&str> = Opcode::ALL
         .iter()
-        .filter(|op| !seen.contains(*op) && !NOT_EMITTED.contains(op))
+        .filter(|op| {
+            !seen.contains(*op) && !NOT_EMITTED.contains(op) && {
+                #[cfg(feature = "register-stress")]
+                {
+                    !NOT_EMITTED_UNDER_REGISTER_STRESS.contains(op)
+                }
+                #[cfg(not(feature = "register-stress"))]
+                {
+                    true
+                }
+            }
+        })
         .map(|op| op.name())
         .collect();
     assert!(missing.is_empty(), "not covered: {missing:?}");
