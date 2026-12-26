@@ -452,7 +452,7 @@ pub(crate) fn optimize_on_demand(
                 HirOp::GetLocal { check: false, .. }
                     | HirOp::Copy(_)
                     | HirOp::Unary {
-                        op: UnaryOp::Not | UnaryOp::IsUndefinedOrNull,
+                        op: UnaryOp::Not,
                         ..
                     }
                     | HirOp::Compare {
@@ -557,10 +557,6 @@ fn eval_op(
         }
         HirOp::Unary { op, src } => match (op, vreg_val[src.index()]) {
             (UnaryOp::Not, v) => v.truthy().map_or(Lattice::Bottom, |b| Lattice::Bool(!b)),
-            (UnaryOp::IsUndefinedOrNull, Lattice::Undefined | Lattice::Null) => Lattice::Bool(true),
-            (UnaryOp::IsUndefinedOrNull, Lattice::Int(_) | Lattice::Bool(_)) => {
-                Lattice::Bool(false)
-            }
             (UnaryOp::BitNot, Lattice::Int(n)) => Lattice::Int(!n),
             (UnaryOp::Neg, Lattice::Int(n)) if n != 0 && n != i32::MIN => Lattice::Int(-n),
             (UnaryOp::Inc, Lattice::Int(n)) => {

@@ -211,7 +211,6 @@ pub(crate) fn verify_function(f: &HirFunction) -> Result<(), VerifyError> {
                 | HirOp::DefineField { name: idx, .. }
                 | HirOp::DeleteField { name: idx, .. }
                 | HirOp::SetName { name: idx, .. }
-                | HirOp::GetRef { name: idx, .. }
                 | HirOp::PutRef { name: idx, .. }
                 | HirOp::ThrowConstAssign(idx)
                 | HirOp::ThrowRedeclaration(idx) => {

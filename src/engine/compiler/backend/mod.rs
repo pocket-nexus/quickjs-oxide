@@ -2567,7 +2567,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                     UnaryOp::TypeOf => Opcode::TypeOf,
                     UnaryOp::ToPropKey => Opcode::ToPropertyKey,
                     UnaryOp::ToObject => Opcode::ToObject,
-                    UnaryOp::IsUndefinedOrNull => Opcode::IsUndefinedOrNull,
                 };
                 self.emit(|b| b.ab(core_op, d, s));
                 self.finish_dest(bb, ii, d, wide)?;
@@ -2787,25 +2786,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 let key = self.closure_key(slot)?;
                 let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
                 self.emit(|b| b.a_key(Opcode::GlobalRef, d, key));
-                self.finish_dest(bb, ii, d, wide)?;
-            }
-            HirOp::GetRef {
-                env,
-                name,
-                or_undef,
-            } => {
-                let key = self.name_key(name)?;
-                let e = self.read_vreg(env)?;
-                let (d, wide) = self.dest_for(bb, ii, insn.dst)?;
-                self.emit(|b| {
-                    b.raw(Insn::new(
-                        Opcode::GetRef,
-                        d,
-                        e,
-                        u8::from(or_undef),
-                        key.raw(),
-                    ))
-                });
                 self.finish_dest(bb, ii, d, wide)?;
             }
             HirOp::PutRef { env, name, val } => {
@@ -3833,7 +3813,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 else_block,
                 else_args,
             } => {
-                // Fused compare / nullish branch?
+                // Fused compare branch?
                 if !self.plan.fused_branches.is_empty()
                     && let Some(&fused_i) = self.plan.fused_branches.get(&bb)
                 {
@@ -4063,54 +4043,41 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         else_block: BlockId,
         next_bb: Option<BlockId>,
     ) -> Result<(), LowerError> {
-        match op {
-            HirOp::Unary {
-                op: UnaryOp::IsUndefinedOrNull,
-                src,
-            } => {
-                let s = self.read_vreg(src)?;
-                self.emit_jump(|b| b.a_jump(Opcode::JUndefinedOrNull, s, 0), then_block);
-                if next_bb != Some(else_block) {
-                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), else_block);
-                }
-                Ok(())
-            }
-            HirOp::Compare { op, lhs, rhs } => {
-                // Jump to `else_block` if `then_block` is next (so loop bodies fall straight in!).
-                let (taken_when, jump_target, fall_target) = if next_bb == Some(then_block) {
-                    (false, else_block, then_block)
-                } else {
-                    (true, then_block, else_block)
-                };
-                let short = |v: VReg| match self.plan.pure_def[v.index()] {
-                    Some(PureDef::Int(n)) => i16::try_from(n).ok(),
-                    _ => None,
-                };
-                let (cmp, reg_v, imm) = match (short(lhs), short(rhs)) {
-                    (_, Some(n)) => (op, lhs, Some(n)),
-                    (Some(n), None) => (cmp_mirrored(op), rhs, Some(n)),
-                    (None, None) => (op, lhs, None),
-                };
-                let jpc = if let Some(n) = imm {
-                    let r = self.read_vreg(reg_v)?;
-                    let jop = cmp_jump_op(cmp, taken_when, true);
-                    self.emit_jump(|b| b.a_short_jump(jop, r, n, 0), jump_target)
-                } else {
-                    let l = self.read_vreg(lhs)?;
-                    let r = self.read_vreg(rhs)?;
-                    let jop = cmp_jump_op(cmp, taken_when, false);
-                    self.emit_jump(|b| b.ab_jump(jop, l, r, 0), jump_target)
-                };
-                if self.block_pc[bb.index()] == Some(jpc) {
-                    self.block_head_exit[bb.index()] = jump_target;
-                }
-                if next_bb != Some(fall_target) {
-                    self.emit_jump(|b| b.jump(Opcode::Jmp, 0), fall_target);
-                }
-                Ok(())
-            }
-            _ => Err(LowerError::Internal("unexpected op in fused branch".into())),
+        let HirOp::Compare { op, lhs, rhs } = op else {
+            return Err(LowerError::Internal("unexpected op in fused branch".into()));
+        };
+        // Jump to `else_block` if `then_block` is next (so loop bodies fall straight in!).
+        let (taken_when, jump_target, fall_target) = if next_bb == Some(then_block) {
+            (false, else_block, then_block)
+        } else {
+            (true, then_block, else_block)
+        };
+        let short = |v: VReg| match self.plan.pure_def[v.index()] {
+            Some(PureDef::Int(n)) => i16::try_from(n).ok(),
+            _ => None,
+        };
+        let (cmp, reg_v, imm) = match (short(lhs), short(rhs)) {
+            (_, Some(n)) => (op, lhs, Some(n)),
+            (Some(n), None) => (cmp_mirrored(op), rhs, Some(n)),
+            (None, None) => (op, lhs, None),
+        };
+        let jpc = if let Some(n) = imm {
+            let r = self.read_vreg(reg_v)?;
+            let jop = cmp_jump_op(cmp, taken_when, true);
+            self.emit_jump(|b| b.a_short_jump(jop, r, n, 0), jump_target)
+        } else {
+            let l = self.read_vreg(lhs)?;
+            let r = self.read_vreg(rhs)?;
+            let jop = cmp_jump_op(cmp, taken_when, false);
+            self.emit_jump(|b| b.ab_jump(jop, l, r, 0), jump_target)
+        };
+        if self.block_pc[bb.index()] == Some(jpc) {
+            self.block_head_exit[bb.index()] = jump_target;
         }
+        if next_bb != Some(fall_target) {
+            self.emit_jump(|b| b.jump(Opcode::Jmp, 0), fall_target);
+        }
+        Ok(())
     }
 
     /// Back-edge loop inversion: if jumping back to a loop header whose first

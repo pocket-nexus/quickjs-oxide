@@ -1,6 +1,6 @@
-//! Programs lowered from the compiler's stack code and run by the core's
-//! loop.
+//! Compile scripts through register HIR and exercise the core interpreter.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use oxide_core::Runtime;
@@ -249,12 +249,7 @@ fn fixed_probes_print_their_recorded_outputs() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Opcodes no compiled program lowers to: the wide shuttles (locals and
-/// temporaries past the window live in spill slots), stack-code forms the
-/// compiler never emits (tail calls, `return_undef`, the fused `typeof`/nullish tests,
-/// a field-form `delete`), and `JUndefinedOrNull`, which fuses only the
-/// for-of iterator-close pattern. `core/tests/vm.rs` runs each of them from
-/// built units.
+/// Instructions supported by the core but never emitted by this backend.
 const NOT_EMITTED: &[Opcode] = &[
     Opcode::Nop,
     Opcode::LoadWide,
@@ -266,63 +261,65 @@ const NOT_EMITTED: &[Opcode] = &[
     Opcode::IsUndefinedOrNull,
     Opcode::TypeOfIsUndefined,
     Opcode::TypeOfIsFunction,
-    Opcode::DeleteField,
-    // Not emitted: a direct `eval` call lowers as a call of `eval`, which runs
-    // as indirect eval.
     Opcode::ThrowInternal,
-    // `new.target` is a register; the opcode remains for built units.
     Opcode::LoadNewTarget,
-    // Class constructors and methods with `super`.
-    Opcode::CheckCtor,
-    Opcode::LoadHomeObject,
-    // Accessors in literals lower through `DefineMethod` with the getter
-    // and setter flags; the opcodes remain for built units.
     Opcode::DefineGetter,
     Opcode::DefineSetter,
-    // A reference read through a prepared global reference, emitted only
-    // in a function that also calls `eval` directly.
     Opcode::GetRef,
-    // `import()` needs the module host, which the corpus's scripts run
-    // without; Test262's dynamic-import tests run it.
-    Opcode::ImportCall,
+    // Spilled temporaries force pairwise Add instead of ConcatN. Swap remains
+    // reachable through multi-parameter edge moves such as `(o.x?.m)()`.
+    #[cfg(feature = "register-stress")]
+    Opcode::ConcatN,
 ];
 
-/// Opcodes only emitted on unspilled register windows:
-/// `ConcatN` falls back to pairwise `Add` whenever `layout.temps_spilled()` is true.
-/// (`Swap` remains reachable under `register-stress` through multi-parameter block
-/// edge moves such as grouped optional-chain calls `(o.x?.m)()`, which `calls.js` covers.)
-#[cfg(feature = "register-stress")]
-const NOT_EMITTED_UNDER_REGISTER_STRESS: &[Opcode] = &[Opcode::ConcatN];
+fn collect_opcodes(source: &str, seen: &mut HashSet<Opcode>) {
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let lowered = lower_script(&mut runtime, source).unwrap();
+    for unit in runtime.code().tree(lowered.root) {
+        seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
+    }
+}
 
-/// The corpus and probes lower to every opcode the lowering can emit, so the
-/// comparison with the recorded outputs runs each of them at least once.
+/// Check emission in both directions. An exemption must also fail the test
+/// as soon as the backend starts emitting that instruction.
 #[test]
 fn corpus_covers_every_emitted_opcode() {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for (_, source) in corpus() {
-        let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
-        let lowered = lower_script(&mut runtime, &source).unwrap();
-        for unit in runtime.code().tree(lowered.root) {
-            seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
-        }
+        collect_opcodes(&source, &mut seen);
     }
-    let missing: Vec<&str> = Opcode::ALL
+    // Compile the nested function without invoking import() or requiring a module host.
+    collect_opcodes(r#"function load() { return import("x"); }"#, &mut seen);
+    let missing: HashSet<_> = Opcode::ALL
         .iter()
-        .filter(|op| {
-            !seen.contains(*op) && !NOT_EMITTED.contains(op) && {
-                #[cfg(feature = "register-stress")]
-                {
-                    !NOT_EMITTED_UNDER_REGISTER_STRESS.contains(op)
-                }
-                #[cfg(not(feature = "register-stress"))]
-                {
-                    true
-                }
-            }
-        })
-        .map(|op| op.name())
+        .copied()
+        .filter(|op| !seen.contains(op))
         .collect();
-    assert!(missing.is_empty(), "not covered: {missing:?}");
+    assert_eq!(missing, NOT_EMITTED.iter().copied().collect());
+}
+
+#[test]
+fn optional_access_and_global_references_across_eval() {
+    let source = r#"
+        var count = 1;
+        function update(obj) {
+            eval("");
+            count = count + (obj?.step ?? 1);
+            return count;
+        }
+        print(update(null), update({step: 0}), update({step: 3}), update({}));
+    "#;
+    let mut seen = HashSet::new();
+    collect_opcodes(source, &mut seen);
+    for op in [
+        Opcode::JUndefinedOrNull,
+        Opcode::GlobalRef,
+        Opcode::GetGlobal,
+        Opcode::PutRef,
+    ] {
+        assert!(seen.contains(&op), "missing {op:?} in {seen:?}");
+    }
+    assert_eq!(run_on_core(source), "2 2 5 6\n");
 }
 
 /// Measurement hook for `scripts/benchmark/bench.py slopes instructions`:

@@ -772,7 +772,7 @@ fn reused_lowering_plan_rpo_and_named_children_match_fresh_builds() {
 
     // Diverse functions exercising object literals (<=16 and >16 fields),
     // ConcatN chains (2-op and 4-op), IncGetElem, ToNumeric+Inc, fused
-    // compare/nullish branches, direct-store retargeting, try/catch, and
+    // compare branches, nullish branches, direct-store retargeting, try/catch, and
     // inferred/conflicting child names.
     let source = r#"
         function bigObj(a, b) {
