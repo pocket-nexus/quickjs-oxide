@@ -90,11 +90,13 @@ preserve the previous binary's function placement.
 
 On the same bundled-lld target, `apps/cli/qjs-layout.ld` selects the
 `vm::interp::run_at` section before the ordered text, independently of the
-crate hash. The compact unit header shortened the release loop's prologue.
-Placing the entry at 48 modulo 64 bytes keeps its first indirect dispatch
-jump at 61 modulo 64 with the pinned compiler. This adds at most 111 bytes
-of alignment and padding. When the loop or compiler changes, check the
-actual jump offset and repeat the layout diagnostic. For its 16-byte
+crate hash. With the pinned compiler the first indirect dispatch jump is
+301 bytes into the function. Placing the entry at 16 modulo 64 keeps
+the jump at 61 modulo 64 and adds at most 79 bytes of alignment and padding.
+When the loop or compiler changes, check both addresses in the release
+disassembly and repeat the layout diagnostic. Its offsets are relative to
+each binary's own text origin. Record the actual entry and jump modulo 64
+for each side before comparing placements. For the diagnostic's 16-byte
 steps, remove the fixed-alignment `--script=…/qjs-layout.ld` argument from
 **copies** of both saved link logs. Keep the original logs and binaries
 for the Sweep.
