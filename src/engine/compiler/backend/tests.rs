@@ -144,7 +144,7 @@ fn a_counted_loop_is_a_compare_jump_and_an_increment() {
 }
 
 #[test]
-fn checked_reads_and_loop_tails_are_selected_in_their_own_blocks() {
+fn checked_reads_keep_the_check_and_copy_in_one_instruction() {
     use oxide_core::Opcode;
     let (runtime, root) = lower(
         "function count(box) {
@@ -161,20 +161,6 @@ fn checked_reads_and_loop_tails_are_selected_in_their_own_blocks() {
         unit.code.iter().any(|k| k.op == Opcode::CheckInitMov),
         "{}",
         runtime.disassemble(id)
-    );
-    let pc = unit
-        .code
-        .iter()
-        .position(|k| k.op == Opcode::IncBack)
-        .unwrap_or_else(|| panic!("{}", runtime.disassemble(id))) as u32
-        + 1;
-    assert_eq!(unit.code[pc as usize].op, Opcode::JmpBack);
-    assert!(!unit.code.iter().any(|k| k.has_target() && k.imm == pc));
-    assert!(
-        !unit
-            .handlers()
-            .iter()
-            .any(|h| [h.start, h.end, h.target].contains(&pc))
     );
 }
 

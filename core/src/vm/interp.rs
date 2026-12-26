@@ -2336,22 +2336,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                         }
                         write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
                     }
-                    Opcode::IncBack => {
-                        let x = reg!(insn.b);
-                        if let Some(i) = x.as_int32()
-                            && let Some(value) = i.checked_add(1)
-                        {
-                            reg!(insn.a) = Value::int32(value);
-                            // Leave a due poll to the actual jump. Check the
-                            // successor even for hand-built and reloaded code.
-                            if cx.heap.vm.poll > 1 && code[pc].op == Opcode::JmpBack {
-                                cx.heap.vm.poll -= 1;
-                                pc = code[pc].imm as usize;
-                            }
-                            continue 'dispatch;
-                        }
-                        write!('dispatch, insn.a, ops::unary(cx, Unary::Inc, x))
-                    }
                     Opcode::IncGetElem => {
                         let insn = *insn;
                         let x = reg!(insn.b);

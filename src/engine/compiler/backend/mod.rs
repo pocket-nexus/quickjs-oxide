@@ -4155,7 +4155,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             self.builder.patch_target(at, label);
         }
 
-        let mut body_end = self.builder.pc() as usize;
         // 2. Emit store stubs for spilled `ForInNext` / `Gosub`.
         for i in 0..self.store_stubs.len() {
             let (at, reg, dest_loc, target) = self.store_stubs[i];
@@ -4425,18 +4424,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             source: source_bytes,
             filename: self.cache.filename.clone(),
         });
-        // Inspect only block tails after jump resolution. Never look through
-        // a block entry, a handler boundary or an out-of-line store stub.
-        for &bb in self.rpo.iter().rev() {
-            let start = self.block_pc[bb.index()].expect("emitted block") as usize;
-            if let [.., inc, back] = &mut unit.code[start..body_end]
-                && inc.op == Opcode::Inc
-                && back.op == Opcode::JmpBack
-            {
-                inc.op = Opcode::IncBack;
-            }
-            body_end = start;
-        }
         if !positions.is_empty() || definition.is_some() || !self.direct_eval_sites.is_empty() {
             let meta = unit.metadata_mut();
             meta.positions = positions;
