@@ -252,7 +252,12 @@ fn dict_ic_stats_counts_hits_on_dictionary_read_and_write() {
     };
     let expected: i64 = (0..500).map(|i| (if i == 0 { 0 } else { i - 1 }) + 7).sum();
     assert_eq!(out, expected.to_string());
-    if let Ok(Some(report)) = rt.ic_report(10) {
+    #[cfg(any(feature = "ic-stats", debug_assertions))]
+    {
+        let report = rt
+            .ic_report(10)
+            .expect("ic_report must succeed when ic-stats or debug assertions are enabled")
+            .expect("ic_report must return Some when ic-stats or debug assertions are enabled");
         let parse_mono = |kind: &str| -> u64 {
             report
                 .lines()
@@ -260,7 +265,7 @@ fn dict_ic_stats_counts_hits_on_dictionary_read_and_write() {
                     let parts: Vec<_> = line.split_whitespace().collect();
                     (parts.len() == 6 && parts[0] == kind).then(|| parts[1].parse::<u64>().unwrap())
                 })
-                .unwrap_or(0)
+                .unwrap_or_else(|| panic!("missing '{kind}' row in ic_report:\n{report}"))
         };
         assert!(
             parse_mono("get") >= 998,
@@ -269,6 +274,14 @@ fn dict_ic_stats_counts_hits_on_dictionary_read_and_write() {
         assert!(
             parse_mono("set") >= 499,
             "expected >= 499 Set mono hits in report:\n{report}"
+        );
+    }
+    #[cfg(not(any(feature = "ic-stats", debug_assertions)))]
+    {
+        assert_eq!(
+            rt.ic_report(10).expect("ic_report must succeed"),
+            None,
+            "ic_report should be None in release builds without ic-stats"
         );
     }
 }
