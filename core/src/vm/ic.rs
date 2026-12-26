@@ -255,9 +255,10 @@ fn length_value(length: usize) -> Value {
 }
 
 /// A `SetField` hit: a write to an existing own data property when the shape
-/// matches; a transition when the shape matches, the chain's cell holds, the
-/// slot is inside the reserved range and the object is extensible and not a
-/// prototype (whose shape change must invalidate).
+/// matches (`w1 == w0`); a dictionary own writable data write when `w1 == NONE`
+/// and the dictionary's validity cell holds; or a transition when `w1 != NONE`,
+/// the chain's cell holds, the slot is inside the reserved range and the object
+/// is extensible and not a prototype (whose shape change must invalidate).
 #[inline(always)]
 pub(crate) fn set_hit(
     objects: &mut Arena<ObjectHeader>,
@@ -275,14 +276,16 @@ pub(crate) fn set_hit(
         return false;
     }
     if entry.w1 != entry.w0 {
-        let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
-        if entry.w2 >= header.slots().len
-            || plain != flags::EXTENSIBLE
-            || !cells.get(entry.w3).valid
-        {
+        if !cells.get(entry.w3).valid {
             return false;
         }
-        header.shape = ShapeId(entry.w1);
+        if entry.w1 != NONE {
+            let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
+            if entry.w2 >= header.slots().len || plain != flags::EXTENSIBLE {
+                return false;
+            }
+            header.shape = ShapeId(entry.w1);
+        }
     }
     values.set_at(header.slots_start + entry.w2, value);
     true
@@ -1026,7 +1029,9 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
         }
         IcKind::Set => {
             found[0] = Some(Record::Shape(entry.w0));
-            found[1] = Some(Record::Shape(entry.w1));
+            if entry.w1 != NONE {
+                found[1] = Some(Record::Shape(entry.w1));
+            }
             if entry.w3 != NONE && entry.w3 != STATIC_CELL.index() {
                 found[2] = Some(Record::Cell(entry.w3));
             }

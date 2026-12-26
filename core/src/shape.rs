@@ -280,6 +280,9 @@ pub struct Dictionary {
     /// Deleting a key never needs a separate allocation for a free list.
     free_head: Option<u32>,
     next_slot: u32,
+    /// Whether this object has a prototype-chain validity cell registered in
+    /// `Heap::prototypes` for inherited reads on a dictionary receiver.
+    has_proto_cell: bool,
 }
 
 enum DictionaryEdit {
@@ -1199,12 +1202,27 @@ impl Heap {
         Ok(())
     }
 
-    /// Bumps the global generation when `object` is the global object: an
-    /// insert, remove or reflag of its dictionary moves a slot or a flag that a
-    /// global cache entry may hold.
+    /// Invalidates any cached dictionary validity cells (own and
+    /// prototype-read) and bumps the global generation when `object` is the
+    /// global object: an insert, remove, reorder or reflag of a dictionary can
+    /// move a slot, change flags, or shadow an inherited property.
     #[inline]
     fn dictionary_changed(&mut self, object: ObjectId) {
-        if self.objects.get(object.0).kind == ObjectKind::GlobalObject {
+        let header = *self.objects.get(object.0);
+        let shape = self.shapes.get_mut(header.shape.0);
+        if shape.validity.0 != NONE {
+            let cell = shape.validity;
+            shape.validity = ValidityCellId(NONE);
+            self.cells.get_mut(cell.0).valid = false;
+        }
+        let invalidate_proto = shape
+            .dictionary
+            .as_deref_mut()
+            .is_some_and(|dict| core::mem::replace(&mut dict.has_proto_cell, false));
+        if invalidate_proto {
+            self.invalidate(object);
+        }
+        if header.kind == ObjectKind::GlobalObject {
             self.bump_global_generation();
         }
     }
@@ -1503,12 +1521,19 @@ impl Heap {
             }
             let shape = self.shapes.get_mut(header.shape.0);
             shape.prototype = prototype;
-            shape.validity = ValidityCellId(NONE);
+            if shape.validity.0 != NONE {
+                let cell = shape.validity;
+                shape.validity = ValidityCellId(NONE);
+                self.cells.get_mut(cell.0).valid = false;
+            }
+            if let Some(dict) = shape.dictionary.as_deref_mut() {
+                dict.has_proto_cell = false;
+            }
         } else {
             let entries = self.shape_entries(header.shape);
             self.replay_shape(object, prototype, &entries)?;
         }
-        if header.has(flags::USED_AS_PROTOTYPE) {
+        if header.has(flags::USED_AS_PROTOTYPE) || self.prototypes.contains_key(&object) {
             if let Some(old) = old
                 && let Some(info) = self.prototypes.get_mut(&old)
             {
@@ -1707,6 +1732,75 @@ impl Heap {
         let cell = self.chain_cell_keeping(prototype, Value::object(object))?;
         // The object was rooted, so its shape is unchanged.
         self.shapes.get_mut(shape_id.0).validity = cell;
+        Ok(cell)
+    }
+
+    /// The cell guarding own property slots of a dictionary-mode `object`:
+    /// valid until `object`'s dictionary mutates or its prototype changes.
+    /// Reuses `Shape::validity` on the unshared dictionary shape.
+    pub(crate) fn dict_own_cell(&mut self, object: ObjectId) -> Result<ValidityCellId, HeapError> {
+        debug_assert!(self.is_dictionary(object));
+        let shape_id = self.objects.get(object.0).shape;
+        let current = self.shapes.get(shape_id.0).validity;
+        if current.0 != NONE && self.cells.get(current.0).valid {
+            return Ok(current);
+        }
+        let need = Need {
+            cells: 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[Value::object(object)])?;
+        let cell = ValidityCellId(
+            self.cells
+                .alloc(ValidityCell { valid: true }, &mut self.gc.room),
+        );
+        self.gc.allocated = self.gc.allocated.saturating_add(size_of::<ValidityCell>());
+        let shape_id = self.objects.get(object.0).shape;
+        self.shapes.get_mut(shape_id.0).validity = cell;
+        Ok(cell)
+    }
+
+    /// The cell guarding inherited property reads on a dictionary-mode
+    /// `object`: valid until `object` mutates, changes prototype, or any
+    /// object on its prototype chain changes. Registers `object` in
+    /// `self.prototypes` without setting `USED_AS_PROTOTYPE` (so element-hole
+    /// assumptions on prototypes are unaffected).
+    pub(crate) fn dict_chain_cell(&mut self, object: ObjectId) -> Result<ValidityCellId, HeapError> {
+        debug_assert!(self.is_dictionary(object));
+        if let Some(prototype) = self.prototype_of(object) {
+            self.ensure_prototype(prototype);
+        }
+        if let Some(cell) = self.prototypes.get(&object).and_then(|info| info.cell) {
+            if let Some(dict) = self
+                .shapes
+                .get_mut(self.objects.get(object.0).shape.0)
+                .dictionary
+                .as_deref_mut()
+            {
+                dict.has_proto_cell = true;
+            }
+            return Ok(cell);
+        }
+        let need = Need {
+            cells: 1,
+            ..Need::default()
+        };
+        self.safepoint(&need, &[Value::object(object)])?;
+        self.register_chain(object, &need)?;
+        let cell = ValidityCellId(
+            self.cells
+                .alloc(ValidityCell { valid: true }, &mut self.gc.room),
+        );
+        self.gc.allocated = self.gc.allocated.saturating_add(size_of::<ValidityCell>());
+        self.prototypes.get_mut(&object).unwrap().cell = Some(cell);
+        if let Some(dict) = self
+            .shapes
+            .get_mut(self.objects.get(object.0).shape.0)
+            .dictionary
+            .as_deref_mut()
+        {
+            dict.has_proto_cell = true;
+        }
         Ok(cell)
     }
 
