@@ -641,6 +641,277 @@ fn read_only_call_plans_fall_back_on_accessor_invalidation_and_coercion() {
     assert_eq!(result, Value::Bool(true));
 }
 
+#[test]
+fn call_plan_miss_fallback_recovers_after_method_replacement_and_isolates_sites() {
+    let runtime = Runtime::new();
+    if Runtime::GC_STRESS_AVAILABLE {
+        runtime.set_gc_stress(Some(1)).unwrap();
+    }
+    let result = runtime
+        .context()
+        .eval(
+            "function Boxed(arr) { this.elms = arr; }
+             Boxed.prototype.take = function () { return this.elms.pop(); };
+             function Plannable(v) { this.v = v; }
+             Plannable.prototype.pop = function () { return this.v; };
+             function siteA(b) { return b.take(); }
+             function siteB(b) { return b.take(); }
+             var failing = new Boxed([]);
+             var working = new Boxed(new Plannable(7));
+             var sum = 0;
+             // Drive siteA past backoff threshold and cap on native Array.prototype.pop
+             // while siteB calls the same delegate callee with a plannable JS method.
+             for (var i = 0; i < 600; ++i) {
+               failing.elms.push(i & 3);
+               sum += siteA(failing) + siteB(working);
+             }
+             // Now swap failing.elms to a plannable object and call past max cooldown (256)
+             // so siteA retries, recovers, and returns the new values on every single call.
+             failing.elms = new Plannable(11);
+             var recovered = 0;
+             for (var j = 0; j < 400; ++j) {
+               recovered += siteA(failing);
+             }
+             // Also verify target-switching between native/accessor and plannable methods.
+             var getterCalls = 0;
+             var acc = { get x() { ++getterCalls; return 5; } };
+             var plain = { x: 2 };
+             function readX(o) { return o.x; }
+             var accSum = 0;
+             for (var k = 0; k < 320; ++k) {
+               accSum += readX(k < 200 ? acc : plain);
+             }
+             sum === (600 / 4) * (0 + 1 + 2 + 3) + 600 * 7
+               && recovered === 400 * 11
+               && getterCalls === 200
+               && accSum === 200 * 5 + 120 * 2;",
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+}
+
+#[test]
+fn call_plan_merged_guards_preserve_replacement_accessors_proxies_and_write_once() {
+    let runtime = Runtime::new();
+    if Runtime::GC_STRESS_AVAILABLE {
+        runtime.set_gc_stress(Some(1)).unwrap();
+    }
+    let result = runtime
+        .context()
+        .eval(
+            "var Dir = { FORWARD: 1, BACKWARD: -1 };
+             function Constraint(v1, v2, dir) {
+               this.v1 = v1; this.v2 = v2; this.direction = dir;
+             }
+             Constraint.prototype.input = function () {
+               return this.direction == Dir.FORWARD ? this.v1 : this.v2;
+             };
+             Constraint.prototype.output = function () {
+               return this.direction == Dir.FORWARD ? this.v2 : this.v1;
+             };
+             Constraint.prototype.execute = function execute() {
+               this.output().value = this.input().value;
+             };
+             var a = { value: 10 }, b = { value: 0 };
+             var c = new Constraint(a, b, Dir.FORWARD);
+             for (var i = 0; i < 20; ++i) { a.value = i; c.execute(); }
+             var ok = b.value === 19;
+
+             // 1. Replace input() on the prototype (invalidates shared Select/Transfer).
+             var altCalls = 0;
+             var alt = { value: 77 };
+             Constraint.prototype.input = function () { ++altCalls; return alt; };
+             c.execute();
+             ok = ok && b.value === 77 && altCalls === 1;
+
+             // Restore plannable input, warm again, then replace output on instance.
+             Constraint.prototype.input = function () {
+               return this.direction == Dir.FORWARD ? this.v1 : this.v2;
+             };
+             for (var i = 0; i < 10; ++i) { a.value = 100 + i; c.execute(); }
+             ok = ok && b.value === 109;
+             var otherOut = { value: 0 };
+             c.output = function () { return otherOut; };
+             a.value = 123;
+             c.execute();
+             ok = ok && otherOut.value === 123 && b.value === 109;
+             delete c.output;
+
+             // 2. Setter on output().value: must run exactly once and not replay on throw.
+             var setCalls = 0;
+             var throwingOut = {};
+             Object.defineProperty(throwingOut, 'value', {
+               set: function (v) { ++setCalls; throw new RangeError('boom:' + v); }
+             });
+             var c2 = new Constraint({ value: 55 }, throwingOut, Dir.FORWARD);
+             try { c2.execute(); ok = false; } catch (e) {
+               ok = ok && e instanceof RangeError && e.message === 'boom:55' && setCalls === 1;
+             }
+
+             // 3. Proxy receiver on delegated/chained calls observes every get trap.
+             var trapLog = [];
+             var target = new Constraint({ value: 33 }, { value: 0 }, Dir.FORWARD);
+             var proxy = new Proxy(target, {
+               get: function (t, prop, r) {
+                 trapLog.push(String(prop));
+                 return Reflect.get(t, prop, t);
+               }
+             });
+             proxy.execute();
+             ok = ok && target.v2.value === 33 && trapLog.indexOf('execute') !== -1;
+
+             // 4. Consecutive CallMethod chain: Call 1 writes once, Call 2 throws
+             //    at the exact second line without replaying Call 1.
+             var writeLog = 0;
+             var chainObj = {
+               state: 1,
+               step1: function () { this.state = this.state | MASK; },
+               step2: function () { return this.state; }
+             };
+             var MASK = 2;
+             function runChain(o) {
+               o.step1();
+               return o.step2();
+             }
+             for (var i = 0; i < 10; ++i) { chainObj.state = 1; ok = ok && runChain(chainObj) === 3; }
+             // Replace step1 with counter + step2 with throw; verify Call 1 commits once
+             // and error stack reports the second call's line.
+             chainObj.state = 0;
+             chainObj.step1 = function () { ++writeLog; this.state = 9; };
+             chainObj.step2 = function () { throw new Error('second-failed'); };
+             try { runChain(chainObj); ok = false; } catch (e) {
+               ok = ok && e.message === 'second-failed' && writeLog === 1 && chainObj.state === 9;
+             }
+             // Now test Call 1 = planned Update (committed before Call 2), Call 2 throws!
+             chainObj.state = 1;
+             chainObj.step1 = function () { this.state = this.state | MASK; };
+             var step2Calls = 0;
+             Object.defineProperty(chainObj, 'step2', {
+               get: function () { ++step2Calls; throw new TypeError('getter-step2'); }
+             });
+             try { runChain(chainObj); ok = false; } catch (e) {
+               ok = ok && e instanceof TypeError && e.message === 'getter-step2'
+                 && step2Calls === 1 && chainObj.state === 3;
+             }
+
+             // 5. BitTestOrCompare with two distinct fields + prototype getter invalidation
+             //    + Update prototype/accessor invalidation + exception stack location.
+             var H = 4, S = 2;
+             function bitTest(o) { return (o.a & H) != 0 || o.b == S; }
+             var bt = { a: 0, b: 2 };
+             for (var i = 0; i < 10; ++i) { ok = ok && bitTest(bt) === true; }
+             bt.b = 3;
+             ok = ok && bitTest(bt) === false;
+             bt.a = 4;
+             ok = ok && bitTest(bt) === true;
+
+             // Prototype replacement on Update and Select receiver.
+             function Flag(s) { this.state = s; }
+             Flag.prototype.clear = function () { this.state = this.state & ~H; };
+             var f = new Flag(7);
+             for (var i = 0; i < 10; ++i) { f.state = 7; f.clear(); ok = ok && f.state === 3; }
+             var updateWrites = 0;
+             Object.defineProperty(f, 'state', {
+               get: function () { return 7; },
+               set: function (v) { ++updateWrites; if (v !== 3) throw new Error('bad:' + v); }
+             });
+             f.clear();
+             ok = ok && updateWrites === 1;
+
+             // Verify exact exception line in a throwing delegated/transfer fallback.
+             var stackOk = false;
+             try { c2.execute(); } catch (e) {
+               stackOk = typeof e.stack === 'string' && e.stack.indexOf('execute') !== -1;
+             }
+             ok = ok && stackOk;
+
+             ok;",
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+}
+
+#[test]
+fn call_plan_recursion_overflow_recovery_and_reentrancy() {
+    let mut config = super::RuntimeConfig::default();
+    config.options.stack_limit = 4096;
+    let runtime = Runtime::try_with_config(config).unwrap();
+    if Runtime::GC_STRESS_AVAILABLE {
+        runtime.set_gc_stress(Some(1)).unwrap();
+    }
+    let result = runtime
+        .context()
+        .eval(
+            "function leaf(o) { return o.x; }
+             function Wrap(inner) { this.inner = inner; }
+             Wrap.prototype.get = function () { return this.inner.get(); };
+             function Inner(x) { this.x = x; }
+             Inner.prototype.get = function () { return this.x; };
+
+             var w = new Wrap(new Inner(42));
+             var ok = true;
+             for (var i = 0; i < 20; ++i) { ok = ok && w.get() === 42 && leaf(w.inner) === 42; }
+
+             // 1. Deep recursion triggers stack overflow, catches it, and recovers.
+             function dive(n) {
+               var v = w.get();
+               if (n <= 0) return v;
+               return dive(n - 1) + 0;
+             }
+             var overflowed = false;
+             try { dive(2000); } catch (e) {
+               overflowed = e.name === 'InternalError' && /stack overflow/.test(e.message);
+             }
+             if (!overflowed) throw new Error('expected stack overflow');
+             if (w.get() !== 42 || leaf(w.inner) !== 42) throw new Error('post-overflow recovery');
+
+             // 2. Reentrancy: getter re-enters the exact same planned function with
+             //    a different valid receiver, preserving outer arguments and roots.
+             var reentered = 0;
+             var plain = { x: 9 };
+             var reentrant = {
+               get x() {
+                 ++reentered;
+                 var nested = leaf(plain);
+                 return nested + 1;
+               }
+             };
+             function both(a, b) {
+               return leaf(a) + leaf(b);
+             }
+             for (var i = 0; i < 10; ++i) { ok = ok && both(plain, plain) === 18; }
+             ok = ok && both(reentrant, plain) === 19 && reentered === 1;
+             ok = ok && both(plain, reentrant) === 19 && reentered === 2;
+
+             // 3. Reentrancy during consecutive CallMethod chain.
+             var objA = {
+               x: 5,
+               m1: function () { return this.x; },
+               m2: function () { return this.x; }
+             };
+             function pair(o) {
+               var a = o.m1();
+               var b = o.m2();
+               return a * 10 + b;
+             }
+             for (var i = 0; i < 10; ++i) { ok = ok && pair(objA) === 55; }
+             var reenterCount = 0;
+             var objB = {
+               x: 3,
+               m1: function () { return this.x; },
+               get m2() {
+                 ++reenterCount;
+                 var r = pair(objA);
+                 return function () { return r + this.x; };
+               }
+             };
+             ok = ok && pair(objB) === 3 * 10 + (55 + 3) && reenterCount === 1;
+             ok;",
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+}
+
 /// Defines a core host function as the global `name`, as the API's host
 /// functions will be.
 fn define_core_host(

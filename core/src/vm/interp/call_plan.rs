@@ -1,11 +1,39 @@
 //! Complete a planned call without publishing a frame. Admission preserves
 //! polling, stack capacity and receiver normalization. `EMPTY` means miss:
 //! ordinary entry runs the unchanged body. Reads may not allocate or call JS;
-//! a store is the last guest operation and can never fall back after writing.
-//! Hit statistics and dead-root cleanup are committed only on success.
+//! a store commits only after every guard has passed, with no later miss, so
+//! fallback never replays an observable write. Hit statistics and dead-root
+//! cleanup are committed only on success.
 
 use super::*;
 use crate::bytecode::call_plan::CallPlan;
+use crate::shape::ValidityCell;
+
+/// Property read against an already-loaded `ObjectHeader`, preserving own-slot
+/// hits, array `.length` hits, and validity-cell-checked prototype hits without
+/// repeating `Value::as_object` or `objects.get`.
+#[inline(always)]
+fn get_hit_header(
+    objects: &Arena<ObjectHeader>,
+    cells: &Arena<ValidityCell>,
+    values: &ValueHeap,
+    entry: IcEntry,
+    header: &ObjectHeader,
+) -> Option<Value> {
+    if header.shape.0 != entry.w0 {
+        if entry.w0 == ic::LENGTH_TAG && header.kind == ObjectKind::Array {
+            return Some(property::length_value(header.payload));
+        }
+        return None;
+    }
+    if entry.w1 == NONE {
+        return Some(values.get_at(header.slots_start + entry.w2));
+    }
+    if !cells.get(entry.w3).valid {
+        return None;
+    }
+    Some(values.get_at(objects.get(entry.w1).slots_start + entry.w2))
+}
 
 #[inline(never)]
 pub(super) fn value(
@@ -77,9 +105,9 @@ pub(super) fn value(
         let start = heap.objects.get(entry.w3).slots_start;
         Some(heap.values.get_at(start + entry.w1))
     };
-    let mut global_hits = 0;
+    let mut global_hits = 0u8;
     let mut store_hit = false;
-    let mut polls = 1;
+    let mut polls = 1u32;
     let mut clear_end = end;
     let (value, hits) = match *plan {
         CallPlan::None => return Value::EMPTY,
@@ -98,63 +126,202 @@ pub(super) fn value(
                 return Value::EMPTY;
             }
             let receiver = reg(receiver_base);
-            if receiver.as_object().is_none() {
-                return Value::EMPTY;
-            }
-            let Some(target) = get(receiver, target) else {
+            let Some(receiver_id) = receiver.as_object() else {
                 return Value::EMPTY;
             };
-            let Some((target_unit, target_plan)) = read_target(cx.static_code, heap, target) else {
+            let receiver_header = *heap.objects.get(receiver_id.0);
+            let Some(target_fn) = get_hit_header(
+                &heap.objects,
+                &heap.cells,
+                &heap.values,
+                heap.ics.entries[ic_base + target as usize],
+                &receiver_header,
+            ) else {
+                return Value::EMPTY;
+            };
+            let Some((target_unit, target_plan)) = read_target(cx.static_code, heap, target_fn)
+            else {
+                return Value::EMPTY;
+            };
+            let Some(source_fn) = get_hit_header(
+                &heap.objects,
+                &heap.cells,
+                &heap.values,
+                heap.ics.entries[ic_base + source as usize],
+                &receiver_header,
+            ) else {
+                return Value::EMPTY;
+            };
+            let Some((source_unit, source_plan)) = read_target(cx.static_code, heap, source_fn)
+            else {
                 return Value::EMPTY;
             };
             let target_end = base + target_call as usize + 1 + target_unit.register_count as usize;
-            if target_end + SPAN > heap.vm.registers.len() {
-                return Value::EMPTY;
-            }
-            let target = delegated_read(
-                heap,
-                target_unit,
-                target_plan,
-                receiver,
-                Value::UNDEFINED,
-                0,
-            );
-            if target.as_object().is_none() {
-                return Value::EMPTY;
-            }
-            let Some(source) = get(receiver, source) else {
-                return Value::EMPTY;
-            };
-            let Some((source_unit, source_plan)) = read_target(cx.static_code, heap, source) else {
-                return Value::EMPTY;
-            };
             let source_end = base + source_call as usize + 1 + source_unit.register_count as usize;
-            if source_end + SPAN > heap.vm.registers.len() {
+            clear_end = end.max(target_end).max(source_end);
+            if clear_end + SPAN > heap.vm.registers.len() {
                 return Value::EMPTY;
             }
-            let source = delegated_read(
-                heap,
-                source_unit,
-                source_plan,
-                receiver,
-                Value::UNDEFINED,
-                0,
-            );
-            let Some(value) = get(source, read) else {
+            let Some(target_ic_base) = target_unit.ic_base() else {
+                return Value::EMPTY;
+            };
+            let Some(source_ic_base) = source_unit.ic_base() else {
+                return Value::EMPTY;
+            };
+            let (target_val, source_val) = match (*target_plan, *source_plan) {
+                (
+                    CallPlan::Select {
+                        base: 0,
+                        left_site: t_left,
+                        global: t_global,
+                        right_site: t_right,
+                        op: t_op,
+                        taken: t_taken,
+                        fallthrough: t_fallthrough,
+                    },
+                    CallPlan::Select {
+                        base: 0,
+                        left_site: s_left,
+                        global: s_global,
+                        right_site: s_right,
+                        op: s_op,
+                        taken: s_taken,
+                        fallthrough: s_fallthrough,
+                    },
+                ) if t_op == s_op => {
+                    let t_ic = target_ic_base as usize;
+                    let s_ic = source_ic_base as usize;
+                    let t_left_entry = heap.ics.entries[t_ic + t_left as usize];
+                    let s_left_entry = heap.ics.entries[s_ic + s_left as usize];
+                    let t_g_entry = heap.ics.entries[t_ic + t_global as usize];
+                    let s_g_entry = heap.ics.entries[s_ic + s_global as usize];
+                    let t_r_entry = heap.ics.entries[t_ic + t_right as usize];
+                    let s_r_entry = heap.ics.entries[s_ic + s_right as usize];
+                    let global_gen = heap.global_generation;
+                    if t_left_entry.w0 == receiver_header.shape.0
+                        && t_left_entry.w1 == NONE
+                        && s_left_entry.w0 == receiver_header.shape.0
+                        && s_left_entry.w1 == NONE
+                        && t_left_entry.w2 == s_left_entry.w2
+                        && t_g_entry.w0 == global_gen
+                        && s_g_entry.w0 == global_gen
+                        && t_g_entry.w1 == s_g_entry.w1
+                        && t_g_entry.w3 == s_g_entry.w3
+                    {
+                        let g_start = heap.objects.get(t_g_entry.w3).slots_start;
+                        let g_val = heap.values.get_at(g_start + t_g_entry.w1);
+                        if let Some(g_obj) = g_val.as_object() {
+                            let g_header = heap.objects.get(g_obj.0);
+                            if t_r_entry.w0 == g_header.shape.0
+                                && t_r_entry.w1 == NONE
+                                && s_r_entry.w0 == g_header.shape.0
+                                && s_r_entry.w1 == NONE
+                                && t_r_entry.w2 == s_r_entry.w2
+                            {
+                                let left = heap
+                                    .values
+                                    .get_at(receiver_header.slots_start + t_left_entry.w2);
+                                let right =
+                                    heap.values.get_at(g_header.slots_start + t_r_entry.w2);
+                                let Some(ord) = order(left, right) else {
+                                    return Value::EMPTY;
+                                };
+                                let taken = JUMP_MASKS[t_op as usize] & ord != 0;
+                                let t_site = if taken { t_taken } else { t_fallthrough };
+                                let s_site = if taken { s_taken } else { s_fallthrough };
+                                let Some(tv) = get_hit_header(
+                                    &heap.objects,
+                                    &heap.cells,
+                                    &heap.values,
+                                    heap.ics.entries[t_ic + t_site as usize],
+                                    &receiver_header,
+                                ) else {
+                                    return Value::EMPTY;
+                                };
+                                let Some(sv) = get_hit_header(
+                                    &heap.objects,
+                                    &heap.cells,
+                                    &heap.values,
+                                    heap.ics.entries[s_ic + s_site as usize],
+                                    &receiver_header,
+                                ) else {
+                                    return Value::EMPTY;
+                                };
+                                (tv, sv)
+                            } else {
+                                let Some(pair) = transfer_read_fallback(
+                                    heap,
+                                    t_ic,
+                                    target_plan,
+                                    s_ic,
+                                    source_plan,
+                                    receiver,
+                                    &receiver_header,
+                                ) else {
+                                    return Value::EMPTY;
+                                };
+                                pair
+                            }
+                        } else {
+                            let Some(pair) = transfer_read_fallback(
+                                heap,
+                                t_ic,
+                                target_plan,
+                                s_ic,
+                                source_plan,
+                                receiver,
+                                &receiver_header,
+                            ) else {
+                                return Value::EMPTY;
+                            };
+                            pair
+                        }
+                    } else {
+                        let Some(pair) = transfer_read_fallback(
+                            heap,
+                            t_ic,
+                            target_plan,
+                            s_ic,
+                            source_plan,
+                            receiver,
+                            &receiver_header,
+                        ) else {
+                            return Value::EMPTY;
+                        };
+                        pair
+                    }
+                }
+                _ => {
+                    let Some(pair) = transfer_read_fallback(
+                        heap,
+                        target_ic_base as usize,
+                        target_plan,
+                        source_ic_base as usize,
+                        source_plan,
+                        receiver,
+                        &receiver_header,
+                    ) else {
+                        return Value::EMPTY;
+                    };
+                    pair
+                }
+            };
+            if target_val.as_object().is_none() {
+                return Value::EMPTY;
+            }
+            let Some(value) = get(source_val, read) else {
                 return Value::EMPTY;
             };
             if value.is_empty() {
                 return Value::EMPTY;
             }
             let entry = heap.ics.entries[ic_base + write as usize];
-            // This is the sole observable effect, after both calls and the
-            // source read have been admitted. Nothing below can miss.
             if !ic::set_hit(
                 &mut heap.objects,
                 &heap.cells,
                 &mut heap.values,
                 entry,
-                target,
+                target_val,
                 value,
             ) {
                 return Value::EMPTY;
@@ -164,7 +331,6 @@ pub(super) fn value(
             global_hits = target_globals + source_globals;
             store_hit = true;
             polls = 3;
-            clear_end = end.max(target_end).max(source_end);
             (Value::UNDEFINED, 3 + target_hits + source_hits)
         }
         CallPlan::Delegate {
@@ -181,29 +347,48 @@ pub(super) fn value(
             let Some(receiver) = get(reg(receiver_base), receiver_site) else {
                 return Value::EMPTY;
             };
-            if receiver.as_object().is_none() {
+            let Some(receiver_id) = receiver.as_object() else {
                 return Value::EMPTY;
-            }
-            let Some(function) = get(receiver, method) else {
+            };
+            let receiver_header = *heap.objects.get(receiver_id.0);
+            let Some(function) = get_hit_header(
+                &heap.objects,
+                &heap.cells,
+                &heap.values,
+                heap.ics.entries[ic_base + method as usize],
+                &receiver_header,
+            ) else {
                 return Value::EMPTY;
             };
             let Some((next, next_plan)) = read_target(cx.static_code, heap, function) else {
                 return Value::EMPTY;
             };
             let next_end = base + call as usize + 1 + next.register_count as usize;
-            if next_end + SPAN > heap.vm.registers.len()
-                || (next.has(flags::ARGUMENTS) && u16::from(argc) > next.parameter_count)
-            {
+            clear_end = end.max(next_end);
+            if clear_end + SPAN > heap.vm.registers.len() {
                 return Value::EMPTY;
             }
-            let value = delegated_read(heap, next, next_plan, receiver, reg(argument), argc);
+            if next.has(flags::ARGUMENTS) && u16::from(argc) > next.parameter_count {
+                return Value::EMPTY;
+            }
+            let Some(next_ic_base) = next.ic_base() else {
+                return Value::EMPTY;
+            };
+            let value = delegated_read_header(
+                heap,
+                next_ic_base as usize,
+                next_plan,
+                receiver,
+                &receiver_header,
+                reg(argument),
+                argc,
+            );
             if value.is_empty() {
                 return Value::EMPTY;
             }
             let (hits, globals) = read_hits(next_plan);
             global_hits = globals;
             polls = 2;
-            clear_end = end.max(next_end);
             (value, hits + 2)
         }
         CallPlan::BitTestOrCompare {
@@ -215,28 +400,69 @@ pub(super) fn value(
             op,
         } => {
             let receiver = reg(base);
-            let Some(left) = get(receiver, left).and_then(Value::as_int32) else {
-                return Value::EMPTY;
-            };
-            let Some(mask) = global(u16::from(left_global)).and_then(Value::as_int32) else {
-                return Value::EMPTY;
-            };
-            global_hits = 1;
-            if left & mask != 0 {
-                (Value::TRUE, 1)
+            let left_entry = heap.ics.entries[ic_base + left as usize];
+            if let Some(receiver_id) = receiver.as_object() {
+                let receiver_header = heap.objects.get(receiver_id.0);
+                let Some(left_i32) = get_hit_header(
+                    &heap.objects,
+                    &heap.cells,
+                    &heap.values,
+                    left_entry,
+                    receiver_header,
+                )
+                .and_then(Value::as_int32) else {
+                    return Value::EMPTY;
+                };
+                let Some(mask) = global(u16::from(left_global)).and_then(Value::as_int32) else {
+                    return Value::EMPTY;
+                };
+                global_hits = 1;
+                if left_i32 & mask != 0 {
+                    (Value::TRUE, 1)
+                } else {
+                    let right_entry = heap.ics.entries[ic_base + right as usize];
+                    let right_val = if right_entry.w0 == left_entry.w0
+                        && left_entry.w1 == NONE
+                        && right_entry.w1 == NONE
+                        && right_entry.w2 == left_entry.w2
+                    {
+                        Value::int32(left_i32)
+                    } else {
+                        let Some(val) = get_hit_header(
+                            &heap.objects,
+                            &heap.cells,
+                            &heap.values,
+                            right_entry,
+                            receiver_header,
+                        ) else {
+                            return Value::EMPTY;
+                        };
+                        val
+                    };
+                    let Some(other) = global(u16::from(right_global)) else {
+                        return Value::EMPTY;
+                    };
+                    let Some(order) = order(right_val, other) else {
+                        return Value::EMPTY;
+                    };
+                    global_hits = 2;
+                    (Value::bool(JUMP_MASKS[op as usize] & order != 0), 2)
+                }
             } else {
-                // The other arm is not read until the bit test is false.
-                let Some(right) = get(receiver, right) else {
+                let Some((val, hits, g_hits)) = bit_test_or_compare_primitive(
+                    heap,
+                    ic_base,
+                    receiver,
+                    left,
+                    left_global,
+                    right,
+                    right_global,
+                    op,
+                ) else {
                     return Value::EMPTY;
                 };
-                let Some(other) = global(u16::from(right_global)) else {
-                    return Value::EMPTY;
-                };
-                let Some(order) = order(right, other) else {
-                    return Value::EMPTY;
-                };
-                global_hits = 2;
-                (Value::bool(JUMP_MASKS[op as usize] & order != 0), 2)
+                global_hits = g_hits;
+                (val, hits)
             }
         }
         CallPlan::Update {
@@ -247,7 +473,18 @@ pub(super) fn value(
             write,
         } => {
             let receiver = reg(base);
-            let Some(left) = get(receiver, read).and_then(Value::as_int32) else {
+            let Some(receiver_id) = receiver.as_object() else {
+                return Value::EMPTY;
+            };
+            let header = *heap.objects.get(receiver_id.0);
+            let Some(left) = get_hit_header(
+                &heap.objects,
+                &heap.cells,
+                &heap.values,
+                heap.ics.entries[ic_base + read as usize],
+                &header,
+            )
+            .and_then(Value::as_int32) else {
                 return Value::EMPTY;
             };
             let Some(right) = global(site).and_then(Value::as_int32) else {
@@ -263,7 +500,9 @@ pub(super) fn value(
                 _ => unreachable!("a planned integer update"),
             };
             let entry = heap.ics.entries[ic_base + write as usize];
-            if !ic::set_hit(
+            if entry.w0 == header.shape.0 && entry.w1 == header.shape.0 {
+                heap.values.set_at(header.slots_start + entry.w2, value);
+            } else if !ic::set_hit(
                 &mut heap.objects,
                 &heap.cells,
                 &mut heap.values,
@@ -368,31 +607,62 @@ pub(super) fn value(
             fallthrough,
         } => {
             let receiver = reg(base);
-            let Some(left) = get(receiver, left_site) else {
-                return Value::EMPTY;
-            };
-            let entry = heap.ics.entries[ic_base + global as usize];
-            if entry.w0 != heap.global_generation {
-                return Value::EMPTY;
-            }
-            let start = heap.objects.get(entry.w3).slots_start;
-            let global = heap.values.get_at(start + entry.w1);
-            let Some(right) = get(global, right_site) else {
-                return Value::EMPTY;
-            };
-            let Some(order) = order(left, right) else {
-                return Value::EMPTY;
-            };
-            let site = if JUMP_MASKS[op as usize] & order != 0 {
-                taken
+            if let Some(receiver_id) = receiver.as_object() {
+                let receiver_header = heap.objects.get(receiver_id.0);
+                let Some(left) = get_hit_header(
+                    &heap.objects,
+                    &heap.cells,
+                    &heap.values,
+                    heap.ics.entries[ic_base + left_site as usize],
+                    receiver_header,
+                ) else {
+                    return Value::EMPTY;
+                };
+                let entry = heap.ics.entries[ic_base + global as usize];
+                if entry.w0 != heap.global_generation {
+                    return Value::EMPTY;
+                }
+                let start = heap.objects.get(entry.w3).slots_start;
+                let global = heap.values.get_at(start + entry.w1);
+                let Some(right) = get(global, right_site) else {
+                    return Value::EMPTY;
+                };
+                let Some(order) = order(left, right) else {
+                    return Value::EMPTY;
+                };
+                let site = if JUMP_MASKS[op as usize] & order != 0 {
+                    taken
+                } else {
+                    fallthrough
+                };
+                let Some(value) = get_hit_header(
+                    &heap.objects,
+                    &heap.cells,
+                    &heap.values,
+                    heap.ics.entries[ic_base + site as usize],
+                    receiver_header,
+                ) else {
+                    return Value::EMPTY;
+                };
+                global_hits = 1;
+                (value, 3)
             } else {
-                fallthrough
-            };
-            let Some(value) = get(receiver, site) else {
-                return Value::EMPTY;
-            };
-            global_hits = 1;
-            (value, 3)
+                let Some(value) = select_primitive(
+                    heap,
+                    ic_base,
+                    receiver,
+                    left_site,
+                    global,
+                    right_site,
+                    op,
+                    taken,
+                    fallthrough,
+                ) else {
+                    return Value::EMPTY;
+                };
+                global_hits = 1;
+                (value, 3)
+            }
         }
         CallPlan::Store { base, value, site } => {
             let (object, value) = (reg(base), reg(value));
@@ -467,8 +737,6 @@ pub(super) fn value(
         return Value::EMPTY;
     }
     heap.vm.poll -= polls;
-    // The call-clobbered part still covered by the caller's root range must
-    // not retain old objects. Unrooted temporaries need no initialization.
     let first = base + 1 + argc.min(unit.parameter_count as usize);
     let rooted_end = clear_end.min(heap.vm.top as usize);
     if first < rooted_end {
@@ -487,15 +755,133 @@ pub(super) fn value(
     value
 }
 
-/// A delegated leaf performs only guarded reads. Resolving its live method
-/// value above preserves replacement, invalidation and closure identity;
-/// unsupported plans return before publishing either activation.
+#[cold]
 #[inline(never)]
-fn delegated_read(
+fn transfer_read_fallback(
     heap: &Heap,
-    unit: &CodeUnit,
+    target_ic_base: usize,
+    target_plan: &CallPlan,
+    source_ic_base: usize,
+    source_plan: &CallPlan,
+    receiver: Value,
+    receiver_header: &ObjectHeader,
+) -> Option<(Value, Value)> {
+    let tv = delegated_read_header(
+        heap,
+        target_ic_base,
+        target_plan,
+        receiver,
+        receiver_header,
+        Value::UNDEFINED,
+        0,
+    );
+    if tv.is_empty() {
+        return None;
+    }
+    let sv = delegated_read_header(
+        heap,
+        source_ic_base,
+        source_plan,
+        receiver,
+        receiver_header,
+        Value::UNDEFINED,
+        0,
+    );
+    if sv.is_empty() {
+        return None;
+    }
+    Some((tv, sv))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn bit_test_or_compare_primitive(
+    heap: &Heap,
+    ic_base: usize,
+    receiver: Value,
+    left: u8,
+    left_global: u8,
+    right: u8,
+    right_global: u8,
+    op: Opcode,
+) -> Option<(Value, u8, u8)> {
+    let get = |site: u8| {
+        ic::get_hit(
+            &heap.objects,
+            &heap.cells,
+            &heap.values,
+            &heap.strings,
+            heap.ics.entries[ic_base + site as usize],
+            receiver,
+        )
+    };
+    let global = |site: u16| {
+        let entry = heap.ics.entries[ic_base + site as usize];
+        if entry.w0 != heap.global_generation {
+            return None;
+        }
+        let start = heap.objects.get(entry.w3).slots_start;
+        Some(heap.values.get_at(start + entry.w1))
+    };
+    let left_val = get(left).and_then(Value::as_int32)?;
+    let mask = global(u16::from(left_global)).and_then(Value::as_int32)?;
+    if left_val & mask != 0 {
+        return Some((Value::TRUE, 1, 1));
+    }
+    let right_val = get(right)?;
+    let other = global(u16::from(right_global))?;
+    let ord = order(right_val, other)?;
+    Some((Value::bool(JUMP_MASKS[op as usize] & ord != 0), 2, 2))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn select_primitive(
+    heap: &Heap,
+    ic_base: usize,
+    receiver: Value,
+    left_site: u8,
+    global_site: u8,
+    right_site: u8,
+    op: Opcode,
+    taken: u8,
+    fallthrough: u8,
+) -> Option<Value> {
+    let get = |recv: Value, site: u8| {
+        ic::get_hit(
+            &heap.objects,
+            &heap.cells,
+            &heap.values,
+            &heap.strings,
+            heap.ics.entries[ic_base + site as usize],
+            recv,
+        )
+    };
+    let left = get(receiver, left_site)?;
+    let entry = heap.ics.entries[ic_base + global_site as usize];
+    if entry.w0 != heap.global_generation {
+        return None;
+    }
+    let start = heap.objects.get(entry.w3).slots_start;
+    let right = get(heap.values.get_at(start + entry.w1), right_site)?;
+    let ord = order(left, right)?;
+    let site = if JUMP_MASKS[op as usize] & ord != 0 {
+        taken
+    } else {
+        fallthrough
+    };
+    get(receiver, site)
+}
+
+#[inline(always)]
+fn delegated_read_header(
+    heap: &Heap,
+    ic_base: usize,
     plan: &CallPlan,
     this: Value,
+    this_header: &ObjectHeader,
     argument: Value,
     argc: u8,
 ) -> Value {
@@ -507,7 +893,6 @@ fn delegated_read(
             }
         };
     }
-    let ic_base = need!(unit.ic_base()) as usize;
     let reg = |r| match r {
         0 => this,
         1 if argc == 1 => argument,
@@ -523,19 +908,32 @@ fn delegated_read(
             receiver,
         )
     };
+    let get_base = |base: u8, site: u8| {
+        if base == 0 {
+            get_hit_header(
+                &heap.objects,
+                &heap.cells,
+                &heap.values,
+                heap.ics.entries[ic_base + site as usize],
+                this_header,
+            )
+        } else {
+            get(reg(base), site)
+        }
+    };
     match *plan {
         CallPlan::Register(r) => reg(r),
-        CallPlan::Field { base, site } => need!(get(reg(base), site)),
+        CallPlan::Field { base, site } => need!(get_base(base, site)),
         CallPlan::Chain {
             base,
             first,
             second,
         } => {
-            let first = need!(get(reg(base), first));
+            let first = need!(get_base(base, first));
             need!(get(first, second))
         }
         CallPlan::Element { base, site, index } => {
-            let receiver = need!(need!(get(reg(base), site)).as_object());
+            let receiver = need!(need!(get_base(base, site)).as_object());
             let index = need!(reg(index).as_int32());
             if index < 0 {
                 return Value::EMPTY;
@@ -558,8 +956,7 @@ fn delegated_read(
             taken,
             fallthrough,
         } => {
-            let receiver = reg(base);
-            let left = need!(get(receiver, left_site));
+            let left = need!(get_base(base, left_site));
             let entry = heap.ics.entries[ic_base + global as usize];
             if entry.w0 != heap.global_generation {
                 return Value::EMPTY;
@@ -572,13 +969,13 @@ fn delegated_read(
             } else {
                 fallthrough
             };
-            need!(get(receiver, site))
+            need!(get_base(base, site))
         }
         _ => Value::EMPTY,
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_target<'a>(
     code: &'a CodeStore,
     heap: &Heap,

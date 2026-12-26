@@ -519,3 +519,85 @@ fn throw_internal_names_the_construct() {
     );
     runtime.release(handle);
 }
+
+#[test]
+fn consecutive_planned_calls_preserve_poll_interrupts_and_stack_limits() {
+    // 1. Consecutive GetField+Mov+CallMethod calls still decrement poll per
+    //    call and fire InternalError: interrupted without loop backedges.
+    struct Stop;
+    impl oxide_core::host::Host for Stop {
+        fn interrupt(&mut self) -> bool {
+            true
+        }
+    }
+    let mut rt = runtime();
+    rt.set_host(Box::new(Stop));
+    let m = rt.heap_mut().property_key_pinned("m").unwrap();
+    let leaf = publish(&mut rt, layout(2), |b| {
+        b.a_int(Opcode::LoadInt, 1, 1);
+        b.a(Opcode::Return, 1);
+    });
+    let mut root_layout = layout(6);
+    root_layout.children = vec![leaf];
+    let root = publish(&mut rt, root_layout, |b| {
+        b.a_count(Opcode::NewObject, 1, 1);
+        b.a_child(Opcode::MakeClosure, 2, 0);
+        b.ab_key(Opcode::SetField, 1, 2, m);
+        // 600 pairs = 1200 consecutive CallMethod calls, exceeding INTERRUPT_INTERVAL (1000).
+        for _ in 0..600 {
+            b.ab_key(Opcode::GetField, 4, 1, m);
+            b.ab(Opcode::Mov, 3, 1);
+            b.call(Opcode::CallMethod, 5, 3, 0);
+            b.ab_key(Opcode::GetField, 4, 1, m);
+            b.ab(Opcode::Mov, 3, 1);
+            b.call(Opcode::CallMethod, 5, 3, 0);
+        }
+        b.a(Opcode::Return, 5);
+    });
+    let thrown = run(&mut rt, root).unwrap_err();
+    assert_eq!(rt.display(thrown.0).unwrap(), "InternalError: interrupted");
+
+    // 2. When the second call in a consecutive CallMethod chain exceeds the
+    //    stack limit, Call 1's store commits once and Call 2 throws stack overflow.
+    let mut rt = runtime();
+    rt.set_stack_limit(4096);
+    let x = rt.heap_mut().property_key_pinned("x").unwrap();
+    let first_m = rt.heap_mut().property_key_pinned("first").unwrap();
+    let second_m = rt.heap_mut().property_key_pinned("second").unwrap();
+    let write_x = publish(&mut rt, layout(2), |b| {
+        b.a_int(Opcode::LoadInt, 1, 42);
+        b.ab_key(Opcode::SetField, 0, 1, x);
+        b.op(Opcode::ReturnUndefined);
+    });
+    let huge = publish(&mut rt, layout(5000), |b| {
+        b.a_int(Opcode::LoadInt, 1, 7);
+        b.a(Opcode::Return, 1);
+    });
+    let mut root_layout = layout(8);
+    root_layout.children = vec![write_x, huge];
+    let root = publish(&mut rt, root_layout, |b| {
+        b.a_count(Opcode::NewObject, 1, 3);
+        b.a_int(Opcode::LoadInt, 2, 0);
+        b.ab_key(Opcode::SetField, 1, 2, x);
+        b.a_child(Opcode::MakeClosure, 2, 0);
+        b.ab_key(Opcode::SetField, 1, 2, first_m);
+        b.a_child(Opcode::MakeClosure, 2, 1);
+        b.ab_key(Opcode::SetField, 1, 2, second_m);
+        // Warm write_x once so its Store plan hits, then chain write_x -> huge.
+        b.ab_key(Opcode::GetField, 4, 1, first_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        b.ab_key(Opcode::GetField, 4, 1, first_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        b.ab_key(Opcode::GetField, 4, 1, second_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        b.a(Opcode::Return, 5);
+    });
+    let thrown = run(&mut rt, root).unwrap_err();
+    assert_eq!(
+        rt.display(thrown.0).unwrap(),
+        "InternalError: stack overflow"
+    );
+}
