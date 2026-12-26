@@ -221,8 +221,7 @@ pub(super) fn value(
                                 let left = heap
                                     .values
                                     .get_at(receiver_header.slots_start + t_left_entry.w2);
-                                let right =
-                                    heap.values.get_at(g_header.slots_start + t_r_entry.w2);
+                                let right = heap.values.get_at(g_header.slots_start + t_r_entry.w2);
                                 let Some(ord) = order(left, right) else {
                                     return Value::EMPTY;
                                 };
