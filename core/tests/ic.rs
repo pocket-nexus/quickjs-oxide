@@ -809,7 +809,11 @@ fn dictionary_delete_readd_reorder_reflag_and_proto_invalidate_read_cache() {
     assert_eq!(e_proto2.w1, proto2.index());
 
     // Mutating ancestor prototype invalidates dictionary prototype cache.
-    reader.runtime.heap_mut().delete_property(proto2, x).unwrap();
+    reader
+        .runtime
+        .heap_mut()
+        .delete_property(proto2, x)
+        .unwrap();
     assert!(!reader.runtime.heap().cell_is_valid(cell(e_proto2)));
     assert_eq!(reader.read(Value::object(obj)), Value::UNDEFINED);
 
@@ -833,9 +837,7 @@ fn dictionary_set_cache_hits_and_invalidates_on_delete_reflag_and_reshape() {
     let x = key(&mut writer.runtime, "x");
 
     // First write fills; second write hits inline.
-    writer
-        .write(Value::object(obj), Value::int32(10))
-        .unwrap();
+    writer.write(Value::object(obj), Value::int32(10)).unwrap();
     let e1 = writer.entry();
     assert_eq!(e1.w0, writer.runtime.heap().shape_of(obj).index());
     assert_eq!(e1.w1, u32::MAX);
@@ -847,9 +849,7 @@ fn dictionary_set_cache_hits_and_invalidates_on_delete_reflag_and_reshape() {
         .ics()
         .stats()
         .map(|s| s.mono_hits[IcKind::Set as usize]);
-    writer
-        .write(Value::object(obj), Value::int32(20))
-        .unwrap();
+    writer.write(Value::object(obj), Value::int32(20)).unwrap();
     let (slot, _) = writer.runtime.heap().lookup_own(obj, x).unwrap();
     assert_eq!(writer.runtime.heap().get_slot(obj, slot), Value::int32(20));
     if let Some(before) = hits_before {
@@ -860,29 +860,29 @@ fn dictionary_set_cache_hits_and_invalidates_on_delete_reflag_and_reshape() {
     // Reorder invalidates `SetField` cell.
     writer.runtime.heap_mut().reorder_dictionary(obj, &[x]);
     assert!(!writer.runtime.heap().cell_is_valid(cell(e1)));
-    writer
-        .write(Value::object(obj), Value::int32(25))
-        .unwrap();
+    writer.write(Value::object(obj), Value::int32(25)).unwrap();
     assert_eq!(writer.runtime.heap().get_slot(obj, slot), Value::int32(25));
 
     // Delete `x`, reuse slot for `y`, then write `x`: must add `x` to a NEW
     // slot without overwriting `y`!
     writer.runtime.heap_mut().delete_property(obj, x).unwrap();
     writer.add(obj, "y", 777);
-    writer
-        .write(Value::object(obj), Value::int32(30))
-        .unwrap();
+    writer.write(Value::object(obj), Value::int32(30)).unwrap();
     let y = key(&mut writer.runtime, "y");
     let (y_slot, _) = writer.runtime.heap().lookup_own(obj, y).unwrap();
     let (x_slot, _) = writer.runtime.heap().lookup_own(obj, x).unwrap();
     assert_ne!(y_slot, x_slot);
-    assert_eq!(writer.runtime.heap().get_slot(obj, y_slot), Value::int32(777));
-    assert_eq!(writer.runtime.heap().get_slot(obj, x_slot), Value::int32(30));
+    assert_eq!(
+        writer.runtime.heap().get_slot(obj, y_slot),
+        Value::int32(777)
+    );
+    assert_eq!(
+        writer.runtime.heap().get_slot(obj, x_slot),
+        Value::int32(30)
+    );
 
     // Fill cache again, then make `x` non-writable: strict write must throw!
-    writer
-        .write(Value::object(obj), Value::int32(31))
-        .unwrap();
+    writer.write(Value::object(obj), Value::int32(31)).unwrap();
     let e2 = writer.entry();
     assert!(writer.runtime.heap().cell_is_valid(cell(e2)));
     writer
@@ -892,7 +892,10 @@ fn dictionary_set_cache_hits_and_invalidates_on_delete_reflag_and_reshape() {
         .unwrap();
     assert!(!writer.runtime.heap().cell_is_valid(cell(e2)));
     assert!(writer.write(Value::object(obj), Value::int32(99)).is_err());
-    assert_eq!(writer.runtime.heap().get_slot(obj, x_slot), Value::int32(31));
+    assert_eq!(
+        writer.runtime.heap().get_slot(obj, x_slot),
+        Value::int32(31)
+    );
 }
 
 #[test]
@@ -1088,7 +1091,11 @@ fn dictionary_global_field_and_generation_stay_consistent() {
     assert!(reader.runtime.heap().cell_is_valid(cell(e1)));
     let gen_before = reader.runtime.heap().global_generation();
     let k = key(&mut reader.runtime, "gval");
-    reader.runtime.heap_mut().delete_property(global, k).unwrap();
+    reader
+        .runtime
+        .heap_mut()
+        .delete_property(global, k)
+        .unwrap();
     assert_ne!(reader.runtime.heap().global_generation(), gen_before);
     assert!(!reader.runtime.heap().cell_is_valid(cell(e1)));
     assert_eq!(reader.read(Value::object(global)), Value::UNDEFINED);

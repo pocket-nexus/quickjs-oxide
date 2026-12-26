@@ -521,9 +521,7 @@ pub(crate) fn set_cached(
             w2: slot,
             w3: STATIC_CELL.index(),
         }),
-        Some((slot, property))
-            if !plain && !header.kind.is_exotic() && is_plain_data(property) =>
-        {
+        Some((slot, property)) if !plain && !header.kind.is_exotic() && is_plain_data(property) => {
             match heap.dict_own_cell(object) {
                 Ok(cell) => Some(IcEntry {
                     w0: before.index(),

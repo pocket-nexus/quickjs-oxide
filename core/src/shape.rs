@@ -1765,7 +1765,10 @@ impl Heap {
     /// object on its prototype chain changes. Registers `object` in
     /// `self.prototypes` without setting `USED_AS_PROTOTYPE` (so element-hole
     /// assumptions on prototypes are unaffected).
-    pub(crate) fn dict_chain_cell(&mut self, object: ObjectId) -> Result<ValidityCellId, HeapError> {
+    pub(crate) fn dict_chain_cell(
+        &mut self,
+        object: ObjectId,
+    ) -> Result<ValidityCellId, HeapError> {
         debug_assert!(self.is_dictionary(object));
         if let Some(prototype) = self.prototype_of(object) {
             self.ensure_prototype(prototype);

@@ -11,8 +11,8 @@ fn eval_str(src: &str) -> String {
 }
 
 fn eval_low_mem_str(src: &str) -> String {
-    let rt = Runtime::try_with_config(RuntimeConfig::low_memory().with_lazy_builtins(true))
-        .unwrap();
+    let rt =
+        Runtime::try_with_config(RuntimeConfig::low_memory().with_lazy_builtins(true)).unwrap();
     match rt.context().eval(src).unwrap() {
         Value::String(s) => s.to_string(),
         other => panic!("expected string, got {other:?}"),
@@ -258,8 +258,7 @@ fn dict_ic_stats_counts_hits_on_dictionary_read_and_write() {
                 .lines()
                 .find_map(|line| {
                     let parts: Vec<_> = line.split_whitespace().collect();
-                    (parts.len() == 6 && parts[0] == kind)
-                        .then(|| parts[1].parse::<u64>().unwrap())
+                    (parts.len() == 6 && parts[0] == kind).then(|| parts[1].parse::<u64>().unwrap())
                 })
                 .unwrap_or(0)
         };
