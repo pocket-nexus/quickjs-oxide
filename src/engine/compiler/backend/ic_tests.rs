@@ -1185,7 +1185,10 @@ fn f02_handles_gc_id_reuse_oom_and_low_memory_mode() {
     let old_end_shape_id = before_entry.w3;
 
     // Drop constructor and all instances, then GC: prune() must clear the IC.
-    assert_eq!(session.run("deadCtor = null; tmp = null; print('ok');"), "ok\n");
+    assert_eq!(
+        session.run("deadCtor = null; tmp = null; print('ok');"),
+        "ok\n"
+    );
     session.runtime.run_gc();
     assert!(
         session.entry(site).is_empty(),
@@ -1214,7 +1217,11 @@ fn f02_handles_gc_id_reuse_oom_and_low_memory_mode() {
     let new_ctor_obj = session.global("newCtor").as_object().unwrap();
     let mut reused_obj_id = new_ctor_obj.index() == old_ctor_id;
     for idx in 0..256u32 {
-        if let Some(obj) = session.runtime.heap().get_element(fresh_obj, idx).as_object()
+        if let Some(obj) = session
+            .runtime
+            .heap()
+            .get_element(fresh_obj, idx)
+            .as_object()
             && obj.index() == old_ctor_id
         {
             reused_obj_id = true;

@@ -1849,8 +1849,8 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame, return_value: Value) {
         if !caller_unit.has(flags::DERIVED) || !caller_unit.has(flags::NEW_TARGET) {
             return;
         }
-        let frame_nt = cx.heap.vm.registers
-            [caller.base as usize + 1 + caller_unit.parameter_count as usize];
+        let frame_nt =
+            cx.heap.vm.registers[caller.base as usize + 1 + caller_unit.parameter_count as usize];
         if frame_nt != Value::object(ObjectId(entry.w2)) {
             return;
         }
