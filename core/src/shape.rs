@@ -468,6 +468,11 @@ pub struct Shape {
     pub width: u32,
     pub prototype: Option<ObjectId>,
     pub kind: ObjectKind,
+    /// Packed transition-subtree summary (stored in existing padding, 0 extra
+    /// bytes): bits 0..7 hold the maximum `width` (clamped to 127) seen in
+    /// this shape or any descendant transition shape; bit 7 (`SUBTREE_BRANCHED`)
+    /// is set once this shape or any descendant has branched (>1 outgoing edge).
+    pub(crate) subtree_meta: u8,
     pub transitions: Transitions,
     /// Key → (slot, flags), built on the first lookup past
     /// [`TABLE_THRESHOLD`] properties.
@@ -488,6 +493,7 @@ impl Shape {
             width: 0,
             prototype,
             kind,
+            subtree_meta: 0,
             transitions: Transitions::None,
             table: OnceCell::new(),
             validity: ValidityCellId(NONE),
@@ -503,7 +509,24 @@ impl Shape {
     pub fn has_table(&self) -> bool {
         self.table.get().is_some()
     }
+
+    /// Maximum transition-tree width (clamped to 127) seen at or below this shape.
+    #[inline]
+    pub(crate) const fn subtree_max_width(&self) -> u32 {
+        (self.subtree_meta & Self::SUBTREE_WIDTH_MASK) as u32
+    }
+
+    /// Whether this shape or any descendant has branched (>1 outgoing edge).
+    #[inline]
+    pub(crate) const fn subtree_branched(&self) -> bool {
+        self.subtree_meta & Self::SUBTREE_BRANCHED != 0
+    }
+
+    pub(crate) const SUBTREE_WIDTH_MASK: u8 = 0x7F;
+    pub(crate) const SUBTREE_BRANCHED: u8 = 0x80;
 }
+
+const _: () = assert!(size_of::<Shape>() <= 88);
 
 impl Record for Shape {
     fn vacant() -> Self {
@@ -636,6 +659,8 @@ impl Heap {
         child.slot = parent.width;
         child.count = parent.count + 1;
         child.width = parent.width + flags.width();
+        child.subtree_meta = child.width.min(u32::from(Shape::SUBTREE_WIDTH_MASK)) as u8;
+        let had_child = !parent.transitions.is_empty();
         let child = ShapeId(self.shapes.alloc(child, &mut self.gc.room));
         // A replay has already passed its safepoint for all the remaining
         // shapes. Never spend that reservation on a cache entry.
@@ -649,7 +674,45 @@ impl Heap {
         let new = transitions.owned_bytes();
         self.shapes.adjust_extra(old, new);
         self.gc.room.take(new.saturating_sub(old));
+        self.propagate_subtree_meta(shape, child, had_child);
         child
+    }
+
+    /// Propagates a new child shape's width and branching state up its parent
+    /// chain. Runs only when a brand-new transition shape is allocated.
+    #[cold]
+    #[inline(never)]
+    fn propagate_subtree_meta(
+        &mut self,
+        parent: ShapeId,
+        child: ShapeId,
+        branched_at_parent: bool,
+    ) {
+        let child_w = self
+            .shapes
+            .get(child.0)
+            .width
+            .min(u32::from(Shape::SUBTREE_WIDTH_MASK)) as u8;
+        let mut cur = Some(parent);
+        let mut child_branched = branched_at_parent;
+        while let Some(id) = cur {
+            let s = self.shapes.get_mut(id.0);
+            let old = s.subtree_meta;
+            let new_w = (old & Shape::SUBTREE_WIDTH_MASK).max(child_w);
+            let new_b = (old & Shape::SUBTREE_BRANCHED)
+                | if child_branched {
+                    Shape::SUBTREE_BRANCHED
+                } else {
+                    0
+                };
+            let next_meta = new_b | new_w;
+            if next_meta == old {
+                break;
+            }
+            s.subtree_meta = next_meta;
+            child_branched = new_b != 0;
+            cur = s.parent;
+        }
     }
 
     #[cold]
@@ -1069,6 +1132,19 @@ impl Heap {
         let mut slots = slots;
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
+            // If an active constructor's receiver overflowed its reserved slots
+            // (including through a helper/chained constructor), wake site
+            // learning on return so a steady shrunk site upgrades immediately.
+            let receiver_val = Value::object(object);
+            let regs = &self.vm.registers;
+            for frame in self.vm.frames.iter_mut().rev().take(4) {
+                if frame.flags & crate::vm::frame_flags::CONSTRUCT != 0
+                    && regs.get(frame.base as usize).copied() == Some(receiver_val)
+                {
+                    frame.flags |= crate::vm::frame_flags::LEARN_CONSTRUCT;
+                    break;
+                }
+            }
         }
         let next = match known {
             Some(child) if self.gc.stats.collections == collections => child,

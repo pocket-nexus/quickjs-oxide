@@ -41,7 +41,8 @@ pub enum IcKind {
     /// `GetGlobal`, `GetGlobalOrUndefined`, `SetGlobal`: `generation`, `slot`,
     /// `flags`.
     Global,
-    /// `New`: `fn_shape`, `proto_slot`, `slots`.
+    /// `New`: `target_shape`, packed `(proto_slot, slots, state, samples,
+    /// resets, ctor_width, is_super)`, `target_obj`, `end_shape` (or `NONE`).
     Construct,
     /// `NewObjectLit`: the final shape, cached weakly in `w0`.
     Literal,
@@ -179,6 +180,16 @@ fn mega_bucket(shape: u32, key: u32) -> usize {
     (hash >> (u32::BITS - MEGA_ENTRIES.ilog2())) as usize
 }
 
+/// Construct-site learning states packed into `IcEntry::w1` bits 16..18.
+pub(crate) const CONSTRUCT_WARMUP: u32 = 0;
+pub(crate) const CONSTRUCT_STEADY: u32 = 1;
+pub(crate) const CONSTRUCT_UNSTABLE: u32 = 2;
+/// Consecutive identical constructor-end shapes required before shrinking
+/// below `MIN_OPEN_SLOTS` or committing post-constructor slot counts.
+pub(crate) const CONSTRUCT_WARMUP_SAMPLES: u32 = 8;
+/// Maximum constructor/prototype resets before locking a site to safe fallback.
+pub(crate) const CONSTRUCT_MAX_RESETS: u32 = 3;
+
 impl IcEntry {
     pub const EMPTY: IcEntry = IcEntry {
         w0: EMPTY_TAG,
@@ -186,6 +197,62 @@ impl IcEntry {
         w2: NONE,
         w3: NONE,
     };
+
+    /// Packs a `Construct` cache entry's metadata word (`w1`).
+    #[inline]
+    pub(crate) const fn pack_construct_meta(
+        proto_slot: u32,
+        slots: u32,
+        state: u32,
+        samples: u32,
+        resets: u32,
+        ctor_width: u32,
+        is_super: bool,
+    ) -> u32 {
+        (proto_slot & 0xFF)
+            | ((slots & 0xFF) << 8)
+            | ((state & 0x3) << 16)
+            | ((samples & 0xF) << 18)
+            | ((resets & 0x3) << 22)
+            | ((ctor_width & 0x7F) << 24)
+            | ((is_super as u32) << 31)
+    }
+
+    #[inline]
+    pub(crate) const fn construct_proto_slot(self) -> u32 {
+        self.w1 & 0xFF
+    }
+
+    /// Learned receiver slot reservation of a `Construct` cache entry.
+    #[inline]
+    pub const fn construct_slots(self) -> u32 {
+        (self.w1 >> 8) & 0xFF
+    }
+
+    #[inline]
+    pub(crate) const fn construct_state(self) -> u32 {
+        (self.w1 >> 16) & 0x3
+    }
+
+    #[inline]
+    pub(crate) const fn construct_samples(self) -> u32 {
+        (self.w1 >> 18) & 0xF
+    }
+
+    #[inline]
+    pub(crate) const fn construct_resets(self) -> u32 {
+        (self.w1 >> 22) & 0x3
+    }
+
+    #[inline]
+    pub(crate) const fn construct_ctor_width(self) -> u32 {
+        (self.w1 >> 24) & 0x7F
+    }
+
+    #[inline]
+    pub(crate) const fn construct_is_super(self) -> bool {
+        (self.w1 >> 31) != 0
+    }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -1041,7 +1108,16 @@ fn records(kind: IcKind, entry: IcEntry) -> impl Iterator<Item = Record> {
             }
         }
         IcKind::Global => {}
-        IcKind::Construct | IcKind::Literal => found[0] = Some(Record::Shape(entry.w0)),
+        IcKind::Construct => {
+            found[0] = Some(Record::Shape(entry.w0));
+            if entry.w2 != NONE {
+                found[1] = Some(Record::Object(entry.w2));
+            }
+            if entry.w3 != NONE {
+                found[2] = Some(Record::Shape(entry.w3));
+            }
+        }
+        IcKind::Literal => found[0] = Some(Record::Shape(entry.w0)),
     }
     found.into_iter().flatten()
 }
@@ -1245,5 +1321,43 @@ mod tests {
         // Reusing the same id starts clean.
         store.count_miss(id, 3, IcKind::Get, false);
         assert_eq!(store.stats().unwrap().misses_at(id, 3), 1);
+    }
+
+    #[test]
+    fn construct_meta_packing_and_weak_pruning_cover_all_three_ids() {
+        let meta = IcEntry::pack_construct_meta(7, 128, CONSTRUCT_STEADY, 8, 3, 9, true);
+        let entry = IcEntry {
+            w0: 11,
+            w1: meta,
+            w2: 22,
+            w3: 33,
+        };
+        assert_eq!(entry.construct_proto_slot(), 7);
+        assert_eq!(entry.construct_slots(), 128);
+        assert_eq!(entry.construct_state(), CONSTRUCT_STEADY);
+        assert_eq!(entry.construct_samples(), 8);
+        assert_eq!(entry.construct_resets(), 3);
+        assert_eq!(entry.construct_ctor_width(), 9);
+        assert!(entry.construct_is_super());
+
+        for dead in [Record::Shape(11), Record::Object(22), Record::Shape(33)] {
+            let mut store = IcStore::default();
+            let _u = reserve(&mut store, 1);
+            store.kinds[0] = IcKind::Construct;
+            assert!(store.record(0, entry));
+            assert_eq!(store.prune(|r| r != dead), 1, "failed to prune {dead:?}");
+            assert!(store.entry(0).is_empty());
+        }
+
+        // An entry with w3 == NONE still prunes on dead w0 or w2.
+        let no_end = IcEntry { w3: NONE, ..entry };
+        for dead in [Record::Shape(11), Record::Object(22)] {
+            let mut store = IcStore::default();
+            let _u = reserve(&mut store, 1);
+            store.kinds[0] = IcKind::Construct;
+            assert!(store.record(0, no_end));
+            assert_eq!(store.prune(|r| r != dead), 1, "failed to prune {dead:?}");
+            assert!(store.entry(0).is_empty());
+        }
     }
 }

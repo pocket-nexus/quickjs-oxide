@@ -70,6 +70,9 @@ pub mod frame_flags {
     pub const VIA_APPLY: u8 = 1 << 4;
     /// Called through a chain of them: `ViaCalls::frames` lists it.
     pub const VIA_CHAIN: u8 = 1 << 5;
+    /// A `New` frame whose return updates the construct site's slot feedback
+    /// (during warmup, or after an unexpected in-constructor slot growth).
+    pub const LEARN_CONSTRUCT: u8 = 1 << 6;
 }
 
 /// One activation. `return_pc` and `return_dst` belong to the caller: where

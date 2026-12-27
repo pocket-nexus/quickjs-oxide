@@ -247,7 +247,8 @@ fn a_chained_constructor_teaches_the_receiver_size() {
     let site = session.site("make", Opcode::New, 0);
     let entry = session.entry(site);
     assert_eq!(
-        entry.w2, 6,
+        entry.construct_slots(),
+        6,
         "the static count was 1, the receiver grew to 6"
     );
     let before = session.stats();
@@ -680,4 +681,340 @@ fn swept_dynamic_unit_clears_its_ic_report_misses() {
             .unwrap_or_else(|| panic!("missing fresh in:\n{report}"));
         assert!(fresh.contains("1 misses"), "got `{fresh}`");
     }
+}
+
+fn global_slots_len(session: &mut Session, name: &str) -> u32 {
+    let obj = session.global(name).as_object().expect("global object");
+    session.runtime.heap().header(obj).slots().len
+}
+
+/// Stable 0-, 1-, and 2-field constructors shrink below `MIN_OPEN_SLOTS` (4)
+/// after warmup to exact power-of-two slot ranges (0, 1, 2).
+#[test]
+fn f02_shrinks_stable_small_constructors_and_empty_ctor() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function Empty() {}
+             function One(x) { this.x = x; }
+             function Pair(a, b) { this.a = a; this.b = b; }
+             function makeEmpty() { return new Empty(); }
+             function makeOne(x) { return new One(x); }
+             function makePair(a, b) { return new Pair(a, b); }
+             var e, o, p;
+             for (var i = 0; i < 12; i++) {
+               e = makeEmpty();
+               o = makeOne(i);
+               p = makePair(i, i + 1);
+             }
+             print(o.x, p.a, p.b);"
+        ),
+        "11 11 12\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "e"), 0);
+    assert_eq!(global_slots_len(&mut session, "o"), 1);
+    assert_eq!(global_slots_len(&mut session, "p"), 2);
+    assert_eq!(
+        session
+            .entry(session.site("makeEmpty", Opcode::New, 0))
+            .construct_slots(),
+        0
+    );
+    assert_eq!(
+        session
+            .entry(session.site("makeOne", Opcode::New, 0))
+            .construct_slots(),
+        1
+    );
+    assert_eq!(
+        session
+            .entry(session.site("makePair", Opcode::New, 0))
+            .construct_slots(),
+        2
+    );
+}
+
+/// Post-constructor property additions:
+/// - Splay-like (`ctor=2`, post `left`/`right` -> 4) stays at 4 with 0 SetField misses.
+/// - UnionFind-like (`ctor=0`, post 4 fields -> 4) stays at 4.
+/// - SimpleLoop-like (`ctor=8`, linear post 9th field -> 9) upgrades to 16 slots.
+/// - Delayed phase-2 post-ctor addition upgrades a shrunk 1-slot site cleanly.
+#[test]
+fn f02_preserves_post_constructor_slots_and_learns_linear_extension() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function Node(k, v) { this.key = k; this.value = v; }
+             function makeNode(k, v) {
+               var n = new Node(k, v);
+               if ((k & 1) === 0) { n.left = null; n.right = null; }
+               else { n.right = null; n.left = null; }
+               return n;
+             }
+             function UF() {}
+             function makeUF(i) {
+               var u = new UF();
+               u.p = u; u.bb = i; u.dfs = i; u.loop = null;
+               return u;
+             }
+             function Loop8(x) {
+               this.a = x; this.b = x; this.c = x; this.d = x;
+               this.e = x; this.f = x; this.g = x; this.h = x;
+             }
+             function makeLoop(x) {
+               var l = new Loop8(x);
+               l.counter = x;
+               return l;
+             }
+             function Phased(x) { this.x = x; }
+             function makePhased(x) { return new Phased(x); }
+             var n, nEven, u, l, ph;
+             for (var i = 0; i < 16; i++) {
+               n = makeNode(i, i);
+               if ((i & 1) === 0) nEven = n;
+               u = makeUF(i);
+               l = makeLoop(i);
+               ph = makePhased(i);
+             }
+             print(n.key, u.dfs, l.counter, ph.x);"
+        ),
+        "15 15 15 15\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "n"), 4);
+    assert_eq!(global_slots_len(&mut session, "u"), 4);
+    assert_eq!(global_slots_len(&mut session, "l"), 16);
+    assert_eq!(global_slots_len(&mut session, "ph"), 1);
+
+    // Steady-state calls on Node and Loop8 must incur zero SetField misses.
+    let before = session.stats();
+    assert_eq!(
+        session.run("n = makeNode(100, 1); l = makeLoop(100); print(n.key, l.counter);"),
+        "100 100\n"
+    );
+    let after = session.stats();
+    counted(misses(&before, &after, IcKind::Set), |count| count == 0);
+
+    // Phase-2 post-ctor addition on a shrunk 1-slot site upgrades the next call to 2 slots.
+    assert_eq!(
+        session.run(
+            "ph.extra = 99; var ph2 = makePhased(200); ph2.extra = 100; print(ph2.x, ph2.extra);"
+        ),
+        "200 100\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "ph2"), 2);
+}
+
+/// Polymorphic same-shape constructors, one-time constructor replacement, and
+/// alternating shapes inside one constructor all converge or fall back safely.
+#[test]
+fn f02_handles_polymorphic_same_shape_replacement_and_alternating_shapes() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function SmallA() { this.x = 1; }
+             function BigB() { this.a=1; this.b=2; this.c=3; this.d=4; this.e=5; this.f=6; this.g=7; this.h=8; }
+             function Alt(big) {
+               this.a = 1;
+               if (big) { this.b=2; this.c=3; this.d=4; this.e=5; this.f=6; }
+             }
+             function poly(C) { return new C(); }
+             function replace(C) { return new C(); }
+             function makeAlt(b) { return new Alt(b); }
+             var pa, pb, ra, rb, altSmall, altBig;
+             for (var i = 0; i < 20; i++) {
+               pa = poly(SmallA);
+               pb = poly(BigB);
+               altSmall = makeAlt(false);
+               altBig = makeAlt(true);
+             }
+             for (var j = 0; j < 12; j++) ra = replace(SmallA);
+             var raCap = 0;
+             for (var k = 0; k < 12; k++) rb = replace(BigB);
+             print(pa.x, pb.h, ra.x, rb.h, altSmall.a, altBig.f);"
+        ),
+        "1 8 1 8 1 6\n"
+    );
+    // Polymorphic same-shape site must not leak BigB's 8 slots onto SmallA.
+    assert_eq!(global_slots_len(&mut session, "pa"), 4);
+    assert_eq!(global_slots_len(&mut session, "pb"), 8);
+    // One-time replacement re-learned BigB's 8 slots cleanly.
+    assert_eq!(global_slots_len(&mut session, "rb"), 8);
+    // Alternating constructor holds the safe max (8) without thrashing.
+    assert_eq!(global_slots_len(&mut session, "altSmall"), 8);
+    assert_eq!(global_slots_len(&mut session, "altBig"), 8);
+}
+
+/// Covers `super()` / `new.target`, inheritance (`Derived1` vs `Derived3`),
+/// `Object.setPrototypeOf` on subclass and `this`, `C.prototype` replacement,
+/// `Reflect.construct`, and revoked-proxy `new.target`.
+#[test]
+fn f02_covers_super_new_target_inheritance_and_prototype_mutation() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "class Base1 { constructor(v) { this.v = v; } }
+             class BaseBig { constructor(v) { this.v=v; this.b=2; this.c=3; this.d=4; this.e=5; this.f=6; } }
+             class Sub1 extends Base1 { constructor(v) { super(v); } }
+             class Sub3 extends Base1 { constructor(v) { super(v); this.w = v + 1; this.z = v + 2; } }
+             var s1, s3;
+             for (var i = 0; i < 16; i++) {
+               s1 = new Sub1(i);
+               s3 = new Sub3(i);
+             }
+             // Mutate subclass prototype chain to a wider parent constructor.
+             Object.setPrototypeOf(Sub1, BaseBig);
+             var s1Wide = new Sub1(42);
+             // Mutate C.prototype live after steady convergence.
+             function MutProto(x) { this.x = x; }
+             function makeMut(x) { return new MutProto(x); }
+             var m1;
+             for (var j = 0; j < 12; j++) m1 = makeMut(j);
+             MutProto.prototype = { tag: 'v2' };
+             var m2;
+             for (var k = 0; k < 12; k++) m2 = makeMut(k);
+             // Mutate `this` prototype inside constructor.
+             var altProto = { mark: 7 };
+             function SetThisProto(x) { this.x = x; Object.setPrototypeOf(this, altProto); }
+             function makeSetThis(x) { return new SetThisProto(x); }
+             var st;
+             for (var n = 0; n < 12; n++) st = makeSetThis(n);
+             // Reflect.construct + revoked proxy bound new.target.
+             var rc = Reflect.construct(Base1, [9], Sub3);
+             var rev = Proxy.revocable(function(){}, {});
+             var boundRev = rev.proxy.bind();
+             rev.revoke();
+             var threwRevoked = false;
+             try { Reflect.construct(Sub3, [1], boundRev); } catch (e) { threwRevoked = e instanceof TypeError; }
+             print(s1.v, s3.z, s1Wide.f, m2.tag, st.mark, rc instanceof Sub3, threwRevoked);"
+        ),
+        "15 17 6 v2 7 true true\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "s1"), 1);
+    assert_eq!(global_slots_len(&mut session, "s3"), 4);
+    assert_eq!(global_slots_len(&mut session, "s1Wide"), 8);
+    assert_eq!(global_slots_len(&mut session, "m1"), 1);
+    assert_eq!(global_slots_len(&mut session, "m2"), 1);
+    assert_eq!(global_slots_len(&mut session, "st"), 4);
+}
+
+/// Covers alternative return objects, throwing constructors, Proxy and
+/// reentrant nested `new`, and dictionary conversion (preserving E03).
+#[test]
+fn f02_covers_alt_return_throw_proxy_reentrancy_and_dictionary() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "var altObj = { k: 99 };
+             function AltRet(flag) {
+               if (flag) return altObj;
+               this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.e = 5;
+             }
+             function makeAltRet(f) { return new AltRet(f); }
+             for (var i = 0; i < 10; i++) makeAltRet(true);
+             var realAlt = makeAltRet(false);
+
+             function MaybeThrow(boom) {
+               this.a = 1;
+               if (boom) throw new Error('boom');
+               this.b = 2; this.c = 3; this.d = 4;
+             }
+             function makeThrow(b) { return new MaybeThrow(b); }
+             var caught = 0;
+             for (var j = 0; j < 10; j++) {
+               try { makeThrow(true); } catch (e) { caught++; }
+             }
+             var okThrow = makeThrow(false);
+
+             // Reentrant nested `new` overwriting the same call site.
+             var depth = 0;
+             function Outer() {
+               this.a = 1;
+               if (depth === 0) {
+                 depth = 1;
+                 var inner = invokeSite(InnerBig);
+                 this.innerH = inner.h;
+                 depth = 0;
+               }
+             }
+             function InnerBig() { this.a=1; this.b=2; this.c=3; this.d=4; this.e=5; this.f=6; this.g=7; this.h=8; }
+             function invokeSite(C) { return new C(); }
+             var re = invokeSite(Outer);
+
+             // Proxy constructor.
+             var P = new Proxy(function(x) { this.x = x; }, {
+               construct(target, args, nt) { return Reflect.construct(target, args, nt); }
+             });
+             var px = new P(7);
+
+             // Dictionary conversion inside constructor (delete) + E03 cached reads/writes.
+             function DictCtor(x) { this.a = x; this.b = x + 1; delete this.a; this.c = x + 2; }
+             function makeDict(x) { return new DictCtor(x); }
+             var d, dsum = 0;
+             for (var m = 0; m < 20; m++) {
+               d = makeDict(m);
+               dsum += d.b + d.c;
+               d.b = m + 10;
+               dsum += d.b;
+             }
+             print(realAlt.e, caught, okThrow.d, re.innerH, px.x, dsum);"
+        ),
+        "5 10 4 8 7 830\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "okThrow"), 4);
+    let d_obj = session.global("d").as_object().unwrap();
+    assert!(session.runtime.heap().is_dictionary(d_obj));
+}
+
+/// Covers post-GC ID reuse (dynamic functions + GC + fresh shapes/objects),
+/// OOM under a tight heap cap, and `RuntimeConfig::low_memory()`.
+#[test]
+fn f02_handles_gc_id_reuse_oom_and_low_memory_mode() {
+    // 1. Post-GC ObjectId / ShapeId / dynamic CodeUnitId reuse.
+    let mut session = Session::new();
+    session
+        .runtime
+        .set_compiler(crate::engine::api::core::compile::compile_for_core);
+    assert_eq!(
+        session.run(
+            "var fn1 = new Function('function C(x){ this.x = x; } var r; for (var i=0;i<16;i++) r = new C(i); return r.x;');
+             var a = fn1();
+             fn1 = null;
+             print(a);"
+        ),
+        "15\n"
+    );
+    session.runtime.run_gc();
+    assert_eq!(
+        session.run(
+            "var fn2 = new Function('function D(a,b,c,d,e){ this.a=a;this.b=b;this.c=c;this.d=d;this.e=e; } var r; for (var i=0;i<16;i++) r = new D(i,1,2,3,4); return r.e + r.a;');
+             print(fn2());"
+        ),
+        "19\n"
+    );
+
+    // 2. OOM under tight heap cap leaves construct site intact and catchable.
+    let mut capped = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
+    capped.install_print().unwrap();
+    capped.capture_output();
+    let baseline_bytes = capped.heap().bytes();
+    capped.heap_mut().gc_mut().limits.max_bytes = baseline_bytes + 64 * 1024;
+    let lowered = lower_script(
+        &mut capped,
+        "function Small(x) { this.x = x; }
+         function make(x) { return new Small(x); }
+         var live = [], oom = false;
+         try {
+           for (var i = 0; i < 100000; i++) live.push(make(i));
+         } catch (e) {
+           oom = e instanceof InternalError;
+         }
+         live = null;
+         var after = make(77);
+         print(oom, after.x);",
+    )
+    .unwrap();
+    let handle = capped.hold(Value::object(lowered.function));
+    capped.run_script(lowered.function).unwrap();
+    capped.release(handle);
+    assert_eq!(capped.take_output(), "true 77\n");
 }

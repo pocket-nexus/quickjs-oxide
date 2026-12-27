@@ -937,7 +937,14 @@ impl Heap {
             let before = transitions.owned_bytes();
             transitions.retain(|child| shapes.is_marked(child.0));
             shapes.adjust_extra(before, transitions.owned_bytes());
-            shapes.get_mut(index).transitions = transitions;
+            let shape = shapes.get_mut(index);
+            if transitions.is_empty() {
+                shape.subtree_meta = shape
+                    .width
+                    .min(u32::from(crate::shape::Shape::SUBTREE_WIDTH_MASK))
+                    as u8;
+            }
+            shape.transitions = transitions;
         }
     }
 
