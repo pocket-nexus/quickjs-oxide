@@ -275,18 +275,22 @@ pub(crate) fn set_hit(
     if header.shape.0 != entry.w0 {
         return false;
     }
-    if entry.w1 != entry.w0 {
+    if entry.w1 == entry.w0 {
+        values.set_at(header.slots_start + entry.w2, value);
+        return true;
+    }
+    if entry.w1 == NONE {
         if !cells.get(entry.w3).valid {
             return false;
         }
-        if entry.w1 != NONE {
-            let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
-            if entry.w2 >= header.slots().len || plain != flags::EXTENSIBLE {
-                return false;
-            }
-            header.shape = ShapeId(entry.w1);
-        }
+        values.set_at(header.slots_start + entry.w2, value);
+        return true;
     }
+    let plain = header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE);
+    if entry.w2 >= header.slots().len || plain != flags::EXTENSIBLE || !cells.get(entry.w3).valid {
+        return false;
+    }
+    header.shape = ShapeId(entry.w1);
     values.set_at(header.slots_start + entry.w2, value);
     true
 }
