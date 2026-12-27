@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quickjs-oxide",
  "quickjs-oxide-host",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-cli-rt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quickjs-oxide",
  "quickjs-oxide-core",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hashbrown",
  "libm",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quickjs-oxide",
  "quickjs-oxide-core",
@@ -134,18 +134,18 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-qjsc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quickjs-oxide",
 ]
 
 [[package]]
 name = "quickjs-oxide-regexp"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "quickjs-oxide-test262"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quickjs-oxide",
  "quickjs-oxide-host",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-web"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "js-sys",
  "quickjs-oxide",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-oxide-web-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "js-sys",
  "quickjs-oxide",
