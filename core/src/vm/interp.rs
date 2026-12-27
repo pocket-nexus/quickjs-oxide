@@ -621,7 +621,7 @@ fn rewrite_call(
     mut function: Value,
     mut this: Value,
     mut argc: usize,
-) -> Result<(Callee, Value, usize, Value, usize, u8), Throw> {
+) -> Result<(Callee, Value, usize, Value, usize, u16), Throw> {
     // The first `call` or `apply` stays local: the common rewrite records
     // nothing on the heap.
     let mut first = (Value::UNDEFINED, 0);
@@ -717,9 +717,9 @@ fn call_native(
     )
 }
 
-/// A construction's receiver, `new.target`, and whether the returning frame
-/// should feed back into the `New` site's slot learner. A derived constructor
-/// starts without a receiver.
+/// A construction's receiver, `new.target`, and extra frame flags
+/// (`LEARN_CONSTRUCT` and/or `CONSTRUCT_SUPER`) recording the call's original
+/// entry mode. A derived constructor starts without a receiver.
 #[inline(never)]
 fn construct_this(
     cx: &mut Cx<'_>,
@@ -728,16 +728,26 @@ fn construct_this(
     unit: &CodeUnit,
     at: usize,
     site: Option<IcSite>,
-) -> Result<(Value, Value, bool), Throw> {
+) -> Result<(Value, Value, u16), Throw> {
     if !unit.has(flags::CONSTRUCTOR) {
         return Err(error::not_a_constructor(cx, function));
     }
     let new_target = cx.heap.vm.registers[at];
     if unit.has(flags::DERIVED) {
-        return Ok((Value::UNDEFINED, new_target, false));
+        return Ok((Value::UNDEFINED, new_target, 0));
     }
+    let is_super = new_target
+        .as_object()
+        .is_some_and(|target| target != object);
     let (receiver, learn) = construct_receiver(cx, object, new_target, unit.this_slots, site)?;
-    Ok((receiver, new_target, learn))
+    let mut extra = 0u16;
+    if learn {
+        extra |= frame_flags::LEARN_CONSTRUCT;
+    }
+    if is_super {
+        extra |= frame_flags::CONSTRUCT_SUPER;
+    }
+    Ok((receiver, new_target, extra))
 }
 
 /// `ToPropertyKeyOf`'s conversion of an object key: a `null` or
@@ -883,12 +893,10 @@ fn enter_callee<const CONSTRUCT: bool, const TAIL: bool>(
     let mut new_target = Value::UNDEFINED;
     if CONSTRUCT {
         match construct_this(cx, frame.function, function, unit, at, site) {
-            Ok((receiver, nt, learn)) => {
+            Ok((receiver, nt, extra_flags)) => {
                 this = receiver;
                 new_target = nt;
-                if learn {
-                    frame.flags |= frame_flags::LEARN_CONSTRUCT;
-                }
+                frame.flags |= extra_flags;
             }
             Err(throw) => return Entry::Threw(throw),
         }
@@ -897,6 +905,10 @@ fn enter_callee<const CONSTRUCT: bool, const TAIL: bool>(
         return Entry::Failed(entry_failed(cx, unit, throw, TAIL));
     }
     if CONSTRUCT {
+        if let Some(receiver) = this.as_object() {
+            let idx = (cx.heap.vm.frames.len() - 1) as u32;
+            cx.heap.set_construct_frame_index(receiver, idx);
+        }
         write_new_target(cx, at, unit, new_target);
     }
     Entry::Entered
@@ -1842,6 +1854,13 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame, return_value: Value) {
         return;
     }
     let is_super = entry.construct_is_super();
+    let frame_is_super = done.flags & frame_flags::CONSTRUCT_SUPER != 0;
+    if frame_is_super != is_super {
+        // Reentrancy flipped `is_super` on this site (e.g. outer `new D(true)`
+        // with `is_super=true` re-entering `Reflect.construct(D, [false], B)`
+        // with `is_super=false`, or vice versa); abandon outer writeback.
+        return;
+    }
     if is_super {
         // Confirm both `new.target` (from the derived caller frame) and the
         // actual base callee; abandon writeback if reentrancy or
@@ -3688,6 +3707,11 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
             });
         }
         let done = cx.heap.vm.frames.pop().expect("an unwinding frame");
+        if done.flags & frame_flags::CONSTRUCT != 0
+            && let Some(receiver) = cx.heap.vm.registers[done.base as usize].as_object()
+        {
+            cx.heap.clear_construct_frame_index(receiver);
+        }
         if done.flags & frame_flags::ENTRY != 0 {
             return Err(Throw(thrown));
         }
@@ -3705,6 +3729,11 @@ fn unwind_catchable(cx: &mut Cx<'_>, thrown: Value, mut at: usize) -> Result<Res
 #[inline(never)]
 fn unwind_uncatchable(cx: &mut Cx<'_>, thrown: Value) -> Throw {
     while let Some(done) = cx.heap.vm.frames.pop() {
+        if done.flags & frame_flags::CONSTRUCT != 0
+            && let Some(receiver) = cx.heap.vm.registers[done.base as usize].as_object()
+        {
+            cx.heap.clear_construct_frame_index(receiver);
+        }
         if done.flags & frame_flags::ENTRY != 0 {
             break;
         }
@@ -4143,6 +4172,9 @@ fn finish_return(cx: &mut Cx<'_>, value: Value) -> Returned {
 fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> Returned {
     loop {
         if done.flags & frame_flags::CONSTRUCT != 0 {
+            if let Some(receiver) = cx.heap.vm.registers[done.base as usize].as_object() {
+                cx.heap.clear_construct_frame_index(receiver);
+            }
             if done.flags & (frame_flags::LEARN_CONSTRUCT | frame_flags::CONSTRUCT_GREW) != 0 {
                 learn_receiver_size(cx, &done, value);
             }

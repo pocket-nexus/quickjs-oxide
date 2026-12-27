@@ -1060,6 +1060,258 @@ fn f02_guards_super_reentrancy_and_base_swap_identity() {
     assert_eq!(dsub_entry.construct_slots(), 1);
 }
 
+/// Reproduces and verifies the `super()` `true -> false` reentrancy case:
+/// outer `new D(true)` calls `super` (`target=D, ctor=B, is_super=true`),
+/// which re-enters `Reflect.construct(D, [false], B)` at the same `D` `New`
+/// site (`target=B, ctor=B, is_super=false`). Outer return must abandon
+/// writeback instead of locking the inner `B` feedback into `UNSTABLE`, and
+/// normal `new` inside a derived constructor must continue learning.
+#[test]
+fn f02_super_reentry_true_to_false_does_not_lock_inner_feedback() {
+    use oxide_core::vm::ic::{CONSTRUCT_STEADY, CONSTRUCT_UNSTABLE, CONSTRUCT_WARMUP};
+
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "class B {
+               constructor(x) {
+                 this.p = 1;
+                 if (x) Reflect.construct(D, [false], B);
+               }
+             }
+             class D extends B {
+               constructor(x) { super(x); }
+             }
+             var BRef = B;
+             var outer = new D(true);
+             print(outer instanceof D, outer.p);"
+        ),
+        "true 1\n"
+    );
+    let d_site = session.site("D", Opcode::New, 0);
+    let after_reentry = session.entry(d_site);
+    let b_id = session.global("BRef").as_object().unwrap().index();
+    assert_eq!(after_reentry.w2, b_id);
+    assert_eq!(after_reentry.w1 >> 31, 0);
+    assert_eq!(after_reentry.construct_state(), CONSTRUCT_WARMUP);
+    assert_eq!(after_reentry.construct_resets(), 1);
+    assert_ne!(after_reentry.w3, u32::MAX);
+
+    // Repeating with `new.target = B` alone must converge cleanly to STEADY (1 slot).
+    assert_eq!(
+        session.run(
+            "var bOnly;
+             for (var i = 0; i < 16; i++) bOnly = Reflect.construct(D, [false], B);
+             print(bOnly instanceof B, bOnly instanceof D, bOnly.p);"
+        ),
+        "true false 1\n"
+    );
+    let after_repeat = session.entry(d_site);
+    assert_eq!(after_repeat.w2, b_id);
+    assert_eq!(after_repeat.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(after_repeat.construct_slots(), 1);
+    assert_eq!(global_slots_len(&mut session, "bOnly"), 1);
+
+    // Reverse `false -> true` reentrancy: outer `Reflect.construct(DR, [true], BR)`
+    // (`is_super=false`) re-enters `new DR(false)` (`is_super=true`); outer return
+    // must abandon writeback so inner `DR` converges to 1 slot.
+    assert_eq!(
+        session.run(
+            "class BR {
+               constructor(x) {
+                 this.p = 1;
+                 if (x) new DR(false);
+               }
+             }
+             class DR extends BR {
+               constructor(x) { super(x); }
+             }
+             var revOuter = Reflect.construct(DR, [true], BR);
+             var drOnly;
+             for (var r = 0; r < 16; r++) drOnly = new DR(false);
+             print(revOuter instanceof BR, drOnly instanceof DR, drOnly.p);"
+        ),
+        "true true 1\n"
+    );
+    let dr_entry = session.entry(session.site("DR", Opcode::New, 0));
+    assert_eq!(dr_entry.construct_state(), CONSTRUCT_STEADY);
+    assert_ne!(dr_entry.construct_state(), CONSTRUCT_UNSTABLE);
+    assert_eq!(dr_entry.construct_slots(), 1);
+    assert_eq!(global_slots_len(&mut session, "drOnly"), 1);
+
+    // Normal `new` inside a derived constructor must still converge to 1 slot.
+    assert_eq!(
+        session.run(
+            "function Helper(v) { this.v = v; }
+             class BaseN { constructor() { this.a = 1; } }
+             class DerivedN extends BaseN {
+               constructor(v) { super(); this.h = new Helper(v); }
+             }
+             var dn;
+             for (var j = 0; j < 16; j++) dn = new DerivedN(j);
+             print(dn.a, dn.h.v);"
+        ),
+        "1 15\n"
+    );
+    let dn_helper_site = session.site("DerivedN", Opcode::New, 1);
+    let dn_helper_entry = session.entry(dn_helper_site);
+    assert_eq!(dn_helper_entry.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(dn_helper_entry.construct_slots(), 1);
+}
+
+/// Verifies O(1) receiver-only growth wake-up: growing or dictionary-converting
+/// unrelated plain objects across 120 recursive frames (both outside and inside
+/// an active constructor) never wakes or pollutes the constructor IC, while a
+/// 120-frame helper growing the actual receiver still wakes and upgrades it,
+/// and an escaped receiver from a thrown constructor clears its tag cleanly.
+#[test]
+fn f02_non_receiver_growth_at_deep_recursion_does_not_scan_or_pollute_construct() {
+    use oxide_core::vm::ic::CONSTRUCT_STEADY;
+
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function growUnrelated(depth) {
+               var o = {};
+               o.a = 1; o.b = 2; o.c = 3; o.d = 4; o.e = 5;
+               var d = { k: 1 };
+               delete d.k;
+               d.m = depth;
+               return depth > 0 ? growUnrelated(depth - 1) + d.m : o.e;
+             }
+             // Deep non-receiver growth with no active constructor frame.
+             var noCtorSum = growUnrelated(120);
+
+             // Active steady 1-slot constructor calling 120-deep non-receiver growth.
+             function SteadyOne(doDeep) {
+               this.x = 1;
+               if (doDeep) growUnrelated(120);
+             }
+             function makeSteadyOne(f) { return new SteadyOne(f); }
+             var s1;
+             for (var i = 0; i < 12; i++) s1 = makeSteadyOne(false);
+             var sAfterUnrelated = makeSteadyOne(true);
+
+             // 120-deep helper mutating the *actual* receiver must still wake and upgrade.
+             function growReal(recv, depth) {
+               if (depth > 0) return growReal(recv, depth - 1);
+               recv.b = 2; recv.c = 3; recv.d = 4; recv.e = 5; recv.f = 6;
+             }
+             function DeepReal(expand) {
+               this.a = 1;
+               if (expand) growReal(this, 120);
+             }
+             function makeDeepReal(e) { return new DeepReal(e); }
+             var drSmall;
+             for (var j = 0; j < 12; j++) drSmall = makeDeepReal(false);
+             var drWide1 = makeDeepReal(true);
+             var drWide2 = makeDeepReal(true);
+
+             // Escaped receiver from a throwing constructor must not wake a later
+             // unrelated constructor at the same frame depth.
+             var escaped = null;
+             function ThrowEsc() { escaped = this; this.a = 1; throw new Error('esc'); }
+             function runThrowEsc() { try { new ThrowEsc(); } catch (e) {} }
+             runThrowEsc();
+             function CleanAtSameDepth(growEsc) {
+               this.x = 1;
+               if (growEsc) {
+                 escaped.b = 2; escaped.c = 3; escaped.d = 4; escaped.e = 5;
+               }
+             }
+             function runClean(g) { return new CleanAtSameDepth(g); }
+             for (var k = 0; k < 12; k++) runClean(false);
+             var cleanObj = runClean(true);
+             print(noCtorSum, sAfterUnrelated.x, drWide2.f, cleanObj.x);"
+        ),
+        "7265 1 6 1\n"
+    );
+    let steady_entry = session.entry(session.site("makeSteadyOne", Opcode::New, 0));
+    assert_eq!(steady_entry.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(steady_entry.construct_resets(), 0);
+    assert_eq!(steady_entry.construct_slots(), 1);
+    assert_eq!(global_slots_len(&mut session, "sAfterUnrelated"), 1);
+
+    assert_eq!(global_slots_len(&mut session, "drSmall"), 1);
+    assert_eq!(global_slots_len(&mut session, "drWide2"), 8);
+
+    let clean_entry = session.entry(session.site("runClean", Opcode::New, 0));
+    assert_eq!(clean_entry.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(clean_entry.construct_resets(), 0);
+    assert_eq!(clean_entry.construct_slots(), 1);
+}
+
+/// Documents and asserts the shared `Shape::subtree_meta` cross-site boundary:
+/// a pure 8-field site sharing `end_shape` with an 8->9 site upgrades to 16
+/// slots, continues allocating 16 while its IC and 8-field `end_shape` stay
+/// live across GC (even after the 9-field child shape is collected), and drops
+/// back to 8 slots once its own `end_shape` is collected and the IC is pruned.
+#[test]
+fn f02_shared_8_vs_8to9_end_shape_pre_and_post_gc_capacity() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function Loop8(x) {
+               this.a = x; this.b = 1; this.c = 2; this.d = 3;
+               this.e = 4; this.f = 5; this.g = 6; this.h = 7;
+             }
+             function makePure8(x) { return new Loop8(x); }
+             function makeExt9(x) { var o = new Loop8(x); o.extra = x; return o; }
+             var p8;
+             for (var i = 0; i < 12; i++) p8 = makePure8(i);
+             print(p8.h);"
+        ),
+        "7\n"
+    );
+    // Before any 8->9 transition exists, the pure 8-field site allocates 8 slots.
+    assert_eq!(global_slots_len(&mut session, "p8"), 8);
+
+    // Site B creates the 9th-field transition on the shared end_shape.
+    assert_eq!(
+        session.run(
+            "var e9;
+             for (var i = 0; i < 12; i++) e9 = makeExt9(i);
+             var p16 = makePure8(99);
+             print(e9.extra, p16.a);"
+        ),
+        "11 99\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "e9"), 16);
+    assert_eq!(global_slots_len(&mut session, "p16"), 16);
+
+    // Drop all 9-field instances (keeping 8-field `p8`/`p16` alive) and collect:
+    // the 9-field child dies and `end_shape.subtree_meta` resets to 8, but
+    // `makePure8`'s surviving IC keeps `slots=9` (16 cap) because `sub_width <= slots`.
+    assert_eq!(session.run("e9 = null; print('gc1');"), "gc1\n");
+    session.runtime.run_gc();
+    let pure8_site = session.site("makePure8", Opcode::New, 0);
+    assert!(session.entry(pure8_site).is_filled());
+    assert_eq!(session.entry(pure8_site).construct_slots(), 9);
+    assert_eq!(
+        session.run("var pAfterChildGc = makePure8(100); print(pAfterChildGc.a);"),
+        "100\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "pAfterChildGc"), 16);
+
+    // Once all 8-field instances die too, GC collects `end_shape` and prunes
+    // `makePure8`'s IC; re-warming converges back to 8 slots.
+    assert_eq!(
+        session.run("p8 = null; p16 = null; pAfterChildGc = null; print('gc2');"),
+        "gc2\n"
+    );
+    session.runtime.run_gc();
+    assert!(session.entry(pure8_site).is_empty());
+    assert_eq!(
+        session.run(
+            "var pRecovered;
+             for (var i = 0; i < 12; i++) pRecovered = makePure8(i);
+             print(pRecovered.h);"
+        ),
+        "7\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "pRecovered"), 8);
+}
+
 /// Covers recursive `new` at the same site (27 levels deep) so outer warmup
 /// frames returning after inner convergence never reset the steady IC (Finding 2).
 #[test]
@@ -1236,6 +1488,67 @@ fn f02_handles_gc_id_reuse_oom_and_low_memory_mode() {
     let after_entry = session.entry(site);
     assert_eq!(after_entry.construct_state(), CONSTRUCT_STEADY);
     assert_eq!(after_entry.construct_slots(), 6);
+
+    // 1b. Exact numeric ShapeId reuse after GC pruning: keep constructor alive,
+    //     drop only its instances so leaf `end_shape` dies, verify `prune()`
+    //     clears the IC, force the freed `ShapeId` to be recycled onto an
+    //     unrelated object, and verify the site re-warms cleanly with no aliasing.
+    assert_eq!(
+        session.run(
+            "function LiveCtor(x) { this.p1 = x; this.p2 = x + 1; }
+             function makeLive(x) { return new LiveCtor(x); }
+             var liveInst;
+             for (var i = 0; i < 12; i++) liveInst = makeLive(i);
+             print(liveInst.p2);"
+        ),
+        "12\n"
+    );
+    let live_site = session.site("makeLive", Opcode::New, 0);
+    let live_before = session.entry(live_site);
+    assert_eq!(live_before.construct_state(), CONSTRUCT_STEADY);
+    let recycled_shape_target = live_before.w3;
+    assert_eq!(session.run("liveInst = null; print('drop');"), "drop\n");
+    session.runtime.run_gc();
+    assert!(
+        session.entry(live_site).is_empty(),
+        "Construct IC must be pruned once its weak end_shape dies even if ctor stays live"
+    );
+    assert_eq!(
+        session.run(
+            "var shapeHolders = [];
+             for (var s = 0; s < 128; s++) {
+               var o = {};
+               o['fresh_shape_' + s] = s;
+               shapeHolders.push(o);
+             }
+             var afterShapeReuse;
+             for (var i = 0; i < 12; i++) afterShapeReuse = makeLive(i);
+             print(afterShapeReuse.p2);"
+        ),
+        "12\n"
+    );
+    let holders_obj = session.global("shapeHolders").as_object().unwrap();
+    let mut reused_shape_id = false;
+    for idx in 0..128u32 {
+        if let Some(obj) = session
+            .runtime
+            .heap()
+            .get_element(holders_obj, idx)
+            .as_object()
+            && session.runtime.heap().shape_of(obj).index() == recycled_shape_target
+        {
+            reused_shape_id = true;
+            break;
+        }
+    }
+    assert!(
+        reused_shape_id,
+        "expected GC to recycle freed ShapeId {recycled_shape_target} into fresh shapes"
+    );
+    assert_eq!(global_slots_len(&mut session, "afterShapeReuse"), 2);
+    let live_after = session.entry(live_site);
+    assert_eq!(live_after.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(live_after.construct_slots(), 2);
     assert_ne!(old_end_shape_id, 0);
 
     // 2. Direct constructor-allocation OOM (no Array.push) under tight heap cap

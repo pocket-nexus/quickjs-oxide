@@ -58,25 +58,29 @@ impl fmt::Debug for Throw {
 
 pub mod frame_flags {
     /// The frame was entered from Rust: its return leaves the loop.
-    pub const ENTRY: u8 = 1 << 0;
+    pub const ENTRY: u16 = 1 << 0;
     /// A `new` call: a non-object return yields the receiver in register 0.
-    pub const CONSTRUCT: u8 = 1 << 1;
+    pub const CONSTRUCT: u16 = 1 << 1;
     /// Entered by a tail call: its result is also its caller's result.
-    pub const TAIL: u8 = 1 << 2;
+    pub const TAIL: u16 = 1 << 2;
     /// Called through `Function.prototype.call` (the loop's rewrite): QuickJS
     /// lists `at call (native)` after its backtrace line.
-    pub const VIA_CALL: u8 = 1 << 3;
+    pub const VIA_CALL: u16 = 1 << 3;
     /// Called through `Function.prototype.apply`, likewise.
-    pub const VIA_APPLY: u8 = 1 << 4;
+    pub const VIA_APPLY: u16 = 1 << 4;
     /// Called through a chain of them: `ViaCalls::frames` lists it.
-    pub const VIA_CHAIN: u8 = 1 << 5;
+    pub const VIA_CHAIN: u16 = 1 << 5;
     /// A `New` frame entered during warmup whose return feeds back into the
     /// construct site's slot learner.
-    pub const LEARN_CONSTRUCT: u8 = 1 << 6;
+    pub const LEARN_CONSTRUCT: u16 = 1 << 6;
     /// A `CONSTRUCT` frame whose receiver grew slots or converted to a
     /// dictionary during construction (set on slow paths so steady/unstable
     /// sites wake return-time feedback without confusing warmup with growth).
-    pub const CONSTRUCT_GREW: u8 = 1 << 7;
+    pub const CONSTRUCT_GREW: u16 = 1 << 7;
+    /// A `New` frame entered with `new.target != constructor` (`super()` /
+    /// cross-`new.target`), recorded at entry so reentrancy that flips
+    /// `is_super` between `true` and `false` on the same site cannot cross-write.
+    pub const CONSTRUCT_SUPER: u16 = 1 << 8;
 }
 
 /// One activation. `return_pc` and `return_dst` belong to the caller: where
@@ -92,7 +96,7 @@ pub(crate) struct Frame {
     /// The actual argument count, which `arguments`, rest parameters and the
     /// extra arguments kept above the registers read.
     pub argc: u32,
-    pub flags: u8,
+    pub flags: u16,
 }
 
 const _: () = assert!(size_of::<Frame>() == 32);

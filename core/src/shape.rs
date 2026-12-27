@@ -454,6 +454,7 @@ impl Dictionary {
     }
 }
 
+#[non_exhaustive]
 pub struct Shape {
     /// Transition-tree parent; `None` for roots and dictionary shapes.
     pub parent: Option<ShapeId>,
@@ -1132,7 +1133,10 @@ impl Heap {
         let mut slots = slots;
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-            self.mark_construct_grew(object);
+            let h = self.objects.get(object.0);
+            if h.kind == ObjectKind::Ordinary && h.payload != NONE {
+                self.mark_construct_grew(object);
+            }
         }
         let next = match known {
             Some(child) if self.gc.stats.collections == collections => child,
@@ -1197,8 +1201,11 @@ impl Heap {
             self.safepoint(&need, &keep)?;
             if end > slots.len {
                 let slots = self.values.grow_slots(slots, end.max(4), &mut self.gc.room);
-                self.objects.get_mut(object.0).set_slots(slots);
-                self.mark_construct_grew(object);
+                let h = self.objects.get_mut(object.0);
+                h.set_slots(slots);
+                if h.kind == ObjectKind::Ordinary && h.payload != NONE {
+                    self.mark_construct_grew(object);
+                }
             }
         }
 
@@ -1391,26 +1398,50 @@ impl Heap {
             self.objects.get_mut(object.0).set_slots(slots);
         }
         if converted || new_len != 0 {
-            self.mark_construct_grew(object);
+            let h = self.objects.get(object.0);
+            if h.kind == ObjectKind::Ordinary && h.payload != NONE {
+                self.mark_construct_grew(object);
+            }
         }
         Ok(())
     }
 
-    /// Marks the active `CONSTRUCT` frame whose receiver is `object` so
-    /// return-time feedback wakes on actual slot growth or dictionary
-    /// conversion, regardless of helper call depth.
+    /// Associates an active ordinary constructor receiver with its frame index
+    /// in `vm.frames` (using the otherwise unused `Ordinary` header `payload`
+    /// field) so growth/dictionary wake-up is O(1) with zero stack scanning.
+    #[inline]
+    pub(crate) fn set_construct_frame_index(&mut self, object: ObjectId, frame_index: u32) {
+        let header = self.objects.get_mut(object.0);
+        if header.kind == ObjectKind::Ordinary {
+            header.payload = frame_index;
+        }
+    }
+
+    /// Clears the active constructor frame tag when the constructor exits or
+    /// unwinds.
+    #[inline]
+    pub(crate) fn clear_construct_frame_index(&mut self, object: ObjectId) {
+        let header = self.objects.get_mut(object.0);
+        if header.kind == ObjectKind::Ordinary {
+            header.payload = NONE;
+        }
+    }
+
+    /// Marks the active `CONSTRUCT` frame owning `object` in O(1) time via the
+    /// frame index stored in `object`'s ordinary `payload` field. Unrelated
+    /// objects have `payload == NONE` and never call this function.
     #[cold]
     #[inline(never)]
     fn mark_construct_grew(&mut self, object: ObjectId) {
-        let receiver_val = Value::object(object);
-        let regs = &self.vm.registers;
-        for frame in self.vm.frames.iter_mut().rev() {
-            if frame.flags & crate::vm::frame_flags::CONSTRUCT != 0
-                && regs.get(frame.base as usize).copied() == Some(receiver_val)
-            {
-                frame.flags |= crate::vm::frame_flags::CONSTRUCT_GREW;
-                break;
-            }
+        let idx = self.objects.get(object.0).payload as usize;
+        if let Some(frame) = self.vm.frames.get_mut(idx)
+            && frame.flags & crate::vm::frame_flags::CONSTRUCT != 0
+            && self.vm.registers.get(frame.base as usize).copied() == Some(Value::object(object))
+        {
+            frame.flags |= crate::vm::frame_flags::CONSTRUCT_GREW;
+        } else {
+            // Stale tag (e.g. receiver escaped before an unhandled throw); clear once.
+            self.objects.get_mut(object.0).payload = NONE;
         }
     }
 
