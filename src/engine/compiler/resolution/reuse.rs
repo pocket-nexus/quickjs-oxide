@@ -294,7 +294,7 @@ impl ResolvedRefCache {
     }
 
     #[inline]
-    pub(super) fn has_direct_eval_chain(&self) -> bool {
+    pub(in crate::engine::compiler) fn has_direct_eval_chain(&self) -> bool {
         (self.scope_and_flags & FLAG_HAS_DIRECT_EVAL_CHAIN) != 0
     }
 

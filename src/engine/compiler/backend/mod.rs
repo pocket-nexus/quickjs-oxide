@@ -847,6 +847,9 @@ fn lower_streaming_node(
         (cpl, named)
     };
 
+    // Resolution consumes the skeleton's eval-chain flag. Keep only the
+    // decision, never the cache, until this function reaches lowering.
+    let allow_sccp = !in_module && !tree.func(func_id).resolved_refs.has_direct_eval_chain();
     // Helper: materialize + resolve + verify ONLY `func_id`'s single `HirFunction`.
     let materialize_and_resolve = |tree: &mut HirTree<'_>,
                                    skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)>|
@@ -1001,10 +1004,11 @@ fn lower_streaming_node(
 
     // 3. Lower this single `HirFunction`, immediately DROP it and its skeleton,
     //    and publish the `CodeUnit`.
+    let mut function = function;
     let is_script = parent_summary.is_none() && !matches!(function.kind, FunctionKind::Module);
     let (unit, pool) = lower_single_function(
         runtime,
-        &function,
+        &mut function,
         &mut tree.names,
         source,
         source_index,
@@ -1021,6 +1025,7 @@ fn lower_streaming_node(
         inferred_name,
         named_children,
         is_script,
+        allow_sccp,
     )
     .map_err(CompileTreeError::Lower)?;
     drop(function);
@@ -1193,11 +1198,11 @@ fn lower_tree_node(
     }
 
     // 3. Take ownership of this `HirFunction`, lower to `CodeUnit`, publish, and DROP it!
-    let function = tree.take_func(func_id);
+    let mut function = tree.take_func(func_id);
     let is_script = parent_summary.is_none() && !matches!(function.kind, FunctionKind::Module);
     let (unit, pool) = lower_single_function(
         runtime,
-        &function,
+        &mut function,
         &mut tree.names,
         source,
         source_index,
@@ -1214,6 +1219,7 @@ fn lower_tree_node(
         inferred_name,
         named_children,
         is_script,
+        false,
     )?;
     // Explicitly drop `function` BEFORE `publish`? Wait: `lower_single_function` already
     // consumed everything it needed from `&function`, so dropping `function` right now frees
@@ -1277,7 +1283,7 @@ fn scan_func_op_flags(function: &HirFunction) -> FuncOpFlags {
 #[allow(clippy::too_many_arguments)]
 fn lower_single_function(
     runtime: &mut Compiler<'_>,
-    function: &HirFunction,
+    function: &mut HirFunction,
     names: &mut crate::engine::compiler::names::NameTable,
     source: &crate::source::text::SourceText,
     source_index: Option<&QuickJsSourceIndex<'_>>,
@@ -1294,11 +1300,28 @@ fn lower_single_function(
     inferred_name: Option<JsString>,
     named_children: Vec<bool>,
     is_script: bool,
+    allow_sccp: bool,
 ) -> Result<(CodeUnit, Vec<CoreValue>), LowerError> {
     let (rpo, plan, alloc) = if let Some(pre) = precomputed {
         pre
     } else {
-        let rpo = compute_reachable_rpo(function, &mut cache.scratch);
+        let mut rpo = compute_reachable_rpo(function, &mut cache.scratch);
+        // Keep the precomputed parent layout and the compatibility stack
+        // check intact. Only pruning an edge invalidates the original RPO.
+        if allow_sccp && rpo.len() > 1 && !function.locals.is_empty() {
+            let stats = super::hir::ssa::optimize_in_order(
+                function,
+                &captured_locals,
+                &rpo,
+                Default::default(),
+            );
+            if stats.folded_branches != 0 {
+                cache.scratch.rpo = rpo;
+                rpo = compute_reachable_rpo(function, &mut cache.scratch);
+            }
+            #[cfg(test)]
+            super::hir::verify::verify_function(function).expect("invalid HIR after SCCP");
+        }
         let allow_concat = fast_prefix.is_some();
         let mut plan = std::mem::take(&mut cache.scratch.plan);
         plan.rebuild(

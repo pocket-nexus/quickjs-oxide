@@ -791,3 +791,24 @@ mod firmware {
         );
     }
 }
+
+#[test]
+fn constant_join_and_dynamic_back_edge_survive_image_round_trip() {
+    let source = br#"
+        function f(p, n) {
+            let x;
+            if (p) x = 20; else x = 20;
+            let y = x + 22;
+            while (n-- > 0) y += 1;
+            return y;
+        }
+        f(true, 0) + f(false, 2)
+    "#;
+    let image = compile_script_image(source, "join.js").unwrap();
+    let mut runtime = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = ScriptImage::decode(&image)
+        .unwrap()
+        .instantiate(&mut runtime)
+        .unwrap();
+    assert_eq!(runtime.run_script(script).unwrap().as_int32(), Some(86));
+}
