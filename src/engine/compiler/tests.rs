@@ -173,6 +173,7 @@ mod parameters;
 mod quickjs_diagnostics;
 mod raw_source;
 mod resolution_reuse;
+mod sccp_tests;
 mod scopes;
 mod semantics_and_diagnostics;
 mod statements;

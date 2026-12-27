@@ -1,21 +1,18 @@
-#![allow(dead_code)]
-//! On-demand SSA promotion (Braun et al.) and budgeted Sparse Conditional
-//! Constant Propagation (SCCP) for uncaptured, non-aliased local bindings.
-//!
-//! Per `docs/semantic-ir.zh-CN.md` §3, cold functions run only cheap
-//! block-local passes and drop their HIR after lowering. Hot functions,
-//! offline builds, and future JIT/AOT tiers invoke this module on demand
-//! to promote eligible locals to SSA and prove cross-block constants/facts
-//! within a strict work budget.
+//! Bounded conditional constant propagation over register SSA. A block's
+//! incoming row represents implicit phi nodes for non-escaping locals.
+//! Nothing survives this function's lowering, including on a budget miss.
 
 use super::{
-    BinaryOp, BlockId, CmpOp, HirFunction, HirInsn, HirOp, HirRegionKind, HirTerminator, UnaryOp,
-    VReg,
+    BinaryOp, BlockId, ClosureVariableKind, CmpOp, ExecutionKind, FunctionKind, HirFunction,
+    HirInsn, HirOp, HirTerminator, UnaryOp, VRegRange,
 };
-use oxide_core::FxHashMap;
-use std::collections::VecDeque;
 
-/// Budget bounds preventing quadratic blow-up on huge functions.
+// One bit per block/local. All variable-sized state fits in one allocation.
+// A large block with few results is bounded independently of next_vreg.
+const MAX_CELLS: usize = 2048;
+const MAX_VREGS: usize = 512;
+const MAX_OPS: usize = 768;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SsaBudget {
     pub(crate) max_blocks: usize,
@@ -26,17 +23,17 @@ pub(crate) struct SsaBudget {
 impl Default for SsaBudget {
     fn default() -> Self {
         Self {
-            max_blocks: 256,
-            max_locals: 64,
-            max_work_steps: 4_096,
+            max_blocks: 64,
+            max_locals: 32,
+            max_work_steps: 8192,
         }
     }
 }
 
-/// Summary of an on-demand SSA + SCCP pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SsaStats {
     pub(crate) promoted_reads: usize,
+    pub(crate) eliminated_write_checks: usize,
     pub(crate) folded_constants: usize,
     pub(crate) folded_branches: usize,
     pub(crate) hit_budget: bool,
@@ -44,23 +41,33 @@ pub(crate) struct SsaStats {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lattice {
-    /// Not yet reached along any executable edge.
+    /// No executable input yet.
     Top,
     Int(i32),
     Bool(bool),
     Undefined,
     Null,
-    /// Dynamic / unknown value (overdefined).
-    Bottom,
+    /// An initialized value of unknown type.
+    Dynamic,
+    /// A local that might still be in its temporal dead zone.
+    MaybeEmpty,
 }
 
 impl Lattice {
-    fn meet(self, other: Self) -> Self {
-        match (self, other) {
+    fn merge(&mut self, input: Self) -> bool {
+        let next = match (*self, input) {
             (Self::Top, x) | (x, Self::Top) => x,
+            (Self::MaybeEmpty, _) | (_, Self::MaybeEmpty) => Self::MaybeEmpty,
             (a, b) if a == b => a,
-            _ => Self::Bottom,
-        }
+            _ => Self::Dynamic,
+        };
+        let changed = next != *self;
+        *self = next;
+        changed
+    }
+
+    fn initialized(self) -> bool {
+        !matches!(self, Self::MaybeEmpty | Self::Top)
     }
 
     fn truthy(self) -> Option<bool> {
@@ -68,7 +75,15 @@ impl Lattice {
             Self::Int(n) => Some(n != 0),
             Self::Bool(b) => Some(b),
             Self::Undefined | Self::Null => Some(false),
-            Self::Top | Self::Bottom => None,
+            _ => None,
+        }
+    }
+
+    fn nullish(self) -> Option<bool> {
+        match self {
+            Self::Undefined | Self::Null => Some(true),
+            Self::Bool(_) | Self::Int(_) => Some(false),
+            _ => None,
         }
     }
 
@@ -79,469 +94,396 @@ impl Lattice {
             Self::Bool(false) => Some(HirOp::False),
             Self::Undefined => Some(HirOp::Undefined),
             Self::Null => Some(HirOp::Null),
-            Self::Top | Self::Bottom => None,
+            _ => None,
         }
     }
 }
 
-/// Run budgeted on-demand Braun-style local-to-SSA read forwarding and SCCP on
-/// uncaptured, non-aliased locals in `f`.
-///
-/// Only modifies `f` once fixed-point convergence completes within `budget`;
-/// if `budget` is exceeded, `f` is left untouched (conservative fallback).
+/// Require a read of a local with a useful initial fact. Never
+/// speculate on frame metadata, argument aliases, closure cells, or a
+/// partial store observed by an exception handler.
+fn candidates(f: &HirFunction, captured: &[bool]) -> u64 {
+    if !matches!(
+        f.kind,
+        FunctionKind::Ordinary | FunctionKind::Method | FunctionKind::Arrow
+    ) || f.execution_kind != ExecutionKind::Normal
+        || f.class_constructor
+        || f.derived_class_constructor
+        || f.class_initializer_kind.is_some()
+        || !f.has_simple_parameter_list
+        || f.arguments_local.is_some()
+        || f.has_direct_eval
+        || f.has_with_statement
+        || f.ret_vars != 0
+        || !f.blocks[0].params.is_empty()
+        || !f.regions.is_empty()
+        || captured.len() != f.locals.len()
+        || f.local_info.len() != f.locals.len()
+    {
+        return 0;
+    }
+
+    let mut reads = 0;
+    let mut writes = 0;
+    let mut initialized = 0;
+    let mut computed = 0;
+    for block in &f.blocks {
+        if !block.region.is_none()
+            || matches!(
+                block.term,
+                HirTerminator::ForInNext { .. }
+                    | HirTerminator::Gosub { .. }
+                    | HirTerminator::Ret { .. }
+            )
+        {
+            return 0;
+        }
+        let mut literal = None;
+        for (index, insn) in block.ops.iter().enumerate() {
+            match insn.op {
+                // A fused branch restores the comparison's site. Only
+                // admit it when that is also the block's final marker,
+                // regardless of whether lowering chooses to fuse.
+                HirOp::Compare { .. }
+                | HirOp::Unary {
+                    op: UnaryOp::IsUndefinedOrNull,
+                    ..
+                } if matches!(block.term, HirTerminator::Branch { cond, .. } if cond == insn.dst)
+                    && (index + 1 != block.ops.len() || block.term_site != HirInsn::NO_SITE) =>
+                {
+                    return 0;
+                }
+                HirOp::GetLocal { local, .. } => reads |= 1u64 << local,
+                // Even a dynamic initializer can prove later TDZ checks redundant.
+                HirOp::InitLocal { local, .. } => {
+                    initialized |= 1u64 << local;
+                    writes |= 1u64 << local;
+                }
+                HirOp::PutLocal { local, val, .. } => {
+                    writes |= 1u64 << local;
+                    if literal != Some(val) {
+                        computed |= 1u64 << local;
+                    }
+                }
+                HirOp::Arguments { mapped: true } | HirOp::InitDerivedLocal { .. } => return 0,
+                _ => {}
+            }
+            literal = matches!(
+                insn.op,
+                HirOp::ConstInt(_) | HirOp::True | HirOp::False | HirOp::Null | HirOp::Undefined
+            )
+            .then_some(insn.dst);
+        }
+    }
+    let mut mask = reads & writes;
+    if mask == 0 {
+        return 0;
+    }
+    for (i, info) in f.local_info.iter().enumerate() {
+        if captured[i]
+            || info.name.is_none()
+            || info.is_parameter_initializer
+            || info.kind != ClosureVariableKind::Normal
+        {
+            mask &= !(1u64 << i);
+        }
+    }
+    for local in [
+        f.eval_ret_local,
+        f.function_name_local,
+        f.this_local,
+        f.new_target_local,
+        f.home_object_local,
+        f.active_function_local,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        mask &= !(1u64 << local);
+    }
+    // Skip ordinary induction variables (literal start, computed update).
+    // Once admitted, also follow derived assignments such as k = c + 1.
+    if mask & (initialized | !computed) != 0 {
+        mask
+    } else {
+        0
+    }
+}
+
+fn transfer(op: HirOp, locals: &mut [Lattice], values: &[Lattice], mask: u64) {
+    match op {
+        HirOp::PutLocal { local, val, .. } | HirOp::InitLocal { local, val }
+            if mask & (1 << local) != 0 =>
+        {
+            locals[usize::from(local)] = values[val.index()];
+        }
+        HirOp::ClearLocal(local) | HirOp::CloseLocal(local) => {
+            locals[usize::from(local)] = Lattice::MaybeEmpty;
+        }
+        _ => {}
+    }
+}
+
+/// Use exactly the same edge selection for analysis and commit, including
+/// edge arguments when both arms have the same destination.
+fn simplify(term: HirTerminator, values: &[Lattice]) -> HirTerminator {
+    use HirTerminator::*;
+    let (choice, yes, no) = match term {
+        Branch {
+            cond,
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+        } => (
+            values[cond.index()].truthy(),
+            (then_block, then_args),
+            (else_block, else_args),
+        ),
+        BranchNullish {
+            val,
+            nullish_block,
+            nullish_args,
+            non_nullish_block,
+            non_nullish_args,
+        } => (
+            values[val.index()].nullish(),
+            (nullish_block, nullish_args),
+            (non_nullish_block, non_nullish_args),
+        ),
+        _ => return term,
+    };
+    let Some(taken) = choice else { return term };
+    let (target, args) = if taken { yes } else { no };
+    Goto { target, args }
+}
+
+fn solve(
+    f: &HirFunction,
+    rpo: &[BlockId],
+    mask: u64,
+    state: &mut [Lattice],
+    mut work: usize,
+) -> Option<(u64, bool)> {
+    let n = f.locals.len();
+    let (values, rows) = state.split_at_mut(f.next_vreg as usize);
+    let (incoming, locals) = rows.split_at_mut(f.blocks.len() * n);
+    for (i, info) in f.local_info.iter().enumerate() {
+        incoming[i] = if info.is_lexical || mask & (1 << i) == 0 {
+            Lattice::MaybeEmpty
+        } else {
+            Lattice::Undefined
+        };
+    }
+    let mut executable = 1u64;
+    // Revisit *all executable* blocks after any weakening. A dominating
+    // register can change even when the local was overwritten before the
+    // outgoing edge. No predecessor maps or per-value use lists are needed.
+    loop {
+        let mut changed = false;
+        let mut prunes = false;
+        work = work.checked_sub(rpo.len())?;
+        for &bb in rpo {
+            let bi = bb.index();
+            let block = &f.blocks[bi];
+            if executable & (1 << bi) == 0 {
+                continue;
+            }
+            work = work.checked_sub(n + block.ops.len())?;
+            locals.copy_from_slice(&incoming[bi * n..][..n]);
+            for insn in &block.ops {
+                if insn.dst.is_some() {
+                    let value = eval_op(insn.op, values, locals);
+                    changed |= values[insn.dst.index()].merge(value);
+                }
+                if let Some(extra) = insn.op.extra_dst(&f.cold) {
+                    changed |= values[extra.index()].merge(Lattice::Dynamic);
+                }
+                transfer(insn.op, locals, values, mask);
+            }
+
+            let selected = simplify(block.term, values);
+            prunes |= selected != block.term;
+            let mut edge = |target: BlockId, args: VRegRange| -> Option<()> {
+                work = work.checked_sub(1 + n + args.len as usize)?;
+                let t = target.index();
+                let bit = 1 << t;
+                changed |= executable & bit == 0;
+                executable |= bit;
+                for (dst, &src) in incoming[t * n..][..n].iter_mut().zip(locals.iter()) {
+                    changed |= dst.merge(src);
+                }
+                for (&param, &arg) in f.blocks[t].params.iter().zip(f.args_slice(args)) {
+                    let input = values[arg.index()];
+                    changed |= values[param.index()].merge(input);
+                }
+                Some(())
+            };
+            match selected {
+                HirTerminator::Goto { target, args } => edge(target, args)?,
+                HirTerminator::Branch {
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                    ..
+                }
+                | HirTerminator::BranchNullish {
+                    nullish_block: then_block,
+                    nullish_args: then_args,
+                    non_nullish_block: else_block,
+                    non_nullish_args: else_args,
+                    ..
+                } => {
+                    edge(then_block, then_args)?;
+                    edge(else_block, else_args)?;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return Some((executable, prunes));
+        }
+    }
+}
+
+/// A missing site inherits the preceding marker in *emission* order.
+/// An arm that never executes can still supply a surviving block's marker.
+/// Make that inheritance explicit before pruning changes the order.
+fn preserve_entry_sites(f: &mut HirFunction, rpo: &[BlockId]) {
+    let mut site = f.source.definition.get();
+    for &bb in rpo {
+        let block = &mut f.blocks[bb.index()];
+        let first = block
+            .ops
+            .first_mut()
+            .map_or(&mut block.term_site, |op| &mut op.site);
+        if *first == HirInsn::NO_SITE {
+            *first = site;
+        }
+        if block.term_site != HirInsn::NO_SITE {
+            site = block.term_site;
+        } else if let Some(last) = block.ops.iter().rev().find(|i| i.site != HirInsn::NO_SITE) {
+            site = last.site;
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn optimize_on_demand(
     f: &mut HirFunction,
     captured_locals: &[bool],
     budget: SsaBudget,
 ) -> SsaStats {
+    let rpo = f.reachable_rpo();
+    optimize_in_order(f, captured_locals, &rpo, budget)
+}
+
+/// Leave the original HIR intact until all reachable values and inputs
+/// stabilize. Charge admission, position preservation and commit up front.
+pub(crate) fn optimize_in_order(
+    f: &mut HirFunction,
+    captured_locals: &[bool],
+    rpo: &[BlockId],
+    budget: SsaBudget,
+) -> SsaStats {
     let mut stats = SsaStats::default();
-    let nblocks = f.blocks.len();
-    if nblocks == 0 || nblocks > budget.max_blocks {
-        stats.hit_budget = nblocks > budget.max_blocks;
+    #[cfg(test)]
+    if !control::enabled() {
         return stats;
     }
-
-    // Never promote across `Gosub`/`Ret` or mapped `arguments` or derived `this`.
-    if f.ret_vars > 0 || f.derived_class_constructor {
+    let blocks = f.blocks.len();
+    let n = f.locals.len();
+    if blocks > budget.max_blocks.min(64)
+        || n > budget.max_locals.min(64)
+        || f.next_vreg as usize > MAX_VREGS
+    {
+        stats.hit_budget = true;
         return stats;
     }
-
-    // Identify promotable locals: uncaptured, non-lexical (or no TDZ-clear),
-    // and never written inside a catch-covered block where partial writes
-    // could be observed ambiguously.
-    let nlocals = f.locals.len().min(captured_locals.len());
-    let mut promotable = vec![false; nlocals];
-    let mut promo_count = 0usize;
-    for l in 0..nlocals {
-        let is_captured = captured_locals[l];
-        let is_lexical = f.local_info.get(l).is_some_and(|info| info.is_lexical);
-        let is_special = f.eval_ret_local == Some(l as u16)
-            || f.function_name_local == Some(l as u16)
-            || f.arguments_local == Some(l as u16)
-            || f.this_local == Some(l as u16)
-            || f.new_target_local == Some(l as u16)
-            || f.home_object_local == Some(l as u16)
-            || f.active_function_local == Some(l as u16);
-        if !is_captured && !is_lexical && !is_special && promo_count < budget.max_locals {
-            promotable[l] = true;
-            promo_count += 1;
-        }
+    if blocks < 2 || n == 0 {
+        return stats;
     }
-    for block in &f.blocks {
-        if !block.region.is_none() {
-            for insn in &block.ops {
-                match insn.op {
-                    HirOp::PutLocal { local, .. }
-                    | HirOp::InitLocal { local, .. }
-                    | HirOp::ClearLocal(local) => {
-                        if let Some(slot) = promotable.get_mut(usize::from(local)) {
-                            *slot = false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+    let cells = f.next_vreg as usize + (blocks + 1) * n;
+    let ops: usize = f.blocks.iter().map(|b| b.ops.len()).sum();
+    // Include both local scans and the worst case of a second RPO
+    // (at most two successors per admitted block).
+    let fixed = cells + 7 * blocks + 3 * ops + 2 * n;
+    if cells > MAX_CELLS || ops > MAX_OPS || fixed > budget.max_work_steps {
+        stats.hit_budget = true;
+        return stats;
     }
-
-    // Build predecessor lists and track executable blocks & lattice values for
-    // both VRegs and promotable locals (Braun-style per-block outgoing maps).
-    let nvregs = f.next_vreg as usize;
-    let mut vreg_val = vec![Lattice::Top; nvregs];
-    let mut block_exec = vec![false; nblocks];
-    let mut edge_exec: FxHashMap<(BlockId, BlockId), bool> = FxHashMap::default();
-    let mut out_local: Vec<FxHashMap<u16, Lattice>> = vec![FxHashMap::default(); nblocks];
-    let mut in_local: Vec<FxHashMap<u16, Lattice>> = vec![FxHashMap::default(); nblocks];
-
-    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); nblocks];
-    for (bi, block) in f.blocks.iter().enumerate() {
-        let bb = BlockId(bi as u32);
-        block.term.for_each_succ(|s| preds[s.index()].push(bb));
-        let mut r = block.region;
-        while !r.is_none() {
-            let reg = f.regions[r.index()];
-            if let HirRegionKind::Catch { handler } = reg.kind {
-                preds[handler.index()].push(bb);
-            }
-            r = reg.parent;
-        }
+    let mask = candidates(f, captured_locals);
+    if mask == 0 {
+        return stats;
     }
-
-    // Entry block: all promotable non-lexical locals start as `undefined`.
-    for (l, &ok) in promotable.iter().enumerate() {
-        if ok {
-            in_local[0].insert(l as u16, Lattice::Undefined);
-        }
+    let mut state = Vec::new();
+    if state.try_reserve_exact(cells).is_err() {
+        return stats;
     }
+    state.resize(cells, Lattice::Top);
+    let Some((executable, prunes)) = solve(f, rpo, mask, &mut state, budget.max_work_steps - fixed)
+    else {
+        stats.hit_budget = true;
+        return stats;
+    };
 
-    let mut worklist = VecDeque::new();
-    block_exec[0] = true;
-    worklist.push_back(BlockId::ENTRY);
-    let mut steps = 0usize;
-
-    while let Some(bb) = worklist.pop_front() {
-        steps += 1;
-        if steps > budget.max_work_steps {
-            stats.hit_budget = true;
-            return stats;
-        }
-        let block = &f.blocks[bb.index()];
-
-        // Compute incoming local state from all executable predecessors.
-        let mut cur_local = if bb == BlockId::ENTRY {
-            in_local[0].clone()
-        } else {
-            let mut merged = FxHashMap::default();
-            let mut first_exec = true;
-            for &pred in &preds[bb.index()] {
-                if !edge_exec.get(&(pred, bb)).copied().unwrap_or(false) {
-                    continue;
-                }
-                if first_exec {
-                    merged = out_local[pred.index()].clone();
-                    first_exec = false;
-                } else {
-                    for (&local, val) in &mut merged {
-                        let pv = out_local[pred.index()]
-                            .get(&local)
-                            .copied()
-                            .unwrap_or(Lattice::Bottom);
-                        *val = val.meet(pv);
-                    }
-                }
-            }
-            merged
-        };
-        in_local[bb.index()] = cur_local.clone();
-
-        // Catch handler receives unknown exception.
-        if !block.params.is_empty() && bb != BlockId::ENTRY {
-            for &p in &block.params {
-                if vreg_val[p.index()] == Lattice::Top {
-                    vreg_val[p.index()] = Lattice::Bottom;
-                }
-            }
-        }
-
-        for insn in &block.ops {
-            let computed = eval_op(insn.op, &vreg_val, &cur_local, &promotable);
-            if insn.dst.is_some() {
-                vreg_val[insn.dst.index()] = vreg_val[insn.dst.index()].meet(computed);
-            }
-            if let Some(extra) = insn.op.extra_dst(&f.cold) {
-                vreg_val[extra.index()] = Lattice::Bottom;
-            }
-            match insn.op {
-                HirOp::PutLocal { local, val, .. } | HirOp::InitLocal { local, val } => {
-                    if promotable.get(usize::from(local)).copied().unwrap_or(false) {
-                        cur_local.insert(local, vreg_val[val.index()]);
-                    }
-                }
-                HirOp::ClearLocal(local) => {
-                    if promotable.get(usize::from(local)).copied().unwrap_or(false) {
-                        cur_local.insert(local, Lattice::Bottom);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let local_changed = out_local[bb.index()] != cur_local;
-        if local_changed {
-            out_local[bb.index()] = cur_local;
-        }
-
-        let activate_edge = |target: BlockId,
-                             args: &[VReg],
-                             vreg_val: &mut [Lattice],
-                             edge_exec: &mut FxHashMap<(BlockId, BlockId), bool>,
-                             block_exec: &mut [bool],
-                             worklist: &mut VecDeque<BlockId>| {
-            let target_params = &f.blocks[target.index()].params;
-            let mut param_changed = false;
-            for (&p, &a) in target_params.iter().zip(args.iter()) {
-                let next = vreg_val[p.index()].meet(vreg_val[a.index()]);
-                if next != vreg_val[p.index()] {
-                    vreg_val[p.index()] = next;
-                    param_changed = true;
-                }
-            }
-            let was_exec = edge_exec.insert((bb, target), true).unwrap_or(false);
-            if !was_exec || local_changed || param_changed || !block_exec[target.index()] {
-                block_exec[target.index()] = true;
-                worklist.push_back(target);
-            }
-        };
-
-        match block.term {
-            HirTerminator::Goto { target, args } => {
-                let slice = f.args_slice(args).to_vec();
-                activate_edge(
-                    target,
-                    &slice,
-                    &mut vreg_val,
-                    &mut edge_exec,
-                    &mut block_exec,
-                    &mut worklist,
-                );
-            }
-            HirTerminator::Branch {
-                cond,
-                then_block,
-                then_args,
-                else_block,
-                else_args,
-            } => match vreg_val[cond.index()].truthy() {
-                Some(true) => {
-                    let slice = f.args_slice(then_args).to_vec();
-                    activate_edge(
-                        then_block,
-                        &slice,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                }
-                Some(false) => {
-                    let slice = f.args_slice(else_args).to_vec();
-                    activate_edge(
-                        else_block,
-                        &slice,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                }
-                None => {
-                    let ts = f.args_slice(then_args).to_vec();
-                    let es = f.args_slice(else_args).to_vec();
-                    activate_edge(
-                        then_block,
-                        &ts,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                    activate_edge(
-                        else_block,
-                        &es,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                }
-            },
-            HirTerminator::BranchNullish {
-                val,
-                nullish_block,
-                nullish_args,
-                non_nullish_block,
-                non_nullish_args,
-            } => match vreg_val[val.index()] {
-                Lattice::Undefined | Lattice::Null => {
-                    let s = f.args_slice(nullish_args).to_vec();
-                    activate_edge(
-                        nullish_block,
-                        &s,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                }
-                Lattice::Int(_) | Lattice::Bool(_) => {
-                    let s = f.args_slice(non_nullish_args).to_vec();
-                    activate_edge(
-                        non_nullish_block,
-                        &s,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                }
-                Lattice::Top | Lattice::Bottom => {
-                    let ns = f.args_slice(nullish_args).to_vec();
-                    let os = f.args_slice(non_nullish_args).to_vec();
-                    activate_edge(
-                        nullish_block,
-                        &ns,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                    activate_edge(
-                        non_nullish_block,
-                        &os,
-                        &mut vreg_val,
-                        &mut edge_exec,
-                        &mut block_exec,
-                        &mut worklist,
-                    );
-                }
-            },
-            HirTerminator::ForInNext {
-                body_block,
-                done_block,
-                ..
-            } => {
-                if let Some(&p) = f.blocks[body_block.index()].params.first() {
-                    vreg_val[p.index()] = Lattice::Bottom;
-                }
-                activate_edge(
-                    body_block,
-                    &[],
-                    &mut vreg_val,
-                    &mut edge_exec,
-                    &mut block_exec,
-                    &mut worklist,
-                );
-                activate_edge(
-                    done_block,
-                    &[],
-                    &mut vreg_val,
-                    &mut edge_exec,
-                    &mut block_exec,
-                    &mut worklist,
-                );
-            }
-            _ => {}
-        }
-
-        // Conservatively activate enclosing catch handlers if block may throw.
-        let mut r = block.region;
-        while !r.is_none() {
-            let reg = f.regions[r.index()];
-            if let HirRegionKind::Catch { handler } = reg.kind {
-                if let Some(&p) = f.blocks[handler.index()].params.first() {
-                    vreg_val[p.index()] = Lattice::Bottom;
-                }
-                activate_edge(
-                    handler,
-                    &[],
-                    &mut vreg_val,
-                    &mut edge_exec,
-                    &mut block_exec,
-                    &mut worklist,
-                );
-            }
-            r = reg.parent;
-        }
+    if prunes {
+        preserve_entry_sites(f, rpo);
     }
-
-    // Converged! Rewrite proven constant pure reads/ops and constant branches.
+    let (values, rows) = state.split_at_mut(f.next_vreg as usize);
     for (bi, block) in f.blocks.iter_mut().enumerate() {
-        if !block_exec[bi] {
+        if executable & (1 << bi) == 0 {
             continue;
         }
+        let locals = &mut rows[bi * n..][..n];
         for insn in &mut block.ops {
-            if !insn.dst.is_some() {
-                continue;
-            }
-            let val = vreg_val[insn.dst.index()];
-            let Some(const_op) = val.to_hir_op() else {
-                continue;
-            };
-            let pure_replaceable = matches!(
-                insn.op,
-                HirOp::GetLocal { check: false, .. }
-                    | HirOp::Copy(_)
-                    | HirOp::Unary {
-                        op: UnaryOp::Not | UnaryOp::IsUndefinedOrNull,
-                        ..
-                    }
-                    | HirOp::Compare {
-                        op: CmpOp::StrictEq | CmpOp::StrictNeq,
-                        ..
-                    }
-            ) || (matches!(
-                insn.op,
-                HirOp::Binary { .. } | HirOp::Compare { .. } | HirOp::Unary { .. }
-            ) && operands_are_known_primitives(insn.op, &vreg_val));
-            if pure_replaceable && insn.op != const_op {
-                if matches!(insn.op, HirOp::GetLocal { .. }) {
+            match insn.op {
+                HirOp::GetLocal { local, check: true }
+                    if locals[usize::from(local)].initialized() =>
+                {
+                    // A direct unchecked read is often already free in the
+                    // backend. Do not turn it into a new constant load.
+                    insn.op = HirOp::GetLocal {
+                        local,
+                        check: false,
+                    };
                     stats.promoted_reads += 1;
-                } else {
-                    stats.folded_constants += 1;
                 }
-                *insn = HirInsn::new(insn.dst, insn.source_offset(), const_op);
-            }
-        }
-        match block.term {
-            HirTerminator::Branch {
-                cond,
-                then_block,
-                then_args,
-                else_block,
-                else_args,
-            } => {
-                if let Some(truthy) = vreg_val[cond.index()].truthy() {
-                    block.term = if truthy {
-                        HirTerminator::Goto {
-                            target: then_block,
-                            args: then_args,
-                        }
-                    } else {
-                        HirTerminator::Goto {
-                            target: else_block,
-                            args: else_args,
-                        }
+                HirOp::PutLocal {
+                    local,
+                    val,
+                    check: true,
+                } if locals[usize::from(local)].initialized() => {
+                    insn.op = HirOp::PutLocal {
+                        local,
+                        val,
+                        check: false,
                     };
-                    stats.folded_branches += 1;
+                    stats.eliminated_write_checks += 1;
                 }
-            }
-            HirTerminator::BranchNullish {
-                val,
-                nullish_block,
-                nullish_args,
-                non_nullish_block,
-                non_nullish_args,
-            } => match vreg_val[val.index()] {
-                Lattice::Undefined | Lattice::Null => {
-                    block.term = HirTerminator::Goto {
-                        target: nullish_block,
-                        args: nullish_args,
-                    };
-                    stats.folded_branches += 1;
-                }
-                Lattice::Int(_) | Lattice::Bool(_) => {
-                    block.term = HirTerminator::Goto {
-                        target: non_nullish_block,
-                        args: non_nullish_args,
-                    };
-                    stats.folded_branches += 1;
+                HirOp::Unary { .. } | HirOp::Binary { .. } | HirOp::Compare { .. }
+                    if insn.dst.is_some() =>
+                {
+                    if let Some(op) = values[insn.dst.index()].to_hir_op() {
+                        *insn = HirInsn::new(insn.dst, insn.source_offset(), op);
+                        stats.folded_constants += 1;
+                    }
                 }
                 _ => {}
-            },
-            _ => {}
+            }
+            transfer(insn.op, locals, values, mask);
+        }
+        let term = simplify(block.term, values);
+        if term != block.term {
+            block.term = term;
+            stats.folded_branches += 1;
         }
     }
-
     stats
 }
 
-fn operands_are_known_primitives(op: HirOp, vreg_val: &[Lattice]) -> bool {
-    let is_known = |v: VReg| !matches!(vreg_val[v.index()], Lattice::Top | Lattice::Bottom);
-    match op {
-        HirOp::Unary { src, .. } => is_known(src),
-        HirOp::Binary { lhs, rhs, .. } | HirOp::Compare { lhs, rhs, .. } => {
-            is_known(lhs) && is_known(rhs)
-        }
-        _ => false,
-    }
-}
-
-fn eval_op(
-    op: HirOp,
-    vreg_val: &[Lattice],
-    cur_local: &FxHashMap<u16, Lattice>,
-    promotable: &[bool],
-) -> Lattice {
+fn eval_op(op: HirOp, vreg_val: &[Lattice], locals: &[Lattice]) -> Lattice {
     match op {
         HirOp::ConstInt(n) => Lattice::Int(n),
         HirOp::True => Lattice::Bool(true),
@@ -549,40 +491,32 @@ fn eval_op(
         HirOp::Undefined => Lattice::Undefined,
         HirOp::Null => Lattice::Null,
         HirOp::Copy(src) => vreg_val[src.index()],
-        HirOp::GetLocal {
-            local,
-            check: false,
-        } if promotable.get(usize::from(local)).copied().unwrap_or(false) => {
-            cur_local.get(&local).copied().unwrap_or(Lattice::Bottom)
-        }
+        HirOp::GetLocal { local, .. } => locals[usize::from(local)],
         HirOp::Unary { op, src } => match (op, vreg_val[src.index()]) {
-            (UnaryOp::Not, v) => v.truthy().map_or(Lattice::Bottom, |b| Lattice::Bool(!b)),
-            (UnaryOp::IsUndefinedOrNull, Lattice::Undefined | Lattice::Null) => Lattice::Bool(true),
-            (UnaryOp::IsUndefinedOrNull, Lattice::Int(_) | Lattice::Bool(_)) => {
-                Lattice::Bool(false)
-            }
+            (UnaryOp::Not, v) => v.truthy().map_or(Lattice::Dynamic, |b| Lattice::Bool(!b)),
+            (UnaryOp::IsUndefinedOrNull, v) => v.nullish().map_or(Lattice::Dynamic, Lattice::Bool),
             (UnaryOp::BitNot, Lattice::Int(n)) => Lattice::Int(!n),
             (UnaryOp::Neg, Lattice::Int(n)) if n != 0 && n != i32::MIN => Lattice::Int(-n),
             (UnaryOp::Inc, Lattice::Int(n)) => {
-                n.checked_add(1).map_or(Lattice::Bottom, Lattice::Int)
+                n.checked_add(1).map_or(Lattice::Dynamic, Lattice::Int)
             }
             (UnaryOp::Dec, Lattice::Int(n)) => {
-                n.checked_sub(1).map_or(Lattice::Bottom, Lattice::Int)
+                n.checked_sub(1).map_or(Lattice::Dynamic, Lattice::Int)
             }
-            _ => Lattice::Bottom,
+            _ => Lattice::Dynamic,
         },
         HirOp::Binary { op, lhs, rhs } => {
             match (op, vreg_val[lhs.index()], vreg_val[rhs.index()]) {
                 (BinaryOp::Add, Lattice::Int(a), Lattice::Int(b)) => {
-                    a.checked_add(b).map_or(Lattice::Bottom, Lattice::Int)
+                    a.checked_add(b).map_or(Lattice::Dynamic, Lattice::Int)
                 }
                 (BinaryOp::Sub, Lattice::Int(a), Lattice::Int(b)) => {
-                    a.checked_sub(b).map_or(Lattice::Bottom, Lattice::Int)
+                    a.checked_sub(b).map_or(Lattice::Dynamic, Lattice::Int)
                 }
                 (BinaryOp::Mul, Lattice::Int(a), Lattice::Int(b))
                     if !(a == 0 && b < 0) && !(b == 0 && a < 0) =>
                 {
-                    a.checked_mul(b).map_or(Lattice::Bottom, Lattice::Int)
+                    a.checked_mul(b).map_or(Lattice::Dynamic, Lattice::Int)
                 }
                 (BinaryOp::BitAnd, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a & b),
                 (BinaryOp::BitOr, Lattice::Int(a), Lattice::Int(b)) => Lattice::Int(a | b),
@@ -593,7 +527,7 @@ fn eval_op(
                 (BinaryOp::Sar, Lattice::Int(a), Lattice::Int(b)) => {
                     Lattice::Int(a.wrapping_shr((b as u32) & 31))
                 }
-                _ => Lattice::Bottom,
+                _ => Lattice::Dynamic,
             }
         }
         HirOp::Compare { op, lhs, rhs } => match (op, vreg_val[lhs.index()], vreg_val[rhs.index()])
@@ -614,8 +548,31 @@ fn eval_op(
             | (CmpOp::StrictEq, Lattice::Null, Lattice::Null) => Lattice::Bool(true),
             (CmpOp::StrictNeq, Lattice::Undefined, Lattice::Undefined)
             | (CmpOp::StrictNeq, Lattice::Null, Lattice::Null) => Lattice::Bool(false),
-            _ => Lattice::Bottom,
+            _ => Lattice::Dynamic,
         },
-        _ => Lattice::Bottom,
+        _ => Lattice::Dynamic,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod control {
+    use std::cell::Cell;
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(true) };
+    }
+
+    pub(crate) fn enabled() -> bool {
+        ENABLED.get()
+    }
+
+    pub(crate) fn without<T>(run: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ENABLED.set(self.0);
+            }
+        }
+        let _restore = Restore(ENABLED.replace(false));
+        run()
     }
 }

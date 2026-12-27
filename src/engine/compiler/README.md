@@ -38,15 +38,36 @@ optimizations, register allocation, or emitted VM bytecode live in
   simultaneous live full `HirFunction`s is 1 for all ordinary functions
   (independent of sibling count).
 - `hir/`: defines the Register HIR types (`op.rs`, `mod.rs`), streaming
-  outlines and lifecycle tracking (`outline.rs`), an on-demand dominance/SSA
-  construction and cross-block constant propagation module (`ssa.rs`, currently
-  exercised by tests and reserved for future optimizer / JIT / AOT passes), and
+  outlines and lifecycle tracking (`outline.rs`), budgeted conditional constant
+  propagation over SSA values and uncaptured locals ([`ssa.rs`](hir/ssa.rs)), and
   a structural + SSA dominance verifier (`verify.rs`, invoked under
   `#[cfg(test)]`).
 
 ## Backend lowering
 
-Each function is lowered through four focused steps:
+After the compatibility stack check, multi-block functions can reuse the
+backend's reachable order for conditional propagation. Admission requires a
+read of a non-escaping local with a lexical initializer or only literal
+stores. Modules, direct eval chains, mapped arguments, non-simple parameters,
+suspension, protected regions and already allocated parents bypass the pass.
+Incoming local rows distinguish possibly uninitialized bindings from unknown
+initialized values. The solver meets executable edges, including back edges,
+and revisits all reachable users after changes. Only a fixed point permits
+rewriting primitive operations, branches and redundant TDZ checks. Before
+pruning, inherited source markers are pinned in the original emission order.
+Branches whose comparison could restore a different source marker during
+fusion also bypass the pass. The eval ancestry flag travels with the
+streaming traversal even when resolution falls back to an empty cache.
+
+The default limits are 64 blocks, 32 locals, 512 virtual registers, 768
+operations, 2,048 lattice cells and 8,192 work units per function. Work covers
+admission, cell initialization, per-round block visits, operation visits,
+local copies, edge and parameter merges, and room for committing the result.
+A miss leaves HIR intact. The single temporary allocation is released before
+register planning. Tests can use `ssa::control::without` to run the same
+streaming path with propagation disabled.
+
+Each function then goes through four lowering steps.
 
 1. `LoweringPlan` ([`backend/opt.rs`](backend/opt.rs)): fused single-pass def
    and use analysis producing use counts, cross-block flags, deferred pure
