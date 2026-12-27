@@ -1461,7 +1461,7 @@ fn construct_receiver(
     this_slots: u16,
     site: Option<IcSite>,
 ) -> Result<(Value, bool), Throw> {
-    let fallback_slots = u32::from(this_slots).min(MAX_LEARNED_SLOTS);
+    let fallback_slots = u32::from(this_slots);
     let Some(site) = site else {
         if new_target != Value::object(constructor) {
             let prototype = super::object::prototype_from_constructor(
@@ -1488,10 +1488,14 @@ fn construct_receiver(
     let is_super = target != constructor;
     let entry = cx.heap.ics.entries[site.index];
     let heap = &*cx.heap;
-    let shape = heap.shape_of(target).index();
+    let target_shape_id = heap.shape_of(target);
+    let shape = target_shape_id.index();
     if shape == entry.w0 {
         let prototype = heap.get_slot(target, entry.construct_proto_slot());
-        if !is_super || prototype.as_object().is_some() {
+        if !is_super
+            || (prototype.as_object().is_some()
+                && heap.prototype_of_shape(target_shape_id) == Some(constructor))
+        {
             if target.0 == entry.w2 && entry.construct_is_super() == is_super {
                 cx.heap.ics.count_hit(IcKind::Construct);
                 let state = entry.construct_state();
@@ -1513,12 +1517,20 @@ fn construct_receiver(
                     return construct_steady_recheck(cx, site, proto_obj, fallback_slots, entry);
                 }
                 let learn = state == CONSTRUCT_WARMUP;
-                let alloc_slots = if state == CONSTRUCT_UNSTABLE {
-                    slots.max(fallback_slots).max(MIN_OPEN_SLOTS)
-                } else {
-                    slots.max(MIN_OPEN_SLOTS)
-                };
+                let alloc_slots = slots.max(fallback_slots).max(MIN_OPEN_SLOTS);
                 return Ok((alloc_receiver_exact(cx, proto_obj, alloc_slots)?, learn));
+            }
+            if entry.construct_state() == CONSTRUCT_UNSTABLE
+                && entry.construct_is_super() == is_super
+            {
+                cx.heap.ics.count_hit(IcKind::Construct);
+                let proto_obj = prototype
+                    .as_object()
+                    .unwrap_or_else(|| cx.realm.intrinsic(Intrinsic::ObjectPrototype));
+                return Ok((
+                    alloc_receiver_exact(cx, proto_obj, fallback_slots.max(MIN_OPEN_SLOTS))?,
+                    false,
+                ));
             }
             return construct_target_changed(
                 cx,
@@ -1531,7 +1543,7 @@ fn construct_receiver(
             );
         }
     }
-    construct_miss(cx, site, target, is_super, fallback_slots)
+    construct_miss(cx, site, constructor, target, is_super, fallback_slots)
 }
 
 /// Re-evaluates a converged `Construct` entry whose prototype changed or whose
@@ -1557,7 +1569,7 @@ fn construct_steady_recheck(
         };
         entry.w1 = IcEntry::pack_construct_meta(
             entry.construct_proto_slot(),
-            slots,
+            slots.min(MAX_LEARNED_SLOTS),
             state,
             0,
             resets.min(CONSTRUCT_MAX_RESETS),
@@ -1574,7 +1586,7 @@ fn construct_steady_recheck(
     if new_slots > old_slots {
         entry.w1 = IcEntry::pack_construct_meta(
             entry.construct_proto_slot(),
-            new_slots,
+            new_slots.min(MAX_LEARNED_SLOTS),
             CONSTRUCT_STEADY,
             0,
             entry.construct_resets(),
@@ -1587,7 +1599,7 @@ fn construct_steady_recheck(
     let safe_slots = old_slots.max(fallback_slots).max(MIN_OPEN_SLOTS);
     entry.w1 = IcEntry::pack_construct_meta(
         entry.construct_proto_slot(),
-        safe_slots,
+        safe_slots.min(MAX_LEARNED_SLOTS),
         CONSTRUCT_UNSTABLE,
         0,
         CONSTRUCT_MAX_RESETS,
@@ -1628,7 +1640,7 @@ fn construct_target_changed(
     };
     entry.w1 = IcEntry::pack_construct_meta(
         entry.construct_proto_slot(),
-        safe_slots,
+        safe_slots.min(MAX_LEARNED_SLOTS),
         state,
         0,
         resets.min(CONSTRUCT_MAX_RESETS),
@@ -1643,18 +1655,22 @@ fn construct_target_changed(
 
 /// `Construct` cache miss: resolves `target.prototype` and fills the entry
 /// when `target` is an ordinary non-dictionary object with an own data
-/// `prototype` slot.
+/// `prototype` slot (and, for `super()`, when `target`'s `[[Prototype]]` is
+/// `constructor`, so `target`'s shape pins both `prototype` and base callee).
 #[cold]
 #[inline(never)]
 fn construct_miss(
     cx: &mut Cx<'_>,
     site: IcSite,
+    constructor: ObjectId,
     target: ObjectId,
     is_super: bool,
     fallback_slots: u32,
 ) -> Result<(Value, bool), Throw> {
     let safe_slots = fallback_slots.max(MIN_OPEN_SLOTS);
-    if cx.heap.object_kind(target).is_exotic() {
+    if cx.heap.object_kind(target).is_exotic()
+        || (is_super && cx.heap.prototype_of(target) != Some(constructor))
+    {
         cx.heap.count_ic_miss(site, IcKind::Construct, false);
         let prototype = super::object::prototype_from_constructor(
             cx,
@@ -1670,12 +1686,14 @@ fn construct_miss(
     super::object::materialize_for(cx, target, key)?;
     let prev = cx.heap.ics.entries[site.index];
     let heap = &*cx.heap;
-    let shape = heap.shape_of(target).index();
+    let target_shape_id = heap.shape_of(target);
+    let shape = target_shape_id.index();
     let (prototype, learn) = match heap.lookup_own(target, key) {
         Some((slot, property))
             if !property.has(PropertyFlags::ACCESSOR)
                 && !heap.is_dictionary(target)
-                && slot <= u32::from(u8::MAX) =>
+                && slot <= u32::from(u8::MAX)
+                && (!is_super || heap.prototype_of_shape(target_shape_id) == Some(constructor)) =>
         {
             let prototype = heap.get_slot(target, slot);
             if is_super && prototype.as_object().is_none() {
@@ -1699,7 +1717,15 @@ fn construct_miss(
             };
             let fill = IcEntry {
                 w0: shape,
-                w1: IcEntry::pack_construct_meta(slot, safe_slots, state, 0, resets, 0, is_super),
+                w1: IcEntry::pack_construct_meta(
+                    slot,
+                    safe_slots.min(MAX_LEARNED_SLOTS),
+                    state,
+                    0,
+                    resets,
+                    0,
+                    is_super,
+                ),
                 w2: target.0,
                 w3: NONE,
             };
@@ -1805,22 +1831,41 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame, return_value: Value) {
         return;
     };
     let caller = cx.heap.vm.frames.last().expect("a caller");
-    let unit = cx.unit(caller.unit);
-    let insn = unit.code[done.return_pc as usize - 1];
+    let caller_unit = cx.unit(caller.unit);
+    let insn = caller_unit.code[done.return_pc as usize - 1];
     if insn.op != Opcode::New {
         return;
     }
-    let site = unit.active_ic_base() + insn.imm as usize;
+    let site = caller_unit.active_ic_base() + insn.imm as usize;
     let mut entry = cx.heap.ics.entries[site];
-    if !entry.is_filled() || entry.construct_state() == CONSTRUCT_UNSTABLE {
+    if !entry.is_filled() {
         return;
     }
     let is_super = entry.construct_is_super();
-    if !is_super && entry.w2 != done.function.0 {
+    if is_super {
+        // Confirm both `new.target` (from the derived caller frame) and the
+        // actual base callee; abandon writeback if reentrancy or
+        // `setPrototypeOf` switched either while this frame was active.
+        if !caller_unit.has(flags::DERIVED) || !caller_unit.has(flags::NEW_TARGET) {
+            return;
+        }
+        let frame_nt = cx.heap.vm.registers
+            [caller.base as usize + 1 + caller_unit.parameter_count as usize];
+        if frame_nt != Value::object(ObjectId(entry.w2)) {
+            return;
+        }
+        if cx.heap.prototype_of(caller.function) != Some(done.function) {
+            return;
+        }
+    } else if entry.w2 != done.function.0 {
         return;
     }
     let target = ObjectId(entry.w2);
-    if cx.heap.shape_of(target).index() != entry.w0 {
+    let target_shape = cx.heap.shape_of(target);
+    if target_shape.index() != entry.w0 {
+        return;
+    }
+    if is_super && cx.heap.prototype_of_shape(target_shape) != Some(done.function) {
         return;
     }
     let object_proto = cx.realm.intrinsic(Intrinsic::ObjectPrototype);
@@ -1832,8 +1877,13 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame, return_value: Value) {
 
     let state = entry.construct_state();
     let cur_slots = entry.construct_slots();
+    let grew = done.flags & frame_flags::CONSTRUCT_GREW != 0;
+
     if cx.heap.is_dictionary(receiver) {
-        let safe_slots = cur_slots.max(MIN_OPEN_SLOTS);
+        if state == CONSTRUCT_UNSTABLE {
+            return;
+        }
+        let safe_slots = cur_slots.clamp(MIN_OPEN_SLOTS, MAX_LEARNED_SLOTS);
         entry.w1 = IcEntry::pack_construct_meta(
             entry.construct_proto_slot(),
             safe_slots,
@@ -1853,6 +1903,26 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame, return_value: Value) {
     let width = recv_shape.width.min(MAX_LEARNED_SLOTS);
     let alt_return = return_value.as_object().is_some_and(|ret| ret != receiver);
 
+    if state == CONSTRUCT_UNSTABLE {
+        // Already locked out of shrinking, but if the pinned target itself
+        // grew past `cur_slots` (e.g. a helper later added more fields), raise
+        // its learned upper bound so it stops reallocating on every call.
+        if grew && !alt_return && recv_shape.prototype == Some(expected_proto) && width > cur_slots
+        {
+            entry.w1 = IcEntry::pack_construct_meta(
+                entry.construct_proto_slot(),
+                width.clamp(MIN_OPEN_SLOTS, MAX_LEARNED_SLOTS),
+                CONSTRUCT_UNSTABLE,
+                0,
+                CONSTRUCT_MAX_RESETS,
+                0,
+                is_super,
+            );
+            cx.heap.ics.entries[site] = entry;
+        }
+        return;
+    }
+
     if alt_return || recv_shape.prototype != Some(expected_proto) {
         let safe_slots = cur_slots.max(width).max(MIN_OPEN_SLOTS);
         entry.w1 = IcEntry::pack_construct_meta(
@@ -1870,7 +1940,13 @@ fn learn_receiver_size(cx: &mut Cx<'_>, done: &Frame, return_value: Value) {
     }
 
     if state == CONSTRUCT_STEADY {
-        // Woken by an unexpected in-constructor slot growth on a steady site.
+        // An outer recursive warmup frame returning with the already-converged
+        // shape and no slot growth must not trigger a false reset.
+        if !grew && recv_shape_id.0 == entry.w3 {
+            return;
+        }
+        // Woken by an unexpected in-constructor slot growth (or a shape
+        // mismatch from an outer warmup frame).
         let resets = entry.construct_resets() + 1;
         let next_slots = cur_slots.max(width).max(MIN_OPEN_SLOTS);
         let next_state = if resets >= CONSTRUCT_MAX_RESETS {
@@ -4067,7 +4143,7 @@ fn finish_return(cx: &mut Cx<'_>, value: Value) -> Returned {
 fn finish_popped_return(cx: &mut Cx<'_>, mut done: Frame, mut value: Value) -> Returned {
     loop {
         if done.flags & frame_flags::CONSTRUCT != 0 {
-            if done.flags & frame_flags::LEARN_CONSTRUCT != 0 {
+            if done.flags & (frame_flags::LEARN_CONSTRUCT | frame_flags::CONSTRUCT_GREW) != 0 {
                 learn_receiver_size(cx, &done, value);
             }
             if value.as_object().is_none() {

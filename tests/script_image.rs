@@ -340,6 +340,53 @@ fn deferred_ranges_survive_reentry_suspension_and_dynamic_collection() {
 }
 
 #[test]
+fn converged_construct_site_survives_gc_and_image_reload() {
+    use oxide_core::RuntimeConfig;
+
+    let image = compile_script_image(
+        br#"
+        function Small(x) { this.x = x; }
+        function makeSmall(n) {
+            var last = null;
+            for (var i = 0; i < n; i++) last = new Small(i);
+            return last.x;
+        }
+        makeSmall
+        "#,
+        "ctor_gc.js",
+    )
+    .unwrap();
+
+    let mut rt = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+    let make_small = run_in(&mut rt, &image);
+    let held = rt.hold(make_small);
+    // Warm past CONSTRUCT_WARMUP_SAMPLES so the site converges to STEADY (1 slot).
+    assert_eq!(
+        rt.call(make_small, Value::UNDEFINED, &[Value::int32(16)]),
+        Ok(Value::int32(15))
+    );
+    // Drop all Small instances and collect: weak end_shape prunes cleanly.
+    rt.run_gc();
+    rt.heap_mut().verify();
+    // Re-run post-GC: must re-warm and converge without stale-ID issues.
+    assert_eq!(
+        rt.call(make_small, Value::UNDEFINED, &[Value::int32(16)]),
+        Ok(Value::int32(15))
+    );
+    rt.run_gc();
+    rt.heap_mut().verify();
+    rt.release(held);
+
+    // Reloading the same static image in a fresh runtime works identically.
+    let mut fresh = Runtime::new(RuntimeOptions::default()).unwrap();
+    let make_fresh = run_in(&mut fresh, &image);
+    assert_eq!(
+        fresh.call(make_fresh, Value::UNDEFINED, &[Value::int32(16)]),
+        Ok(Value::int32(15))
+    );
+}
+
+#[test]
 fn a_failed_first_entry_keeps_the_cache_range_retryable() {
     use oxide_core::{Intrinsic, RuntimeConfig, Throw};
     let source = format!("(function read(o) {{ {} return 42 }})", "o.x;".repeat(220));

@@ -181,9 +181,9 @@ fn mega_bucket(shape: u32, key: u32) -> usize {
 }
 
 /// Construct-site learning states packed into `IcEntry::w1` bits 16..18.
-pub(crate) const CONSTRUCT_WARMUP: u32 = 0;
-pub(crate) const CONSTRUCT_STEADY: u32 = 1;
-pub(crate) const CONSTRUCT_UNSTABLE: u32 = 2;
+pub const CONSTRUCT_WARMUP: u32 = 0;
+pub const CONSTRUCT_STEADY: u32 = 1;
+pub const CONSTRUCT_UNSTABLE: u32 = 2;
 /// Consecutive identical constructor-end shapes required before shrinking
 /// below `MIN_OPEN_SLOTS` or committing post-constructor slot counts.
 pub(crate) const CONSTRUCT_WARMUP_SAMPLES: u32 = 8;
@@ -229,8 +229,9 @@ impl IcEntry {
         (self.w1 >> 8) & 0xFF
     }
 
+    /// Learning state (`CONSTRUCT_WARMUP`, `CONSTRUCT_STEADY`, or `CONSTRUCT_UNSTABLE`).
     #[inline]
-    pub(crate) const fn construct_state(self) -> u32 {
+    pub const fn construct_state(self) -> u32 {
         (self.w1 >> 16) & 0x3
     }
 
@@ -239,8 +240,9 @@ impl IcEntry {
         (self.w1 >> 18) & 0xF
     }
 
+    /// Number of resets recorded on a `Construct` cache entry.
     #[inline]
-    pub(crate) const fn construct_resets(self) -> u32 {
+    pub const fn construct_resets(self) -> u32 {
         (self.w1 >> 22) & 0x3
     }
 

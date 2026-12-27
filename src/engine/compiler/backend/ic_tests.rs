@@ -926,12 +926,13 @@ fn f02_covers_alt_return_throw_proxy_reentrancy_and_dictionary() {
              var okThrow = makeThrow(false);
 
              // Reentrant nested `new` overwriting the same call site.
-             var depth = 0;
+             var depth = 0, keepInner = null;
              function Outer() {
                this.a = 1;
                if (depth === 0) {
                  depth = 1;
                  var inner = invokeSite(InnerBig);
+                 keepInner = inner;
                  this.innerH = inner.h;
                  depth = 0;
                }
@@ -963,53 +964,292 @@ fn f02_covers_alt_return_throw_proxy_reentrancy_and_dictionary() {
     assert_eq!(global_slots_len(&mut session, "okThrow"), 4);
     let d_obj = session.global("d").as_object().unwrap();
     assert!(session.runtime.heap().is_dictionary(d_obj));
+
+    use oxide_core::vm::ic::{CONSTRUCT_UNSTABLE, CONSTRUCT_WARMUP};
+    let alt_entry = session.entry(session.site("makeAltRet", Opcode::New, 0));
+    assert_eq!(alt_entry.construct_state(), CONSTRUCT_UNSTABLE);
+    let throw_entry = session.entry(session.site("makeThrow", Opcode::New, 0));
+    assert_eq!(throw_entry.construct_state(), CONSTRUCT_WARMUP);
+    assert_eq!(throw_entry.construct_resets(), 0);
+    let dict_entry = session.entry(session.site("makeDict", Opcode::New, 0));
+    assert_eq!(dict_entry.construct_state(), CONSTRUCT_UNSTABLE);
+    let re_entry = session.entry(session.site("invokeSite", Opcode::New, 0));
+    assert!(re_entry.is_filled());
+    assert_eq!(re_entry.construct_state(), CONSTRUCT_WARMUP);
+    assert_eq!(re_entry.construct_slots(), 8);
+
+    // E03 dictionary property-read IC still hits on dictionary receivers created by DictCtor.
+    assert_eq!(
+        session.run(
+            "function readDict(o) { return o.b + o.c; }
+             var rs = 0;
+             for (var r = 0; r < 10; r++) rs += readDict(d);
+             print(rs);"
+        ),
+        "500\n"
+    );
+    let before = session.stats();
+    assert_eq!(session.run("print(readDict(d));"), "50\n");
+    let after = session.stats();
+    counted(hits(&before, &after, IcKind::Get), |count| count >= 2);
 }
 
-/// Covers post-GC ID reuse (dynamic functions + GC + fresh shapes/objects),
-/// OOM under a tight heap cap, and `RuntimeConfig::low_memory()`.
+/// Covers `super()` reentrancy across distinct `new.target`s and fixed
+/// third-party `new.target` with `Object.setPrototypeOf` base swap (Finding 1).
+#[test]
+fn f02_guards_super_reentrancy_and_base_swap_identity() {
+    use oxide_core::vm::ic::{CONSTRUCT_STEADY, CONSTRUCT_UNSTABLE};
+
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function X() {}
+             function Y() {}
+             class Base {
+               constructor(reenter) {
+                 this.a = 1;
+                 if (reenter) {
+                   this.nested = Reflect.construct(D, [0], Y);
+                 }
+               }
+             }
+             class BaseWide {
+               constructor(reenter) {
+                 this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.e = 5; this.f = 6;
+               }
+             }
+             class D extends Base {
+               constructor(reenter) { super(reenter); }
+             }
+             class D2 extends Base {
+               constructor(reenter) { super(reenter); }
+             }
+             // Reenter D's super() with distinct third-party new.target X -> Y.
+             var rx = Reflect.construct(D, [1], X);
+             // Also reenter D's super() with subclass new.target D2 -> D.
+             class BaseSubRe {
+               constructor(flag) {
+                 this.x = 1;
+                 if (flag) this.inner = new DSub(0);
+               }
+             }
+             class DSub extends BaseSubRe {
+               constructor(flag) { super(flag); }
+             }
+             class DSub2 extends BaseSubRe {
+               constructor(flag) { super(flag); }
+             }
+             var rSub = Reflect.construct(DSub, [1], DSub2);
+             var dSubStable;
+             for (var i = 0; i < 12; i++) dSubStable = new DSub(0);
+             // Converge normal `new D(0)` to 1 slot.
+             var dNormal;
+             for (var j = 0; j < 12; j++) dNormal = new D(0);
+             // Fixed third-party new.target X after swapping D's base class.
+             Object.setPrototypeOf(D, BaseWide);
+             var rSwap = Reflect.construct(D, [0], X);
+             print(rx instanceof X, rx.nested instanceof Y, rSub instanceof DSub2, rSub.inner instanceof DSub, dNormal.a, dSubStable.x, rSwap instanceof X, rSwap.f);"
+        ),
+        "true true true true 1 1 true 6\n"
+    );
+    assert_eq!(global_slots_len(&mut session, "dNormal"), 1);
+    assert_eq!(global_slots_len(&mut session, "dSubStable"), 1);
+    let dsub_entry = session.entry(session.site("DSub", Opcode::New, 0));
+    assert_eq!(dsub_entry.construct_state(), CONSTRUCT_STEADY);
+    assert_ne!(dsub_entry.construct_state(), CONSTRUCT_UNSTABLE);
+    assert_eq!(dsub_entry.construct_slots(), 1);
+}
+
+/// Covers recursive `new` at the same site (27 levels deep) so outer warmup
+/// frames returning after inner convergence never reset the steady IC (Finding 2).
+#[test]
+fn f02_recursive_new_does_not_mistake_warmup_for_growth() {
+    use oxide_core::vm::ic::CONSTRUCT_STEADY;
+
+    let mut session = Session::new();
+    assert_eq!(
+        session.run(
+            "function Rec(n) {
+               this.x = n;
+               if (n > 0) makeRec(n - 1);
+             }
+             function makeRec(n) { return new Rec(n); }
+             var top = makeRec(27);
+             var steady = makeRec(0);
+             print(top.x, steady.x);"
+        ),
+        "27 0\n"
+    );
+    let entry = session.entry(session.site("makeRec", Opcode::New, 0));
+    assert_eq!(entry.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(entry.construct_resets(), 0);
+    assert_eq!(entry.construct_slots(), 1);
+    assert_eq!(global_slots_len(&mut session, "steady"), 1);
+}
+
+/// Covers deep helper chains (>4 frames), dictionary conversion inside a steady
+/// constructor, upward slot raise while `CONSTRUCT_UNSTABLE`, and unclamped
+/// `NewSpread` static hints > 128 (Finding 4).
+#[test]
+fn f02_wakes_deep_helpers_dictionary_unstable_raise_and_wide_spread() {
+    use oxide_core::vm::ic::CONSTRUCT_UNSTABLE;
+
+    let mut wide_fields = String::new();
+    for i in 0..129 {
+        wide_fields.push_str(&format!("this.p{i} = {i}; "));
+    }
+    let script = format!(
+        "function h6(o) {{ o.b=2; o.c=3; o.d=4; o.e=5; o.f=6; }}
+         function h5(o) {{ h6(o); }}
+         function h4(o) {{ h5(o); }}
+         function h3(o) {{ h4(o); }}
+         function h2(o) {{ h3(o); }}
+         function h1(o) {{ h2(o); }}
+         function Deep(expand) {{
+           this.a = 1;
+           if (expand) h1(this);
+         }}
+         function makeDeep(e) {{ return new Deep(e); }}
+         var dSmall;
+         for (var i = 0; i < 12; i++) dSmall = makeDeep(false);
+         var dWide = makeDeep(true);
+         var dWide2 = makeDeep(true);
+
+         // Steady 1-slot constructor later converts receiver to dictionary (delete).
+         function LateDict(doDel) {{
+           this.a = 1;
+           if (doDel) {{ delete this.a; this.b = 2; }}
+         }}
+         function makeLateDict(d) {{ return new LateDict(d); }}
+         for (var j = 0; j < 12; j++) makeLateDict(false);
+         var ld = makeLateDict(true);
+
+         // Already-UNSTABLE constructor later grows to 8 fields via helper.
+         function addEight(o) {{ o.b=2; o.c=3; o.d=4; o.e=5; o.f=6; o.g=7; o.h=8; }}
+         function UnstableGrow(mode) {{
+           this.a = 1;
+           if (mode === 1) this.b = 2;
+           else if (mode === 2) addEight(this);
+         }}
+         function makeUnstable(m) {{ return new UnstableGrow(m); }}
+         makeUnstable(0);
+         makeUnstable(1);
+         var uGrow1 = makeUnstable(2);
+         var uGrow2 = makeUnstable(2);
+
+         // No-feedback NewSpread with 129 direct `this` fields must keep >128 hint.
+         function Wide129() {{ {wide_fields} }}
+         var spreadArgs = [];
+         var w129 = new Wide129(...spreadArgs);
+         print(dSmall.a, dWide2.f, ld.b, uGrow2.h, w129.p128);"
+    );
+
+    let mut session = Session::new();
+    assert_eq!(session.run(&script), "1 6 2 8 128\n");
+    assert_eq!(global_slots_len(&mut session, "dSmall"), 1);
+    assert_eq!(global_slots_len(&mut session, "dWide2"), 8);
+    let late_dict_entry = session.entry(session.site("makeLateDict", Opcode::New, 0));
+    assert_eq!(late_dict_entry.construct_state(), CONSTRUCT_UNSTABLE);
+    let unstable_entry = session.entry(session.site("makeUnstable", Opcode::New, 0));
+    assert_eq!(unstable_entry.construct_state(), CONSTRUCT_UNSTABLE);
+    assert_eq!(unstable_entry.construct_slots(), 8);
+    assert_eq!(global_slots_len(&mut session, "uGrow2"), 8);
+    assert!(global_slots_len(&mut session, "w129") >= 129);
+}
+
+/// Covers post-GC actual ID reuse (verifying pruning before exact ObjectId /
+/// ShapeId reuse), direct constructor-allocation OOM, and `low_memory()`.
 #[test]
 fn f02_handles_gc_id_reuse_oom_and_low_memory_mode() {
-    // 1. Post-GC ObjectId / ShapeId / dynamic CodeUnitId reuse.
+    use oxide_core::vm::ic::CONSTRUCT_STEADY;
+
+    // 1. Exact numeric ObjectId & ShapeId reuse after GC pruning.
     let mut session = Session::new();
     session
         .runtime
         .set_compiler(crate::engine::api::core::compile::compile_for_core);
     assert_eq!(
         session.run(
-            "var fn1 = new Function('function C(x){ this.x = x; } var r; for (var i=0;i<16;i++) r = new C(i); return r.x;');
-             var a = fn1();
-             fn1 = null;
-             print(a);"
+            "function callCtor(C, x) { return new C(x); }
+             var deadCtor = new Function('x', 'this.x = x;');
+             var tmp;
+             for (var i = 0; i < 12; i++) tmp = callCtor(deadCtor, i);
+             print(tmp.x);"
         ),
-        "15\n"
+        "11\n"
     );
+    let site = session.site("callCtor", Opcode::New, 0);
+    let before_entry = session.entry(site);
+    assert_eq!(before_entry.construct_state(), CONSTRUCT_STEADY);
+    let old_ctor_id = before_entry.w2;
+    let old_end_shape_id = before_entry.w3;
+
+    // Drop constructor and all instances, then GC: prune() must clear the IC.
+    assert_eq!(session.run("deadCtor = null; tmp = null; print('ok');"), "ok\n");
     session.runtime.run_gc();
-    assert_eq!(
-        session.run(
-            "var fn2 = new Function('function D(a,b,c,d,e){ this.a=a;this.b=b;this.c=c;this.d=d;this.e=e; } var r; for (var i=0;i<16;i++) r = new D(i,1,2,3,4); return r.e + r.a;');
-             print(fn2());"
-        ),
-        "19\n"
+    assert!(
+        session.entry(site).is_empty(),
+        "Construct IC must be pruned once its weak target/end_shape dies"
     );
 
-    // 2. OOM under tight heap cap leaves construct site intact and catchable.
+    // Allocate plain objects + fresh functions so the freed ObjectId is
+    // actually recycled by the arena freelist, then verify callCtor learns
+    // the new 6-field constructor without stale-ID aliasing.
+    assert_eq!(
+        session.run(
+            "var fresh = [];
+             for (var k = 0; k < 256; k++) fresh.push({ k: k });
+             var newCtor = new Function('x', 'this.a=x;this.b=2;this.c=3;this.d=4;this.e=5;this.f=6;');
+             var reused = null;
+             for (var k = 0; k < 16; k++) {
+               reused = callCtor(newCtor, k);
+               if (reused.f !== 6) throw new Error('corrupt');
+             }
+             print(reused.f);"
+        ),
+        "6\n"
+    );
+    // Confirm the arena actually handed back the freed ObjectId to a new object.
+    let fresh_obj = session.global("fresh").as_object().unwrap();
+    let new_ctor_obj = session.global("newCtor").as_object().unwrap();
+    let mut reused_obj_id = new_ctor_obj.index() == old_ctor_id;
+    for idx in 0..256u32 {
+        if let Some(obj) = session.runtime.heap().get_element(fresh_obj, idx).as_object()
+            && obj.index() == old_ctor_id
+        {
+            reused_obj_id = true;
+            break;
+        }
+    }
+    assert!(
+        reused_obj_id,
+        "expected GC to recycle freed ObjectId {old_ctor_id} into fresh allocations"
+    );
+    assert_eq!(global_slots_len(&mut session, "reused"), 8);
+    let after_entry = session.entry(site);
+    assert_eq!(after_entry.construct_state(), CONSTRUCT_STEADY);
+    assert_eq!(after_entry.construct_slots(), 6);
+    assert_ne!(old_end_shape_id, 0);
+
+    // 2. Direct constructor-allocation OOM (no Array.push) under tight heap cap
+    //    in low_memory() mode leaves the construct site intact and catchable.
     let mut capped = Runtime::with_config(oxide_core::RuntimeConfig::low_memory()).unwrap();
     capped.install_print().unwrap();
     capped.capture_output();
     let baseline_bytes = capped.heap().bytes();
-    capped.heap_mut().gc_mut().limits.max_bytes = baseline_bytes + 64 * 1024;
+    capped.heap_mut().gc_mut().limits.max_bytes = baseline_bytes + 48 * 1024;
     let lowered = lower_script(
         &mut capped,
-        "function Small(x) { this.x = x; }
-         function make(x) { return new Small(x); }
-         var live = [], oom = false;
+        "function Node(next, x) { this.next = next; this.x = x; }
+         function make(next, x) { return new Node(next, x); }
+         var head = null, oom = false;
          try {
-           for (var i = 0; i < 100000; i++) live.push(make(i));
+           for (var i = 0; i < 100000; i++) head = make(head, i);
          } catch (e) {
            oom = e instanceof InternalError;
          }
-         live = null;
-         var after = make(77);
+         head = null;
+         var after = make(null, 77);
          print(oom, after.x);",
     )
     .unwrap();

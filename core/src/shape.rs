@@ -1132,19 +1132,7 @@ impl Heap {
         let mut slots = slots;
         if grow {
             slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
-            // If an active constructor's receiver overflowed its reserved slots
-            // (including through a helper/chained constructor), wake site
-            // learning on return so a steady shrunk site upgrades immediately.
-            let receiver_val = Value::object(object);
-            let regs = &self.vm.registers;
-            for frame in self.vm.frames.iter_mut().rev().take(4) {
-                if frame.flags & crate::vm::frame_flags::CONSTRUCT != 0
-                    && regs.get(frame.base as usize).copied() == Some(receiver_val)
-                {
-                    frame.flags |= crate::vm::frame_flags::LEARN_CONSTRUCT;
-                    break;
-                }
-            }
+            self.mark_construct_grew(object);
         }
         let next = match known {
             Some(child) if self.gc.stats.collections == collections => child,
@@ -1210,6 +1198,7 @@ impl Heap {
             if end > slots.len {
                 let slots = self.values.grow_slots(slots, end.max(4), &mut self.gc.room);
                 self.objects.get_mut(object.0).set_slots(slots);
+                self.mark_construct_grew(object);
             }
         }
 
@@ -1388,6 +1377,7 @@ impl Heap {
             map.apply(&mut dict.map);
         }
         let new = dict.owned_bytes();
+        let converted = fresh.is_some();
         if let Some(dict) = fresh {
             let shape = self.dictionary_shape(prototype, kind, dict);
             let header = self.objects.get_mut(object.0);
@@ -1400,7 +1390,28 @@ impl Heap {
             let slots = self.values.grow_slots(slots, new_len, &mut self.gc.room);
             self.objects.get_mut(object.0).set_slots(slots);
         }
+        if converted || new_len != 0 {
+            self.mark_construct_grew(object);
+        }
         Ok(())
+    }
+
+    /// Marks the active `CONSTRUCT` frame whose receiver is `object` so
+    /// return-time feedback wakes on actual slot growth or dictionary
+    /// conversion, regardless of helper call depth.
+    #[cold]
+    #[inline(never)]
+    fn mark_construct_grew(&mut self, object: ObjectId) {
+        let receiver_val = Value::object(object);
+        let regs = &self.vm.registers;
+        for frame in self.vm.frames.iter_mut().rev() {
+            if frame.flags & crate::vm::frame_flags::CONSTRUCT != 0
+                && regs.get(frame.base as usize).copied() == Some(receiver_val)
+            {
+                frame.flags |= crate::vm::frame_flags::CONSTRUCT_GREW;
+                break;
+            }
+        }
     }
 
     /// Moves the own properties `front` names to the start of a dictionary
