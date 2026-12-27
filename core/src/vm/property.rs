@@ -281,10 +281,10 @@ pub(crate) fn get(cx: &mut Cx<'_>, receiver: Value, key: PropertyKey) -> Result<
 }
 
 /// `GetField`'s miss path: a probe of a polymorphic row, then the uncached
-/// read, and a fill of cache entry `site` when it ends in a data property of an
-/// object in transition-tree mode, found on the receiver itself, on its
-/// prototype chain, or on `%String.prototype%`'s chain for a string receiver.
-/// Accessors, dictionary-mode receivers and holders, index keys and complete
+/// read, and a fill of cache entry `site` when it ends in a data property found
+/// on the receiver itself (transition-tree or dictionary-mode, guarded by its
+/// validity cell), on its prototype chain, or on `%String.prototype%`'s chain
+/// for a string receiver. Accessors, exotic objects, index keys and complete
 /// misses leave the entry as it was. `fill` is false for the reserved no-cache
 /// site.
 #[inline(never)]
@@ -383,13 +383,7 @@ pub(crate) fn get_cached(
                 pending = true;
                 break Err(None);
             }
-            // A dictionary-mode prototype is cacheable: any change to it
-            // clears the cell like any prototype's. A dictionary receiver is
-            // not (its shape does not change with its properties).
-            if property.has(PropertyFlags::ACCESSOR)
-                || (heap.is_dictionary(holder) && holder == start)
-                || (!string && heap.is_dictionary(start))
-            {
+            if property.has(PropertyFlags::ACCESSOR) {
                 break Err(Some(slot_value(heap, holder, slot, property)));
             }
             break Ok(slot);
@@ -419,10 +413,17 @@ pub(crate) fn get_cached(
     // The receiver is in a register and the holder on its chain (or the
     // chain of an intrinsic), so both survive the cell's allocation; the
     // value is read after it.
+    let dict_receiver = !string && cx.heap.is_dictionary(start);
     let cell = if string {
         cx.heap.chain_cell(start)
     } else if holder == start {
-        Ok(ValidityCellId(NONE))
+        if dict_receiver {
+            cx.heap.dict_own_cell(start)
+        } else {
+            Ok(ValidityCellId(NONE))
+        }
+    } else if dict_receiver {
+        cx.heap.dict_chain_cell(start)
     } else {
         cx.heap.validity_cell(start)
     };
@@ -434,8 +435,9 @@ pub(crate) fn get_cached(
         } else {
             heap.shape_of(start).index()
         };
-        // A string entry always names its holder; an own entry names none.
-        let holder = if holder == start && !string {
+        // A string or dictionary entry always names its holder so `get_hit`
+        // validates its cell; a transition-tree own entry names none.
+        let holder = if holder == start && !string && !dict_receiver {
             NONE
         } else {
             holder.index()
@@ -458,9 +460,10 @@ pub(crate) fn get_cached(
 
 /// `SetField`'s miss path: a probe of a polymorphic row, then the uncached
 /// write, and a fill when the write stored to an existing own writable data
-/// property, or added a data property through a transition of a non-dictionary,
-/// extensible object that is not a prototype. Accessors, read-only properties
-/// and dictionary objects go uncached.
+/// property (transition-tree, or non-exotic dictionary-mode guarded by its
+/// validity cell), or added a data property through a transition of a
+/// non-dictionary, extensible object that is not a prototype. Accessors,
+/// read-only properties and dictionary additions go uncached.
 #[inline(never)]
 pub(crate) fn set_cached(
     cx: &mut Cx<'_>,
@@ -518,6 +521,17 @@ pub(crate) fn set_cached(
             w2: slot,
             w3: STATIC_CELL.index(),
         }),
+        Some((slot, property)) if !plain && !header.kind.is_exotic() && is_plain_data(property) => {
+            match heap.dict_own_cell(object) {
+                Ok(cell) => Some(IcEntry {
+                    w0: before.index(),
+                    w1: NONE,
+                    w2: slot,
+                    w3: cell.index(),
+                }),
+                Err(_) => None,
+            }
+        }
         None if plain
             && inherited_plain
             && header.flags & (flags::EXTENSIBLE | flags::USED_AS_PROTOTYPE)
