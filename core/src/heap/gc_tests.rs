@@ -330,3 +330,265 @@ fn edge_check_reports_a_frame_running_another_functions_bytecode() {
     heap.vm.frames[0] = frame(functions[0], other, 1);
     heap.verify_edges();
 }
+
+fn rooted_node(heap: &mut Heap) -> Value {
+    let value = Value::object(heap.alloc_scope(None, 2).unwrap().object());
+    heap.roots().push(value);
+    value
+}
+
+fn rooted_weak(heap: &mut Heap, tag: InternalTag, slots: &[Value]) -> crate::ObjectId {
+    let data = match tag {
+        InternalTag::WeakMap => InternalData::Table(Box::new(Table::new(2))),
+        InternalTag::WeakSet => InternalData::Table(Box::new(Table::new(1))),
+        _ => InternalData::None,
+    };
+    let object = heap
+        .alloc_internal(ObjectKind::Builtin, tag, None, 0, slots, data, 0)
+        .unwrap();
+    heap.roots().push(Value::object(object));
+    object
+}
+
+#[test]
+fn ephemerons_cross_tables_and_symbol_keys_in_either_order() {
+    for reverse in [false, true] {
+        let mut heap = Heap::default();
+        let a = rooted_weak(&mut heap, InternalTag::WeakMap, &[]);
+        let b = rooted_weak(&mut heap, InternalTag::WeakMap, &[]);
+        let late = rooted_weak(&mut heap, InternalTag::WeakMap, &[]);
+        let set = rooted_weak(&mut heap, InternalTag::WeakSet, &[]);
+        let seed = rooted_node(&mut heap);
+        let key = rooted_node(&mut heap);
+        let desc = heap.alloc_string("description").unwrap();
+        heap.roots().push(Value::string(desc));
+        let symbol = Value::symbol(heap.alloc_symbol(Some(desc), false).unwrap());
+        heap.roots().push(symbol);
+        let parent = rooted_node(&mut heap);
+        let child = rooted_node(&mut heap);
+        let tail = rooted_node(&mut heap);
+        let dead = rooted_node(&mut heap);
+        let weak = rooted_weak(&mut heap, InternalTag::WeakRef, &[tail]);
+
+        // The first table visited can install a waiter before a key is
+        // discovered during the same pass. Two maps wait for the symbol.
+        heap.table_set(a, seed, key).unwrap();
+        heap.table_set(b, key, symbol).unwrap();
+        heap.table_set(a, symbol, parent).unwrap();
+        heap.table_set(b, symbol, Value::object(late)).unwrap();
+        heap.set_slot(parent.as_object().unwrap(), 0, child);
+        heap.set_slot(parent.as_object().unwrap(), 1, child);
+        heap.table_set(late, child, tail).unwrap();
+        heap.table_set(a, dead, dead).unwrap();
+        heap.table_set(set, symbol, Value::UNDEFINED).unwrap();
+        heap.table_set(set, dead, Value::UNDEFINED).unwrap();
+
+        heap.roots().truncate(RootMark(0));
+        for map in if reverse { [a, b] } else { [b, a] } {
+            heap.roots().push(Value::object(map));
+        }
+        heap.roots().push(Value::object(set));
+        heap.roots().push(Value::object(weak));
+        let roots = heap.roots().mark();
+        heap.roots().push(seed);
+        heap.roots().push(seed);
+        let live = [
+            seed,
+            key,
+            symbol,
+            Value::string(desc),
+            parent,
+            child,
+            Value::object(late),
+            tail,
+        ];
+        heap.collect();
+        heap.verify();
+        for value in live {
+            assert!(heap.is_live(value), "missing {value:?}, reverse={reverse}");
+        }
+        assert!(!heap.is_live(dead));
+        assert_eq!(heap.table(a).len(), 2);
+        assert_eq!(heap.table(set).len(), 1);
+        assert_eq!(heap.table_get(late, child), Some(tail));
+        assert_eq!(heap.internal_slot(weak, 0), tail);
+
+        heap.roots().truncate(roots);
+        heap.collect();
+        heap.verify();
+        for value in live {
+            assert!(
+                !heap.is_live(value),
+                "retained {value:?}, reverse={reverse}"
+            );
+        }
+        assert_eq!(heap.live_objects(), 4);
+        for map in [a, b, set] {
+            assert!(heap.table(map).is_empty());
+        }
+        assert_eq!(heap.internal_slot(weak, 0), Value::UNDEFINED);
+    }
+}
+
+#[test]
+fn reversed_ephemeron_chain_and_shared_cycle_are_iterative() {
+    let mut heap = Heap::default();
+    let map = rooted_weak(&mut heap, InternalTag::WeakMap, &[]);
+    let roots = heap.roots().mark();
+    // Collecting before each allocation makes the stress setup quadratic.
+    let count = if cfg!(feature = "gc-stress") {
+        64
+    } else {
+        32_768
+    };
+    let keys: Vec<_> = (0..count).map(|_| rooted_node(&mut heap)).collect();
+    for pair in keys.windows(2).rev() {
+        heap.table_set(map, pair[0], pair[1]).unwrap();
+    }
+    let mut head = keys[0];
+    for _ in 0..count {
+        let node = rooted_node(&mut heap);
+        heap.set_slot(node.as_object().unwrap(), 0, head);
+        heap.set_slot(node.as_object().unwrap(), 1, head);
+        head = node;
+    }
+    heap.set_slot(keys[count - 1].as_object().unwrap(), 0, head);
+    heap.roots().truncate(roots);
+    heap.roots().push(head);
+    heap.collect();
+    heap.verify();
+    assert_eq!(heap.live_objects(), 1 + 2 * count);
+    assert!(keys.iter().all(|&k| heap.is_live(k)));
+    heap.roots().truncate(roots);
+    heap.collect();
+    heap.verify();
+    assert_eq!(heap.live_objects(), 1);
+    assert!(heap.table(map).is_empty());
+}
+
+#[test]
+fn shared_registry_queues_each_cell_once_after_pending_jobs() {
+    use crate::vm::jobs::Job;
+
+    let mut heap = Heap::default();
+    let callback = Value::object(heap.alloc_function_with(None, None, 0).unwrap());
+    heap.roots().push(callback);
+    let target = rooted_node(&mut heap);
+    let token = rooted_node(&mut heap);
+    let held = rooted_node(&mut heap);
+    let weak = rooted_weak(&mut heap, InternalTag::WeakRef, &[target]);
+    let registry = rooted_weak(
+        &mut heap,
+        InternalTag::FinalizationRegistry,
+        &[
+            callback,
+            target,
+            held,
+            token,
+            target,
+            Value::int32(2),
+            Value::EMPTY,
+        ],
+    );
+    heap.jobs.push_back(Job::Call {
+        function: callback,
+        this: Value::UNDEFINED,
+        args: vec![Value::int32(0)],
+    });
+    heap.roots().truncate(RootMark(0));
+    heap.roots().push(Value::object(weak));
+    heap.roots().push(Value::object(registry));
+    heap.roots().push(Value::object(registry));
+    let keep = heap.handles().create(target);
+    heap.collect();
+    assert!(!heap.is_live(token));
+    assert!(heap.internal_slot(registry, 3).is_empty());
+    assert_eq!(heap.jobs.len(), 1);
+    assert_eq!(heap.internal_slot(weak, 0), target);
+    heap.handles().release(keep);
+    for _ in 0..3 {
+        heap.collect();
+        heap.verify();
+        assert!(!heap.is_live(target));
+        assert_eq!(heap.internal_slot(weak, 0), Value::UNDEFINED);
+        assert!(heap.is_live(held));
+        assert_eq!(heap.jobs.len(), 3);
+        for (job, expected) in heap
+            .jobs
+            .iter()
+            .zip([Value::int32(0), held, Value::int32(2)])
+        {
+            let Job::Call { function, args, .. } = job else {
+                panic!("expected a call")
+            };
+            assert_eq!(*function, callback);
+            assert_eq!(args.as_slice(), [expected]);
+        }
+    }
+    heap.jobs.clear();
+    heap.collect();
+    assert!(!heap.is_live(held));
+    assert!(heap.jobs.is_empty());
+}
+
+#[test]
+fn discovery_schedules_one_scan_even_with_waiting_values() {
+    let mut heap = Heap::default();
+    let key = rooted_node(&mut heap);
+    let parent = rooted_node(&mut heap);
+    let child = rooted_node(&mut heap);
+    heap.set_slot(parent.as_object().unwrap(), 0, child);
+    heap.set_slot(parent.as_object().unwrap(), 1, key);
+    heap.clear_marks();
+    heap.gc.ephemerons.insert(key, vec![parent, parent]);
+    heap.gc
+        .enqueue_slice::<true, true>(&mut heap.objects, &[key, key, parent]);
+
+    // Both objects are reachable and waiting for their sole scan. The
+    // remaining strong edge can only be found by actually scanning parent.
+    assert!(heap.gc.ephemerons.is_empty());
+    assert!(heap.value_marked(key) && heap.value_marked(parent));
+    assert!(!heap.value_marked(child));
+    assert_eq!(heap.gc.mark_stack.len(), 2);
+    heap.drain::<true, true>();
+    assert!(heap.value_marked(child));
+    assert!(heap.gc.mark_stack.is_empty());
+}
+
+#[test]
+fn repeated_registry_edges_preserve_cleanup_order_across_registries() {
+    use crate::vm::jobs::Job;
+
+    let mut heap = Heap::default();
+    let callback = Value::object(heap.alloc_function_with(None, None, 0).unwrap());
+    heap.roots().push(callback);
+    let target = rooted_node(&mut heap);
+    let mut registry = |n| {
+        Value::object(rooted_weak(
+            &mut heap,
+            InternalTag::FinalizationRegistry,
+            &[callback, target, Value::int32(n), Value::EMPTY],
+        ))
+    };
+    let a = registry(1);
+    let b = registry(2);
+    let array = heap.alloc_array(None, 3).unwrap();
+    heap.roots().push(Value::object(array));
+    for (i, value) in [a, b, a].into_iter().enumerate() {
+        heap.set_element(array, i as u32, value).unwrap();
+    }
+    heap.roots().truncate(RootMark(0));
+    heap.roots().push(Value::object(array));
+    heap.collect();
+    heap.verify();
+    heap.collect();
+    let held: Vec<_> = heap
+        .jobs
+        .iter()
+        .map(|job| match job {
+            Job::Call { args, .. } => args[0],
+            _ => panic!("expected a finalization job"),
+        })
+        .collect();
+    assert_eq!(held, [Value::int32(1), Value::int32(2)]);
+}

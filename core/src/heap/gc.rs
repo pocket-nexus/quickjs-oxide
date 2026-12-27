@@ -9,8 +9,9 @@ use alloc::{vec, vec::Vec};
 use core::mem;
 use core::time::Duration;
 
+use super::arena::Arena;
 use super::hash::FxHashMap;
-use super::object::{InternalTag, NONE, ObjectKind};
+use super::object::{InternalTag, NONE, ObjectHeader, ObjectKind};
 use super::{Heap, HeapError, Need};
 use crate::host::Monotonic;
 use crate::shape::STATIC_CELL;
@@ -253,6 +254,8 @@ pub struct GcState {
     /// When set, every pause is appended to `pauses`.
     pub record_pauses: bool,
     pub pauses: Vec<Duration>,
+    /// Normally an object on this stack is marked but still needs a scan.
+    /// The ordered traversal and the other heap kinds mark on pop.
     mark_stack: Vec<Value>,
     shape_stack: Vec<ShapeId>,
     /// Internal records with weak references reached by this collection.
@@ -273,6 +276,66 @@ pub struct GcState {
 pub const DEFAULT_MIN_HEAP: usize = 1 << 20;
 
 impl GcState {
+    /// In the deduplicating traversal the first edge to an object
+    /// schedules its scan. The initial drain has no waiting keys.
+    #[inline]
+    fn enqueue<const DEDUP: bool, const EPHEMERONS: bool>(
+        &mut self,
+        objects: &mut Arena<ObjectHeader>,
+        value: Value,
+    ) {
+        if DEDUP && let Some(id) = value.as_object() {
+            if !objects.mark(id.0) {
+                return;
+            }
+            if EPHEMERONS && !self.ephemerons.is_empty() {
+                self.wake::<true>(objects, value);
+            }
+        }
+        self.mark_stack.push(value);
+    }
+
+    #[inline]
+    fn enqueue_slice<const DEDUP: bool, const EPHEMERONS: bool>(
+        &mut self,
+        objects: &mut Arena<ObjectHeader>,
+        values: &[Value],
+    ) {
+        for &value in values {
+            if value.is_heap() {
+                self.enqueue::<DEDUP, EPHEMERONS>(objects, value);
+            }
+        }
+    }
+
+    /// Marking a key releases its waiting values immediately. A value
+    /// can itself be an object key. Walk just the newly queued suffix
+    /// to follow these chains without recursion or a second worklist.
+    fn wake<const DEDUP: bool>(&mut self, objects: &mut Arena<ObjectHeader>, key: Value) {
+        let mut next = self.mark_stack.len();
+        self.release_waiters::<DEDUP>(objects, key);
+        while DEDUP && let Some(&value) = self.mark_stack.get(next) {
+            next += 1;
+            // Symbols will wake their own waiters on pop.
+            if value.as_object().is_some() {
+                self.release_waiters::<DEDUP>(objects, value);
+            }
+        }
+    }
+
+    fn release_waiters<const DEDUP: bool>(
+        &mut self,
+        objects: &mut Arena<ObjectHeader>,
+        key: Value,
+    ) {
+        if let Some(values) = self.ephemerons.remove(&key) {
+            for value in values {
+                // The caller visits new keys iteratively.
+                self.enqueue::<DEDUP, false>(objects, value);
+            }
+        }
+    }
+
     pub(super) fn workspace_bytes(&self) -> usize {
         use super::report::storage;
         storage(&self.mark_stack)
@@ -548,28 +611,54 @@ impl Heap {
     /// Marks everything reachable from the root set. A reference to a freed
     /// record panics here in debug and `gc-stress` builds.
     fn mark_from_roots(&mut self) {
+        self.trace::<true>();
+        // Keeping the first of several pending edges changes LIFO order.
+        // If two registries will enqueue cleanup jobs, recover their exact
+        // previous order by marking on pop. Neither pass clears weak edges
+        // or queues jobs. Those actions happen once in process_weak.
+        let mut cleanup = self.gc.weak.iter().filter(|&&payload| {
+            let record = self.payloads.internals.get(payload);
+            record.tag == InternalTag::FinalizationRegistry
+                && record.slots[1..]
+                    .chunks(3)
+                    .any(|cell| !cell[0].is_empty() && !self.value_marked(cell[0]))
+        });
+        if cleanup.nth(1).is_some() {
+            self.trace::<false>();
+        }
+    }
+
+    fn trace<const DEDUP: bool>(&mut self) {
         self.clear_marks();
         // verify() also marks, without consuming the weak work list. Only
         // weak objects reached by this traversal may contribute ephemerons.
         self.gc.weak.clear();
-        let mut stack = mem::take(&mut self.gc.mark_stack);
-        stack.extend_from_slice(self.roots.stack.values());
-        stack.extend(self.roots.handles.values());
-        stack.extend_from_slice(&self.roots.fixed);
+        debug_assert!(self.gc.mark_stack.is_empty());
+        debug_assert!(self.gc.ephemerons.is_empty());
+        self.gc
+            .enqueue_slice::<DEDUP, false>(&mut self.objects, self.roots.stack.values());
+        for value in self.roots.handles.values() {
+            self.gc.enqueue::<DEDUP, false>(&mut self.objects, value);
+        }
+        self.gc
+            .enqueue_slice::<DEDUP, false>(&mut self.objects, &self.roots.fixed);
+        let mut job_roots = Vec::new();
         for job in &self.jobs {
-            job.trace(&mut stack);
+            job.trace(&mut job_roots);
+            self.gc
+                .enqueue_slice::<DEDUP, false>(&mut self.objects, &job_roots);
+            job_roots.clear();
         }
         // Registers above `top` belong to returned frames and may name freed
         // records; a call clears its window before it can be marked again.
         let top = self.vm.top as usize;
         self.vm.stale_from = self.vm.stale_from.min(self.vm.top);
-        push_heap_values(&mut stack, &self.vm.registers[..top]);
-        stack.extend(
-            self.vm
-                .frames
-                .iter()
-                .map(|frame| Value::object(frame.function)),
-        );
+        self.gc
+            .enqueue_slice::<DEDUP, false>(&mut self.objects, &self.vm.registers[..top]);
+        for frame in &self.vm.frames {
+            self.gc
+                .enqueue::<DEDUP, false>(&mut self.objects, Value::object(frame.function));
+        }
         for index in 0..self.pinned_prefix {
             self.strings.mark(index);
         }
@@ -581,27 +670,35 @@ impl Heap {
             let index = self.code.pinned()[position];
             let id = crate::bytecode::CodeUnitId(index | crate::bytecode::DYNAMIC);
             if let Some(unit) = self.code.mark(id) {
-                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
+                self.gc
+                    .mark_stack
+                    .extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
         }
         let mut shapes = mem::take(&mut self.gc.shape_stack);
         shapes.extend(self.closure_shapes.iter().flatten());
         shapes.extend(self.pending_closure_shapes.iter().flatten());
         shapes.extend(self.arguments_shapes.iter().flatten());
-        self.mark_shapes(&mut shapes, &mut stack);
+        self.mark_shapes::<DEDUP>(&mut shapes);
         self.gc.shape_stack = shapes;
         self.cells.mark(STATIC_CELL.0);
-        stack.extend_from_slice(&self.kept);
-        stack.extend_from_slice(&self.rejections);
-        stack.extend_from_slice(&self.modules);
-        self.drain::<false>(&mut stack);
-        // Ephemerons: a weak map's value is live once its key is. Each weak
-        // map is scanned once: a live key's value is pushed, an unmarked
-        // key's waits in `ephemerons` until `drain` marks the key. Draining
-        // may reach further weak maps, scanned in the next round.
+        self.gc
+            .enqueue_slice::<DEDUP, false>(&mut self.objects, &self.kept);
+        self.gc
+            .enqueue_slice::<DEDUP, false>(&mut self.objects, &self.rejections);
+        self.gc
+            .enqueue_slice::<DEDUP, false>(&mut self.objects, &self.modules);
+        if DEDUP {
+            self.drain::<true, false>();
+        } else {
+            self.drain::<false, true>();
+        }
+        // Scan each reached weak map once. A live key admits its value
+        // immediately. Otherwise the first mark of the key releases all
+        // waiting values, even during this same pass over the tables.
+        // Draining the stack may discover more maps for the next pass.
         let mut scanned = 0;
         loop {
-            let mut ephemerons = mem::take(&mut self.gc.ephemerons);
             for position in scanned..self.gc.weak.len() {
                 let internal = self.payloads.internals.get(self.gc.weak[position]);
                 if internal.tag != InternalTag::WeakMap {
@@ -612,18 +709,21 @@ impl Heap {
                         continue;
                     }
                     if self.value_marked(entry[0]) {
-                        stack.push(entry[1]);
+                        self.gc.enqueue::<DEDUP, true>(&mut self.objects, entry[1]);
                     } else {
-                        ephemerons.entry(entry[0]).or_default().push(entry[1]);
+                        self.gc
+                            .ephemerons
+                            .entry(entry[0])
+                            .or_default()
+                            .push(entry[1]);
                     }
                 }
             }
             scanned = self.gc.weak.len();
-            self.gc.ephemerons = ephemerons;
-            if stack.is_empty() {
+            if self.gc.mark_stack.is_empty() {
                 break;
             }
-            self.drain::<true>(&mut stack);
+            self.drain::<DEDUP, true>();
         }
         self.gc.ephemerons.clear();
         // Cells owned by live prototypes; the table itself is weak.
@@ -634,39 +734,45 @@ impl Heap {
                 self.cells.mark(cell.0);
             }
         }
-        stack.clear();
-        self.gc.mark_stack = stack;
     }
 
-    /// Marks everything reachable from `stack`. With `EPHEMERONS`, marking
-    /// a key with waiting weak map values pushes them; the first pass has
-    /// none waiting and skips the check.
-    fn drain<const EPHEMERONS: bool>(&mut self, stack: &mut Vec<Value>) {
+    /// With deduplication a mark records discovery. Each queued object
+    /// must be scanned, regardless of its mark bit.
+    fn drain<const DEDUP: bool, const EPHEMERONS: bool>(&mut self) {
         let mut shapes = mem::take(&mut self.gc.shape_stack);
-        while let Some(value) = stack.pop() {
+        while let Some(value) = self.gc.mark_stack.pop() {
             match value.kind() {
                 Kind::Object => {
                     let index = value.as_object().unwrap().0;
-                    if !self.objects.mark(index) {
-                        continue;
+                    if !DEDUP {
+                        if !self.objects.mark(index) {
+                            continue;
+                        }
+                        if !self.gc.ephemerons.is_empty() {
+                            self.gc.wake::<false>(&mut self.objects, value);
+                        }
                     }
-                    if EPHEMERONS
-                        && !self.gc.ephemerons.is_empty()
-                        && let Some(values) = self.gc.ephemerons.remove(&value)
-                    {
-                        stack.extend(values);
-                    }
+                    debug_assert!(self.objects.is_marked(index));
                     let header = *self.objects.get(index);
                     // Most objects share a shape already marked.
                     if !self.shapes.is_marked(header.shape.0) {
                         shapes.push(header.shape);
-                        self.mark_shapes(&mut shapes, stack);
+                        self.mark_shapes::<DEDUP>(&mut shapes);
                     }
-                    push_heap_values(stack, self.values.slice(header.slots()));
-                    push_heap_values(stack, self.values.slice(header.elements()));
+                    self.gc.enqueue_slice::<DEDUP, EPHEMERONS>(
+                        &mut self.objects,
+                        self.values.slice(header.slots()),
+                    );
+                    self.gc.enqueue_slice::<DEDUP, EPHEMERONS>(
+                        &mut self.objects,
+                        self.values.slice(header.elements()),
+                    );
                     match header.kind {
                         ObjectKind::Scope | ObjectKind::Arguments if header.payload != NONE => {
-                            stack.push(Value::object(crate::ObjectId(header.payload)));
+                            self.gc.enqueue::<DEDUP, EPHEMERONS>(
+                                &mut self.objects,
+                                Value::object(crate::ObjectId(header.payload)),
+                            );
                         }
                         kind if kind.has_internal() => {
                             if self.payloads.internals.mark(header.payload) {
@@ -681,17 +787,28 @@ impl Heap {
                                     InternalTag::FinalizationRegistry => {
                                         // The callback and each cell's held
                                         // value are strong.
-                                        stack.push(internal.slots[0]);
+                                        self.gc.enqueue::<DEDUP, EPHEMERONS>(
+                                            &mut self.objects,
+                                            internal.slots[0],
+                                        );
                                         for cell in internal.slots[1..].chunks(3) {
-                                            stack.push(cell[1]);
+                                            self.gc.enqueue::<DEDUP, EPHEMERONS>(
+                                                &mut self.objects,
+                                                cell[1],
+                                            );
                                         }
                                         self.gc.weak.push(header.payload);
                                     }
-                                    _ => push_heap_values(stack, &internal.slots),
+                                    _ => self.gc.enqueue_slice::<DEDUP, EPHEMERONS>(
+                                        &mut self.objects,
+                                        &internal.slots,
+                                    ),
                                 }
                                 // A module namespace's export keys.
                                 if let super::object::InternalData::Exports(keys) = &internal.data {
-                                    stack.extend(keys.iter().filter_map(|key| key.heap_value()));
+                                    self.gc
+                                        .mark_stack
+                                        .extend(keys.iter().filter_map(|key| key.heap_value()));
                                 }
                             }
                         }
@@ -700,18 +817,21 @@ impl Heap {
                                 let record = *self.payloads.functions.get(header.payload);
                                 for link in [record.scope, record.home_object, record.fields] {
                                     if link != NONE {
-                                        stack.push(Value::object(crate::ObjectId(link)));
+                                        self.gc.enqueue::<DEDUP, EPHEMERONS>(
+                                            &mut self.objects,
+                                            Value::object(crate::ObjectId(link)),
+                                        );
                                     }
                                 }
                                 if record.bytecode != NONE {
-                                    self.mark_bytecode(record.bytecode, stack);
+                                    self.mark_bytecode::<DEDUP>(record.bytecode);
                                 }
                             }
                         }
                         ObjectKind::RegExp if header.payload != NONE => {
                             if let Some(record) = self.regexps.mark(header.payload) {
-                                stack.push(Value::string(record.source));
-                                stack.push(Value::string(record.flags));
+                                self.gc.mark_stack.push(Value::string(record.source));
+                                self.gc.mark_stack.push(Value::string(record.flags));
                             }
                         }
                         _ => {}
@@ -725,8 +845,8 @@ impl Heap {
                         && let Some(&(left, right)) = self.ropes.get(&index)
                     {
                         if self.gc.limits.max_bytes == usize::MAX {
-                            stack.push(Value::string(left));
-                            stack.push(Value::string(right));
+                            self.gc.mark_stack.push(Value::string(left));
+                            self.gc.mark_stack.push(Value::string(right));
                         } else {
                             // Consume this reachable string's reservation.
                             // Prefixes reachable only through it can die now.
@@ -737,17 +857,16 @@ impl Heap {
                 Kind::Symbol => {
                     let index = value.as_symbol().unwrap().0;
                     if self.symbols.mark(index) {
-                        if EPHEMERONS
-                            && !self.gc.ephemerons.is_empty()
-                            && let Some(values) = self.gc.ephemerons.remove(&value)
-                        {
-                            stack.extend(values);
+                        if EPHEMERONS && !self.gc.ephemerons.is_empty() {
+                            self.gc.wake::<DEDUP>(&mut self.objects, value);
                         }
                         // The description may be a rope whose halves only
                         // it keeps alive.
                         let description = self.symbols.get(index).description;
                         if description != NONE {
-                            stack.push(Value::string(crate::value::StringId(description)));
+                            self.gc
+                                .mark_stack
+                                .push(Value::string(crate::value::StringId(description)));
                         }
                     }
                 }
@@ -762,7 +881,7 @@ impl Heap {
 
     /// Marks a bytecode record and the records of its children; pushes their
     /// constants.
-    fn mark_bytecode(&mut self, root: u32, stack: &mut Vec<Value>) {
+    fn mark_bytecode<const DEDUP: bool>(&mut self, root: u32) {
         let mut pending = mem::take(&mut self.gc.bytecode_stack);
         pending.push(root);
         while let Some(index) = pending.pop() {
@@ -774,9 +893,14 @@ impl Heap {
             if unit.is_dynamic()
                 && let Some(unit) = self.code.mark(unit)
             {
-                stack.extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
+                self.gc
+                    .mark_stack
+                    .extend(unit.atoms().iter().map(|&atom| Value::string(atom)));
             }
-            push_heap_values(stack, self.values.slice(record.constants));
+            self.gc.enqueue_slice::<DEDUP, true>(
+                &mut self.objects,
+                self.values.slice(record.constants),
+            );
             let children = &self.values.slice(record.children)[..record.child_count as usize];
             pending.extend(
                 children
@@ -789,7 +913,7 @@ impl Heap {
 
     /// Marks shapes and their parent chains; pushes the keys and prototypes
     /// they hold.
-    fn mark_shapes(&mut self, shapes: &mut Vec<ShapeId>, stack: &mut Vec<Value>) {
+    fn mark_shapes<const DEDUP: bool>(&mut self, shapes: &mut Vec<ShapeId>) {
         while let Some(mut id) = shapes.pop() {
             loop {
                 if !self.shapes.mark(id.0) {
@@ -799,16 +923,17 @@ impl Heap {
                 if shape.count > 0
                     && let Some(key) = shape.key.heap_value()
                 {
-                    stack.push(key);
+                    self.gc.mark_stack.push(key);
                 }
                 if let Some(prototype) = shape.prototype {
-                    stack.push(Value::object(prototype));
+                    self.gc
+                        .enqueue::<DEDUP, true>(&mut self.objects, Value::object(prototype));
                 }
                 if shape.validity.0 != NONE {
                     self.cells.mark(shape.validity.0);
                 }
                 if let Some(dictionary) = &shape.dictionary {
-                    stack.extend(
+                    self.gc.mark_stack.extend(
                         dictionary
                             .entries()
                             .filter_map(|entry| entry.key.heap_value()),
@@ -1095,9 +1220,4 @@ impl Heap {
         self.verify_edges();
         self.clear_marks();
     }
-}
-
-#[inline]
-fn push_heap_values(stack: &mut Vec<Value>, values: &[Value]) {
-    stack.extend(values.iter().copied().filter(|value| value.is_heap()));
 }
