@@ -122,11 +122,12 @@ fn rejects_corrupt_or_incompatible_images_before_publication() {
             Err(LoadError::Rejected(_))
         ));
     }
+    assert_eq!(&image[..6], b"OXBC\x07\x00");
     let mut old = image;
-    old[4] = 1;
+    old[4] = 6;
     assert!(matches!(
         runtime.load_image(&old),
-        Err(LoadError::Rejected(ImageError::Version(1)))
+        Err(LoadError::Rejected(ImageError::Version(6)))
     ));
     assert!(runtime.code().is_empty());
 }
@@ -148,6 +149,80 @@ fn execution_failure_occurs_after_successful_admission() {
             .unwrap()
             .as_int32(),
         Some(1)
+    );
+}
+
+#[test]
+fn a_checked_move_relocates_its_key_and_preserves_the_fault_position() {
+    use quickjs_oxide::engine::api::image::compile_script_for_runtime;
+
+    let source = br#"function work(early) {
+        if (early.value) return limit;
+        let limit = 5;
+        var n = 0;
+        while (n < limit) { n++; }
+        return n;
+    }
+    if (work(false) !== 5) throw 1;
+    work({value: true});"#;
+    let image = compile_script_image(source, "checked.js").unwrap();
+    let mut direct = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = compile_script_for_runtime(&mut direct, source, "checked.js").unwrap();
+    let err = direct.run_script(script).unwrap_err();
+    let expected = direct.thrown_summary(err.0).unwrap();
+    assert!(expected.message.as_deref().unwrap().contains("limit"));
+    assert!(
+        expected
+            .stack
+            .as_deref()
+            .unwrap()
+            .contains("checked.js:2:18"),
+        "{:?}",
+        expected.stack
+    );
+
+    let mut loaded = Runtime::new(RuntimeOptions::default()).unwrap();
+    loaded
+        .heap_mut()
+        .intern_pinned("different atom order")
+        .unwrap();
+    let script = loaded.load_image(&image).unwrap();
+    assert_eq!(
+        oxide_core::bytecode::image::encode_script(&loaded, script).unwrap(),
+        image
+    );
+    let err = loaded.run_script(script).unwrap_err();
+    let actual = loaded.thrown_summary(err.0).unwrap();
+    assert_eq!(actual.message, expected.message);
+    assert_eq!(actual.stack, expected.stack);
+}
+
+#[test]
+fn numeric_operations_round_trip_and_a_late_coercion_keeps_its_pc() {
+    use quickjs_oxide::engine::api::image::compile_script_for_runtime;
+
+    let source = br#"function chain(a, b, c, d, e) {
+        return (d + c * (a + b))
+            * e;
+    }
+    function mask(x) { return (x + 1) | 0; }
+    if (mask(2147483647) !== -2147483648 || chain(1.5, 0, 2, 1, 5) !== 20) throw 1;
+    chain(1.5, 0, 2, 1, Symbol());"#;
+    let image = compile_script_image(source, "numeric.js").unwrap();
+    let mut direct = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = compile_script_for_runtime(&mut direct, source, "numeric.js").unwrap();
+    let err = direct.run_script(script).unwrap_err();
+    let expected = direct.thrown_summary(err.0).unwrap().stack.unwrap();
+    assert!(expected.contains("numeric.js:3:"), "{expected}");
+
+    let mut loaded = Runtime::new(RuntimeOptions::default()).unwrap();
+    let script = loaded.load_image(&image).unwrap();
+    let encoded = oxide_core::bytecode::image::encode_script(&loaded, script).unwrap();
+    assert_eq!(encoded, image);
+    let err = loaded.run_script(script).unwrap_err();
+    assert_eq!(
+        loaded.thrown_summary(err.0).unwrap().stack.unwrap(),
+        expected
     );
 }
 

@@ -66,7 +66,7 @@ pub(super) struct LoweringPlan {
     pub(super) concat_chains: FxHashMap<(BlockId, usize), Vec<VReg>>,
     /// Fused `ToNumeric` -> `Inc`/`Dec`: maps `Inc`/`Dec` op to the original `src` of `ToNumeric`.
     pub(super) inc_dec_bypass: FxHashMap<(BlockId, usize), VReg>,
-    /// Fused `Branch` in block -> index of the producing `Compare` or `IsUndefinedOrNull` op.
+    /// Fused `Branch` in block -> index of the producing `Compare` op.
     pub(super) fused_branches: FxHashMap<BlockId, usize>,
     /// Local retargeting: maps an op producing a `VReg` directly to the
     /// uncaptured local/arg it is immediately stored into.
@@ -396,7 +396,7 @@ impl LoweringPlan {
         //    - Elided `SetName` on named children.
         //    - Static object literals (`NewObjectLit` / `InitField` / `FinishObjectLit`).
         //    - `ConcatN` chains.
-        //    - Fused compare/nullish branches.
+        //    - Fused compare branches.
         //    - `IncGetElem` hint.
         let nlocals = function.locals.len();
         let nargs = function.parameters.len();
@@ -721,7 +721,7 @@ impl LoweringPlan {
                 }
             }
 
-            // 3f. Fused compare / nullish branches at block end (only when edge args are empty).
+            // 3f. Fused compare branches at block end (only when edge args are empty).
             if let HirTerminator::Branch {
                 cond,
                 then_args,
@@ -742,16 +742,7 @@ impl LoweringPlan {
                 let trailing_pure = ops[def_i + 1..]
                     .iter()
                     .all(|o| o.dst.is_some() && self.pure_def[o.dst.index()].is_some());
-                if trailing_pure
-                    && matches!(
-                        ops[def_i].op,
-                        HirOp::Compare { .. }
-                            | HirOp::Unary {
-                                op: UnaryOp::IsUndefinedOrNull,
-                                ..
-                            }
-                    )
-                {
+                if trailing_pure && matches!(ops[def_i].op, HirOp::Compare { .. }) {
                     self.fused_branches.insert(bb, def_i);
                     self.mark_skipped(bb, def_i);
                 }

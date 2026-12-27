@@ -135,7 +135,6 @@ impl Effects {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
 pub(in crate::engine::compiler) enum UnaryOp {
     Neg,
     Plus,
@@ -146,7 +145,6 @@ pub(in crate::engine::compiler) enum UnaryOp {
     Not,
     TypeOf,
     ToPropKey,
-    IsUndefinedOrNull,
     ToObject,
 }
 
@@ -335,11 +333,6 @@ pub(in crate::engine::compiler) enum HirOp {
     },
     DeleteGlobal(u16),
     GlobalRef(u16),
-    GetRef {
-        env: VReg,
-        name: u32,
-        or_undef: bool,
-    },
     PutRef {
         env: VReg,
         name: u32,
@@ -624,7 +617,7 @@ impl HirOp {
             | Self::ParameterInitializationEnd => E::NONE,
 
             Self::Unary { op, .. } => match op {
-                UnaryOp::Not | UnaryOp::TypeOf | UnaryOp::IsUndefinedOrNull => E::NONE,
+                UnaryOp::Not | UnaryOp::TypeOf => E::NONE,
                 UnaryOp::ToObject => E::THROW.union(E::ALLOC),
                 _ => E::ANY,
             },
@@ -777,7 +770,6 @@ impl HirOp {
             | Self::InitCapture { val: src, .. }
             | Self::InitDerivedCapture { val: src, .. }
             | Self::PutGlobal { val: src, .. }
-            | Self::GetRef { env: src, .. }
             | Self::Copy(src)
             | Self::GetField { obj: src, .. }
             | Self::DeleteField { obj: src, .. }

@@ -124,7 +124,8 @@ invariants. Neither provides publisher authentication or confinement.
 
 ## Storage and portability
 
-OXBC revision 6 has a 28-byte header. Its fields in order are `OXBC`, a
+OXBC revision 7 renumbers instruction tags after removing unused operations.
+Recompile older images before loading them. The 28-byte header holds `OXBC`, a
 `u16` version, a `u16` header size, a `u32` body length, a `u64` engine
 fingerprint and a `u64` body checksum. The checksum feeds the body length
 and little-endian eight-byte words to the engine's `FxHasher`, padding

@@ -1,4 +1,4 @@
-//! The lowering's code: the symbolic-stack rules, captured bindings,
+//! Register HIR lowering, captured bindings,
 //! handlers, and the corpus. These tests check the code itself (`run_tests`
 //! runs it), and every lowered unit passes the code store's validator.
 
@@ -141,6 +141,27 @@ fn a_counted_loop_is_a_compare_jump_and_an_increment() {
             ]
         );
     }
+}
+
+#[test]
+fn checked_reads_keep_the_check_and_copy_in_one_instruction() {
+    use oxide_core::Opcode;
+    let (runtime, root) = lower(
+        "function count(box) {
+            var n = 0; let limit = box.limit;
+            try { while (n < limit) { n++; } }
+            catch (e) { return -1; }
+            return n;
+        }",
+    )
+    .unwrap();
+    let id = runtime.code().get(root).children[0];
+    let unit = runtime.code().get(id);
+    assert!(
+        unit.code.iter().any(|k| k.op == Opcode::CheckInitMov),
+        "{}",
+        runtime.disassemble(id)
+    );
 }
 
 #[test]
@@ -707,7 +728,7 @@ fn reused_lowering_plan_rpo_and_named_children_match_fresh_builds() {
 
     // Diverse functions exercising object literals (<=16 and >16 fields),
     // ConcatN chains (2-op and 4-op), IncGetElem, ToNumeric+Inc, fused
-    // compare/nullish branches, direct-store retargeting, try/catch, and
+    // compare branches, nullish branches, direct-store retargeting, try/catch, and
     // inferred/conflicting child names.
     let source = r#"
         function bigObj(a, b) {

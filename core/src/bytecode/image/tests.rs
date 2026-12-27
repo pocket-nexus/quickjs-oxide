@@ -50,10 +50,11 @@ fn rejects_invalid_relocations_and_instructions_with_valid_checksums() {
     let valid = [field, 1, 0, 0, 0];
     assert!(ScriptImage::decode(&image(valid, 1, None)).is_ok());
     for bytes in [
-        image([field, 1, 0, 0, 1], 1, None), // key outside the text table
-        image([field, 1, 0, 1, 0], 2, None), // cache ID skips site zero
-        image(valid, 1, Some(0)),            // cycle
-        image(valid, 1, Some(u32::MAX)),     // dynamic child
+        image([Opcode::ALL.len() as u8, 0, 0, 0, 0], 0, None), // first unassigned tag
+        image([field, 1, 0, 0, 1], 1, None),                   // key outside the text table
+        image([field, 1, 0, 1, 0], 2, None),                   // cache ID skips site zero
+        image(valid, 1, Some(0)),                              // cycle
+        image(valid, 1, Some(u32::MAX)),                       // dynamic child
         image([Opcode::NewRegExp as u8, 1, 0, 0, 0], 0, None), // missing literals
     ] {
         assert!(matches!(

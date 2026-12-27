@@ -152,19 +152,21 @@ check nothing.
 ## Register bytecode
 
 - An `Insn` is 8 bytes: an `Opcode`, three byte operands `a`, `b`, `c` and a
-  32-bit `imm`. Registers address a 256-register window; `LoadWide` and
-  `StoreWide` reach the registers above it.
+  32-bit `imm`. Byte operands address a 256-register window. The backend
+  spills extra locals and temporaries to scope slots.
 - Compare-jumps against a literal (`JLtI` and friends) carry an `i16` in
   `b | c << 8` and the absolute target in `imm`. The lowering materializes a
   literal outside the `i16` range. The arithmetic immediates (`AddI`, …)
   carry an `i32` in `imm`.
 - The relational compare-jumps have negated forms (`JNlt`, `JNlte`, `JNgt`,
   `JNgte`): `if (!(a < b))` is not `a >= b` when an operand is NaN.
-- A handler entry stores the register the thrown value lands in (`T(depth)`).
-- `CheckInit` carries the binding's key for the `ReferenceError` message.
+- A handler entry stores the register the thrown value lands in.
+- `CheckInit` and `CheckInitMov` carry the binding's key for the
+  `ReferenceError` message. `CheckInitMov` copies a checked local into the
+  destination on success.
 - `NewArray a, b, imm` takes its elements from the `imm` registers starting at
-  `b`, where the stack code's `ArrayFrom` left them.
-- `Swap` exchanges two registers, for cyclic stack shuffles. `DeclareGlobal`,
+  `b`.
+- `Swap` exchanges two registers, for cyclic block-edge moves. `DeclareGlobal`,
   `DeclareGlobalLet` and `DeclareGlobalConst` instantiate a script's global
   declarations; `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal` carry
   `opcode::global` flags in `b` (a function declaration's
@@ -174,9 +176,10 @@ check nothing.
   primitive key passes through inline like `ToPropertyKey`'s.
 - `GetSuperValue` and `IterStart` take their flag in `imm` (format
   `ABInt`).
-- New opcodes are appended at the end of `Opcode`: an opcode inserted in the
-  middle shifts the discriminants, changes how LLVM groups `run_at`'s arms,
-  and costs 1–6% of the instructions of every benchmark program.
+- OXBC version 7 encodes the compacted opcode table. Decoding indexes
+  `Opcode::ALL`, which also contributes to the engine fingerprint. Bump the
+  image version when renumbering tags. Append new opcodes where possible
+  and check the effect of table changes on dispatch layout and work.
 - There is one `FunctionBytecode` record per published code unit, shared by
   every closure over it. It holds the constant table and the child records'
   indices (as `Int32` values in a second value-heap range), so a live function
@@ -225,11 +228,9 @@ and caches.
 ## Bindings and cells
 
 - Bindings captured by an inner function live in *cells* (one-slot scope
-  objects). The lowering consumes the front end's finished stack code, where
-  block structure is expanded into QuickJS's `close_loc` discipline; cells
-  reproduce that discipline exactly. The binding's register holds its cell
-  (`NewCell`, `LoadCell`, `StoreCell`), the stack code's `CloseLocal` is
-  `CloseCell` (a fresh cell holding the current value: a `for (let …)`
+  objects). The register backend lowers captured HIR bindings to cells.
+  The binding's register holds its cell (`NewCell`, `LoadCell`, `StoreCell`).
+  `CloseCell` creates a fresh cell holding the current value (a `for (let …)`
   iteration), and a closure holds one cell per captured binding, listed by
   the child unit's `captures` and read with `LoadCaptured`/`StoreCaptured`.
   A function reaches its captures through its function object; a frame has
@@ -242,7 +243,7 @@ and caches.
   `Capture::Slot` for a child capturing one), held in the register after the
   window's locals, with the temporaries above it: a call's window starts at a
   temporary, so a local placed past the temporaries would be overwritten. A
-  function whose operand stack does not fit either keeps its deeper
+  function with more live temporaries than available registers keeps excess
   temporaries in slots of the same scope, reached through eight scratch
   registers above the ones that fit; a call that does not fit in the scratch
   registers is `CallSpread` over an array of its arguments.
@@ -254,7 +255,7 @@ and caches.
 
 ## Calls and frames
 
-- Calls follow the stack code's operand order: `Call a, b, c` has the callee
+- `Call a, b, c` has the callee
   in `b` and the arguments from `b + 1`, so the callee's window starts at `b`
   (its `this`, written by the call); `CallMethod` and `New` have receiver or
   callee and new.target in `b`, `b + 1`, and the window starts at `b + 1`. No
@@ -296,7 +297,7 @@ and caches.
   the handler's register (or returns it to the embedder) before anything
   allocates.
 - The opcodes no hot path runs (accessors in literals, the spill scope,
-  `arguments`, rest, `new.target`, regular-expression literals, `for-in`
+  `arguments`, rest, regular-expression literals, `for-in`
   setup, spread elements and the like) share one loop arm that calls an
   out-of-line `rare_op`, which keeps `vm::run_at` under its size gate.
 
@@ -357,8 +358,7 @@ and caches.
   rewrites (an out-of-line `rewrite_call`) into a call of their receiver;
   `vm::via` records the frames QuickJS would show for them in a backtrace.
 - `ForInNext` jumps to the loop body with a key and falls through when the
-  enumeration is exhausted, the shape of the stack code's `ForInNext` and
-  its `IfFalse`. The enumeration is a `ForInIterator` object: the key
+  enumeration is exhausted. The enumeration is a `ForInIterator` object: the key
   snapshot in its elements (index keys as `Int32`, turned into strings as
   they are yielded), the object and the count in two raw slots, the cursor
   in its payload.

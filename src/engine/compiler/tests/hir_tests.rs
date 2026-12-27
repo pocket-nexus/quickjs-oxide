@@ -676,10 +676,10 @@ fn streaming_regexp_drops_compiled_program_across_unicode_property_siblings() {
         Value::String(JsString::from_static("true,u,true,false"))
     );
 
-    // 3. Verify deterministic OXBC v6 script image round-trip.
+    // 3. Verify deterministic OXBC script image round-trip.
     let image =
         crate::engine::api::image::compile_script_image(source.as_bytes(), "unicode_siblings.js")
-            .expect("OXBC v6 image compile should succeed");
+            .expect("OXBC image compile should succeed");
     assert_eq!(
         image,
         crate::engine::api::image::compile_script_image(source.as_bytes(), "unicode_siblings.js")

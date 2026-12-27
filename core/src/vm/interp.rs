@@ -313,24 +313,15 @@ pub(super) fn frame_end(frame: &Frame, unit: &CodeUnit) -> u32 {
     end
 }
 
-/// The opcodes that no hot path runs: accessor and spill-scope accesses,
-/// `arguments`, rest parameters, `new.target`, regular-expression literals,
-/// `for-in` setup, spread elements and unsupported constructs. Kept out of the
-/// loop, which they would otherwise grow past its size gate; each writes its
-/// own result register.
+/// Infrequent operations such as spill access, method definition, rest
+/// parameters and iteration setup share one dispatch arm. Keep their result
+/// writes here to limit the size of the main loop.
 #[inline(never)]
 fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Result<(), Throw> {
     let insn = unit.resolve(insn);
     let base = frame.base as usize;
     let reg = |cx: &Cx<'_>, register: u8| cx.heap.vm.registers[base + register as usize];
     let (register, value) = match insn.op {
-        Opcode::DefineGetter | Opcode::DefineSetter => {
-            let object = reg(cx, insn.a).as_object().expect("a literal object");
-            let function = reg(cx, insn.b);
-            let setter = insn.op == Opcode::DefineSetter;
-            let flags = PropertyFlags::accessor(true, true);
-            return property::define_accessor(cx, object, insn.key(), function, setter, flags);
-        }
         Opcode::NewSpill => (insn.a, new_spill(cx, insn.imm)?),
         Opcode::ClearCell => {
             let cell = cell(reg(cx, insn.a));
@@ -351,14 +342,6 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
             (insn.a, arguments::new_arguments(cx, frame, unit, mapped)?)
         }
         Opcode::Rest => (insn.a, arguments::rest(cx, frame, unit, insn.imm as usize)?),
-        Opcode::LoadNewTarget => {
-            let target = if frame.flags & frame_flags::CONSTRUCT != 0 {
-                Value::object(frame.function)
-            } else {
-                Value::UNDEFINED
-            };
-            (insn.a, target)
-        }
         Opcode::NewRegExp => (insn.a, regexp::new_regexp(cx, frame.bytecode, insn.imm)?),
         Opcode::NewArrayK => (insn.a, new_array_constants(cx, frame.bytecode, insn)?),
         Opcode::NewObjectLit => (insn.a, new_object_literal(cx, unit, insn)?),
@@ -402,10 +385,6 @@ fn rare_op(cx: &mut Cx<'_>, frame: &Frame, unit: &CodeUnit, insn: Insn) -> Resul
         Opcode::AppendSpread => {
             let (array, index, source) = (reg(cx, insn.a), reg(cx, insn.b), reg(cx, insn.c));
             (insn.b, arguments::append_spread(cx, array, index, source)?)
-        }
-        Opcode::ThrowInternal => {
-            let message = property::key_text(cx.heap, insn.key());
-            return Err(error::throw(cx, ErrorKind::Internal, &message));
         }
         Opcode::CheckCtor => {
             if reg(cx, insn.a).is_undefined() {
@@ -2126,7 +2105,7 @@ fn top_frame(frames: &[Frame]) -> Frame {
 #[inline(never)]
 fn local_binding_error(cx: &mut Cx<'_>, insn: Insn) -> Throw {
     match insn.op {
-        Opcode::CheckInit | Opcode::CheckCellInit => {
+        Opcode::CheckInit | Opcode::CheckInitMov | Opcode::CheckCellInit => {
             key_error(cx, ErrorKind::Reference, insn, "", " is not initialized")
         }
         Opcode::ThrowConstAssign => key_error(cx, ErrorKind::Type, insn, "'", "' is read-only"),
@@ -2285,8 +2264,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
         let resume = 'restore: {
             let outcome: Result<(), Throw> = 'op: {
                 match insn.op {
-                    Opcode::Nop => continue 'dispatch,
-
                     // ---- moves and constants ----
                     Opcode::Mov => {
                         reg!(insn.a) = reg!(insn.b);
@@ -2294,16 +2271,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
                     Opcode::Swap => {
                         regs.swap(insn.a as usize, insn.b as usize);
-                        continue 'dispatch;
-                    }
-                    Opcode::LoadWide => {
-                        let value = cx.heap.vm.registers[base + insn.imm as usize];
-                        set!('dispatch, insn.a, value)
-                    }
-                    Opcode::StoreWide => {
-                        let value = reg!(insn.a);
-                        cx.heap.vm.registers[base + insn.imm as usize] = value;
-                        regs = window!();
                         continue 'dispatch;
                     }
                     Opcode::LoadInt => {
@@ -2340,6 +2307,14 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     Opcode::LoadFunction => {
                         reg!(insn.a) = Value::object(current_frame!().function);
                         continue 'dispatch;
+                    }
+                    Opcode::CheckInitMov => {
+                        let value = reg!(insn.b);
+                        if !value.is_empty() {
+                            reg!(insn.a) = value;
+                            continue 'dispatch;
+                        }
+                        Err(local_binding_error(cx, unit.resolve(*insn)))
                     }
                     Opcode::CheckInit => {
                         if !reg!(insn.a).is_empty() {
@@ -2444,23 +2419,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                             to_property_key_of(cx, x, base)
                         };
                         write!('dispatch, insn.a, result.map(PropertyKey::to_value))
-                    }
-                    Opcode::IsUndefinedOrNull => {
-                        let x = reg!(insn.b);
-                        reg!(insn.a) = Value::bool(x.is_undefined() || x.is_null());
-                        continue 'dispatch;
-                    }
-                    Opcode::IsUndefined | Opcode::TypeOfIsUndefined => {
-                        reg!(insn.a) = Value::bool(reg!(insn.b).is_undefined());
-                        continue 'dispatch;
-                    }
-                    Opcode::IsNull => {
-                        reg!(insn.a) = Value::bool(reg!(insn.b).is_null());
-                        continue 'dispatch;
-                    }
-                    Opcode::TypeOfIsFunction => {
-                        let x = reg!(insn.b);
-                        set!('dispatch, insn.a, Value::bool(ops::is_callable(cx.heap, x)))
                     }
 
                     // ---- arithmetic ----
@@ -2928,15 +2886,12 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     }
 
                     // ---- rare forms, out of line ----
-                    Opcode::DefineGetter
-                    | Opcode::DefineSetter
-                    | Opcode::NewSpill
+                    Opcode::NewSpill
                     | Opcode::ClearCell
                     | Opcode::LoadSlot
                     | Opcode::StoreSlot
                     | Opcode::NewArguments
                     | Opcode::Rest
-                    | Opcode::LoadNewTarget
                     | Opcode::NewRegExp
                     | Opcode::NewArrayK
                     | Opcode::NewObjectLit
@@ -2944,7 +2899,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::FinishObjectLit
                     | Opcode::ForInStart
                     | Opcode::AppendSpread
-                    | Opcode::ThrowInternal
                     | Opcode::CheckCtor
                     | Opcode::LoadHomeObject
                     | Opcode::ToObject
@@ -2999,7 +2953,6 @@ pub(super) fn run_at(cx: &mut Cx<'_>, start: usize) -> Result<Value, Throw> {
                     | Opcode::CopyData
                     | Opcode::CopyDataExcluded
                     | Opcode::GlobalRef
-                    | Opcode::GetRef
                     | Opcode::PutRef => {
                         let frame = current_frame!();
                         super::class::class_op(cx, &frame, unit, *insn)

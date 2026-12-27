@@ -367,25 +367,6 @@ fn class_op_rooted(
             };
             set_reg(cx, frame, insn.a, environment);
         }
-        Opcode::GetRef => {
-            let key = insn.key();
-            let environment = reg(cx, frame, insn.b);
-            let value = match environment.as_object() {
-                Some(environment) if property::has(cx, environment, key)? => {
-                    property::get(cx, Value::object(environment), key)?
-                }
-                _ if insn.c != 0 => Value::UNDEFINED,
-                _ => {
-                    return Err(binding_error(
-                        cx,
-                        ErrorKind::Reference,
-                        key,
-                        " is not defined",
-                    ));
-                }
-            };
-            set_reg(cx, frame, insn.a, value);
-        }
         Opcode::PutRef => {
             let key = insn.key();
             let (environment, value) = (reg(cx, frame, insn.a), reg(cx, frame, insn.b));

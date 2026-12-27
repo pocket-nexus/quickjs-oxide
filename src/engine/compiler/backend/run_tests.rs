@@ -1,6 +1,6 @@
-//! Programs lowered from the compiler's stack code and run by the core's
-//! loop.
+//! Compile scripts through register HIR and exercise the core interpreter.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use oxide_core::Runtime;
@@ -41,6 +41,68 @@ fn run_with(source: &str, setup: impl FnOnce(&mut Runtime)) -> (String, u64) {
         output.push_str(&format!("uncaught: {text}\n"));
     }
     (output, runtime.heap().gc().stats.collections)
+}
+
+#[test]
+fn back_edge_increments_commit_once_before_the_next_test() {
+    let source = r#"
+        function count(n, limit) {
+            let end = limit;
+            while (n < end) { n++; }
+            return n;
+        }
+        var calls = 0;
+        let obj = { valueOf() { calls++; return 4; } };
+        print(count(2147483647, 2147483648), count(-0, 2), count("2", 4));
+        print(count(obj, 6), calls, count(2n, 4n) === 4n);
+        try {
+            count({ valueOf() { if (++calls === 4) throw 42; return 4; } }, 6);
+        } catch (e) { print(e, calls); }
+    "#;
+    assert_eq!(run_on_core(source), "2147483648 2 4\n6 2 true\n42 4\n");
+}
+
+#[test]
+fn integer_masks_preserve_overflow_coercions_and_tdz_errors() {
+    let source = r#"
+        function add(x, y) { return (x + y) | 0; }
+        function sub(x) { return (x - 1) | 4; }
+        print(add(2, 3), add(2147483647, 1), sub(-2147483648), sub(1));
+        print(add("1", 2), add(-0, -0), add(Infinity, 0), add(NaN, 1));
+        var order = "";
+        function arg(mark, value) {
+            return { valueOf() { order += mark; return value; } };
+        }
+        try { add(arg("a", 1n), arg("b", 2n)); }
+        catch (e) { print(e instanceof TypeError, order); }
+        function lexical(early) { if (early) return n; let n = 7; return n; }
+        try { lexical(true); } catch (e) { print(e instanceof ReferenceError); }
+        print(lexical(false), add(3, 4));
+    "#;
+    assert_eq!(
+        run_on_core(source),
+        "5 -2147483648 2147483647 4\n12 0 0 0\ntrue ab\ntrue\n7 7\n"
+    );
+}
+
+#[test]
+fn dependent_arithmetic_keeps_signed_zero_and_coercion_order() {
+    let source = r#"
+        function chain(a,b,c,d,e) { return (d + c * (a + b)) * e; }
+        print(chain(2147483647, 1, 2, 1, 3), 1 / chain(-0, -0, 2, -0, 3));
+        print(chain(0.5, 0.5, Infinity, -Infinity, 1), chain(1, 2, 3, 4, 5));
+        var log = "";
+        function arg(k, v) { return { valueOf() { log += k; return v; } }; }
+        print(chain(1.25, 0.25, arg("c", 2), arg("d", 1), arg("e", 5)), log);
+        print(chain(1.5, 0, 2, arg("D", "4"), 2), log);
+        try { chain(1.5, 0, 2, 1, arg("E", Symbol())); }
+        catch (err) { print(err instanceof TypeError, log); }
+        print(chain(1.5, 0, 2, 1, 5));
+    "#;
+    assert_eq!(
+        run_on_core(source),
+        "12884901891 -Infinity\nNaN 65\n20 cde\n86 cdeD\ntrue cdeDE\n20\n"
+    );
 }
 
 #[test]
@@ -206,80 +268,64 @@ fn fixed_probes_print_their_recorded_outputs() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Opcodes no compiled program lowers to: the wide shuttles (locals and
-/// temporaries past the window live in spill slots), stack-code forms the
-/// compiler never emits (tail calls, `return_undef`, the fused `typeof`/nullish tests,
-/// a field-form `delete`), and `JUndefinedOrNull`, which fuses only the
-/// for-of iterator-close pattern. `core/tests/vm.rs` runs each of them from
-/// built units.
+/// Hand-built units can request tail returns. Register HIR emits ordinary calls.
 const NOT_EMITTED: &[Opcode] = &[
-    Opcode::Nop,
-    Opcode::LoadWide,
-    Opcode::StoreWide,
     Opcode::TailCall,
     Opcode::TailCallMethod,
-    Opcode::IsUndefined,
-    Opcode::IsNull,
-    Opcode::IsUndefinedOrNull,
-    Opcode::TypeOfIsUndefined,
-    Opcode::TypeOfIsFunction,
-    Opcode::DeleteField,
-    // Not emitted: a direct `eval` call lowers as a call of `eval`, which runs
-    // as indirect eval.
-    Opcode::ThrowInternal,
-    // `new.target` is a register; the opcode remains for built units.
-    Opcode::LoadNewTarget,
-    // Class constructors and methods with `super`.
-    Opcode::CheckCtor,
-    Opcode::LoadHomeObject,
-    // Accessors in literals lower through `DefineMethod` with the getter
-    // and setter flags; the opcodes remain for built units.
-    Opcode::DefineGetter,
-    Opcode::DefineSetter,
-    // A reference read through a prepared global reference, emitted only
-    // in a function that also calls `eval` directly.
-    Opcode::GetRef,
-    // `import()` needs the module host, which the corpus's scripts run
-    // without; Test262's dynamic-import tests run it.
-    Opcode::ImportCall,
+    // Spilled temporaries force pairwise Add instead of ConcatN. Swap remains
+    // reachable through multi-parameter edge moves such as `(o.x?.m)()`.
+    #[cfg(feature = "register-stress")]
+    Opcode::ConcatN,
 ];
 
-/// Opcodes only emitted on unspilled register windows:
-/// `ConcatN` falls back to pairwise `Add` whenever `layout.temps_spilled()` is true.
-/// (`Swap` remains reachable under `register-stress` through multi-parameter block
-/// edge moves such as grouped optional-chain calls `(o.x?.m)()`, which `calls.js` covers.)
-#[cfg(feature = "register-stress")]
-const NOT_EMITTED_UNDER_REGISTER_STRESS: &[Opcode] = &[Opcode::ConcatN];
+fn collect_opcodes(source: &str, seen: &mut HashSet<Opcode>) {
+    let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
+    let lowered = lower_script(&mut runtime, source).unwrap();
+    for unit in runtime.code().tree(lowered.root) {
+        seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
+    }
+}
 
-/// The corpus and probes lower to every opcode the lowering can emit, so the
-/// comparison with the recorded outputs runs each of them at least once.
+/// Check emission in both directions. An exemption must also fail the test
+/// as soon as the backend starts emitting that instruction.
 #[test]
 fn corpus_covers_every_emitted_opcode() {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for (_, source) in corpus() {
-        let mut runtime = Runtime::new(HeapLimits::default()).unwrap();
-        let lowered = lower_script(&mut runtime, &source).unwrap();
-        for unit in runtime.code().tree(lowered.root) {
-            seen.extend(runtime.code().get(unit).code.iter().map(|insn| insn.op));
-        }
+        collect_opcodes(&source, &mut seen);
     }
-    let missing: Vec<&str> = Opcode::ALL
+    // Compile the nested function without invoking import() or requiring a module host.
+    collect_opcodes(r#"function load() { return import("x"); }"#, &mut seen);
+    let missing: HashSet<_> = Opcode::ALL
         .iter()
-        .filter(|op| {
-            !seen.contains(*op) && !NOT_EMITTED.contains(op) && {
-                #[cfg(feature = "register-stress")]
-                {
-                    !NOT_EMITTED_UNDER_REGISTER_STRESS.contains(op)
-                }
-                #[cfg(not(feature = "register-stress"))]
-                {
-                    true
-                }
-            }
-        })
-        .map(|op| op.name())
+        .copied()
+        .filter(|op| !seen.contains(op))
         .collect();
-    assert!(missing.is_empty(), "not covered: {missing:?}");
+    assert_eq!(missing, NOT_EMITTED.iter().copied().collect());
+}
+
+#[test]
+fn optional_access_and_global_references_across_eval() {
+    let source = r#"
+        var count = 1;
+        function update(obj) {
+            eval("");
+            count = count + (obj?.step ?? 1);
+            return count;
+        }
+        print(update(null), update({step: 0}), update({step: 3}), update({}));
+    "#;
+    let mut seen = HashSet::new();
+    collect_opcodes(source, &mut seen);
+    for op in [
+        Opcode::JUndefinedOrNull,
+        Opcode::GlobalRef,
+        Opcode::GetGlobal,
+        Opcode::PutRef,
+    ] {
+        assert!(seen.contains(&op), "missing {op:?} in {seen:?}");
+    }
+    assert_eq!(run_on_core(source), "2 2 5 6\n");
 }
 
 /// Measurement hook for `scripts/benchmark/bench.py slopes instructions`:

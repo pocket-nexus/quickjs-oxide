@@ -34,8 +34,8 @@ pub enum Format {
     ABRange,
     /// `a` register, `imm` an index into the unit's children.
     AChild,
-    /// `a` destination, `b` callee, `c` argument count: the callee is in `b`,
-    /// the receiver in `b + 1`, the arguments in `b + 2 ..= b + 1 + c`.
+    /// `a` destination, `b` call window start, `c` argument count. The opcode
+    /// determines where the callee, receiver or new.target go in the window.
     Call,
     /// `imm` a jump target.
     Jump,
@@ -45,8 +45,6 @@ pub enum Format {
     ABJump,
     /// `a` register, `b | c << 8` an `i16` literal, `imm` a jump target.
     AShortJump,
-    /// `a` register, `imm` a register above the 8-bit window.
-    AWide,
 }
 
 macro_rules! opcodes {
@@ -81,17 +79,11 @@ macro_rules! opcodes {
 }
 
 opcodes! {
-    Nop: None,
-
     // ---- moves and constants ----
     /// `a = b`.
     Mov: AB,
-    /// Exchanges `a` and `b` (cyclic stack shuffles).
+    /// Exchanges `a` and `b` (cyclic edge moves).
     Swap: AB,
-    /// `a = register imm`, for a register above the window.
-    LoadWide: AWide,
-    /// `register imm = a`.
-    StoreWide: AWide,
     LoadInt: AInt,
     LoadConst: AConst,
     LoadUndefined: A,
@@ -119,11 +111,6 @@ opcodes! {
     Not: AB,
     TypeOf: AB,
     ToPropertyKey: AB,
-    IsUndefinedOrNull: AB,
-    IsUndefined: AB,
-    IsNull: AB,
-    TypeOfIsUndefined: AB,
-    TypeOfIsFunction: AB,
 
     // ---- binary operators: a = b op c ----
     Add: ABC,
@@ -209,11 +196,6 @@ opcodes! {
     DefineField: ABKey,
     /// `a = delete b.imm`.
     DeleteField: ABKey,
-    /// Defines the getter of own accessor `imm` of `a` as function `b`
-    /// (`get x() {}` in a literal), keeping an existing setter.
-    DefineGetter: ABKey,
-    /// Defines the setter of own accessor `imm` of `a` as function `b`.
-    DefineSetter: ABKey,
     /// `a = b[c]`.
     GetElem: ABC,
     /// `a[b] = c`.
@@ -286,9 +268,6 @@ opcodes! {
     NewArguments: AInt,
     /// `a` = an array of the arguments from index `imm` (a rest parameter).
     Rest: AInt,
-    /// `a` = new.target: the running function in a `new` call, else
-    /// `undefined`.
-    LoadNewTarget: A,
     /// `a` = a new regular expression over constants `imm` (the source) and
     /// `imm + 1` (the flags).
     NewRegExp: AConst,
@@ -301,9 +280,6 @@ opcodes! {
     /// array in `a` from index `b`, leaving the next index in `b` (a spread
     /// element).
     AppendSpread: ABC,
-    /// Throws `InternalError` whose message is the atom `imm` (a construct
-    /// outside the surface, reached at run time).
-    ThrowInternal: Key,
 
     // ---- classes, modules, iteration and suspension (out of line) ----
     /// Throws `TypeError` when `a` (the `new.target` register) is
@@ -450,9 +426,6 @@ opcodes! {
     /// `a` = the environment holding global `imm`: the lexical one, the
     /// global object, or `undefined` when unresolvable.
     GlobalRef: AKey,
-    /// `a` = binding `imm` of environment `b` (a `ReferenceError` if
-    /// missing; `undefined` with `c` 1).
-    GetRef: ABKey,
     /// Binding `imm` of environment `a` = `b`.
     PutRef: ABKey,
 
@@ -514,6 +487,8 @@ opcodes! {
     InitField: ABKey,
     /// Publishes the completed shape at the NewObjectLit instruction `imm`.
     FinishObjectLit: AInt,
+    /// `a = b` after checking `b` for the TDZ marker. The key names the binding.
+    CheckInitMov: ABKey,
 }
 
 /// The flags of `CheckGlobalVar`, `DeclareGlobal` and `DefineGlobal`, in
@@ -553,7 +528,6 @@ impl Opcode {
                 | Opcode::Throw
                 | Opcode::ThrowConstAssign
                 | Opcode::ThrowReference
-                | Opcode::ThrowInternal
         )
     }
 }
