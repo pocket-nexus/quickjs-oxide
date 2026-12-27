@@ -242,8 +242,6 @@ fn lower_streaming_tree_inner(
         filename,
         ..TreeCache::default()
     };
-    let in_module = tree.module.is_some();
-
     let mark = runtime.heap_mut().roots().mark();
     let result = (|| {
         let mut constants = FxHashMap::default();
@@ -252,7 +250,7 @@ fn lower_streaming_tree_inner(
             runtime,
             tree,
             0,
-            in_module,
+            false,
             None,
             None,
             &source,
@@ -673,7 +671,7 @@ fn lower_streaming_node(
     runtime: &mut Compiler<'_>,
     tree: &mut HirTree<'_>,
     func_id: FunctionId,
-    in_module: bool,
+    ancestor_eval: bool,
     parent_summary: Option<&ParentCaptureSummary>,
     inferred_name: Option<JsString>,
     source: &crate::source::text::SourceText,
@@ -847,9 +845,12 @@ fn lower_streaming_node(
         (cpl, named)
     };
 
-    // Resolution consumes the skeleton's eval-chain flag. Keep only the
-    // decision, never the cache, until this function reaches lowering.
-    let allow_sccp = !in_module && !tree.func(func_id).resolved_refs.has_direct_eval_chain();
+    // Pass 2 may have no resolution cache. Carry the decision through
+    // both child traversal paths before consuming any outline.
+    let in_module = tree.module.is_some();
+    let outline = tree.func(func_id);
+    let in_eval_chain =
+        ancestor_eval || outline.has_direct_eval || matches!(outline.kind, FunctionKind::Eval(_));
     // Helper: materialize + resolve + verify ONLY `func_id`'s single `HirFunction`.
     let materialize_and_resolve = |tree: &mut HirTree<'_>,
                                    skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)>|
@@ -902,7 +903,7 @@ fn lower_streaming_node(
                 runtime,
                 tree,
                 child.id,
-                in_module,
+                in_eval_chain,
                 my_summary.as_ref(),
                 child_inferred,
                 source,
@@ -962,7 +963,7 @@ fn lower_streaming_node(
                 runtime,
                 tree,
                 child.id,
-                in_module,
+                in_eval_chain,
                 Some(&my_summary),
                 child_inferred,
                 source,
@@ -1025,7 +1026,7 @@ fn lower_streaming_node(
         inferred_name,
         named_children,
         is_script,
-        allow_sccp,
+        !in_module && !in_eval_chain,
     )
     .map_err(CompileTreeError::Lower)?;
     drop(function);

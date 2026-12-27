@@ -232,6 +232,9 @@ fn differential_execution_preserves_effects_and_javascript_numbers() {
         "function f(p){let x=0; if(p)x=0; return [-x,x*(-3),x/x]}
          f(true).every((v,i)=>i===2 ? Number.isNaN(v) : Object.is(v,-0))",
         "function f(p){let x=2147483647; if(p)x=2147483647;return x+1} f(true)===2147483648",
+        "function f(p){let x=1; if(p)x=1; let y=x<<-1;
+          return [y,-y,y>>-1,y>>33,x<<33,x<<64,y>>>0]}
+         f(true).join(',')==='-2147483648,2147483648,-1,-1073741824,2,1,2147483648'",
         "function f(p){let x=1; if(p)x=1;return x+1n}
          let ok=false;try{f(1)}catch(e){ok=e instanceof TypeError} ok",
         "function f(p){let x=null; if(p)x=null;return x?.a ?? 9} f(true)===9 && f(false)===9",
@@ -245,6 +248,8 @@ fn differential_execution_preserves_effects_and_javascript_numbers() {
         "function f(p){let x=1; if(p)x=1; let n=0; let o=new Proxy({}, {get(){n++;return 4}});
          return x + o.v + n} f(true)===6",
         "function f(p){let n=0; for(let i=0;i<2;i++){if(p && i) return x; let x=3; n+=x}
+         return n} let ok=false; try{f(1)}catch(e){ok=e instanceof ReferenceError} ok && f(0)===6",
+        "function f(p){let n=0; for(let i=0;i<2;i++){if(p && i)x=4; let x=3; n+=x}
          return n} let ok=false; try{f(1)}catch(e){ok=e instanceof ReferenceError} ok && f(0)===6",
         "function f(p){let a=1; if(p)return x+a; let x=3; return x+a}
          let ok=false;try{f(1)}catch(e){ok=e instanceof ReferenceError} ok && f(0)===4",
@@ -299,6 +304,11 @@ fn pruning_cannot_change_inherited_error_positions() {
 
 #[test]
 fn equal_targets_still_merge_distinct_edge_arguments() {
+    check_equal_targets(false);
+    check_equal_targets(true);
+}
+
+fn check_equal_targets(nullish: bool) {
     let mut tree = compile_script_for_test("function f(p) { var x; }").unwrap();
     let f = tree.func_mut(1);
     f.next_vreg = 5;
@@ -315,12 +325,22 @@ fn equal_targets_still_merge_distinct_edge_arguments() {
                 (VReg(2), HirOp::False),
                 (VReg(3), HirOp::GetArg(0)),
             ],
-            HirTerminator::Branch {
-                cond: VReg(3),
-                then_block: BlockId(1),
-                then_args,
-                else_block: BlockId(1),
-                else_args,
+            if nullish {
+                HirTerminator::BranchNullish {
+                    val: VReg(3),
+                    nullish_block: BlockId(1),
+                    nullish_args: then_args,
+                    non_nullish_block: BlockId(1),
+                    non_nullish_args: else_args,
+                }
+            } else {
+                HirTerminator::Branch {
+                    cond: VReg(3),
+                    then_block: BlockId(1),
+                    then_args,
+                    else_block: BlockId(1),
+                    else_args,
+                }
             },
         ),
         join,
@@ -367,4 +387,102 @@ fn size_limits_apply_even_to_unreachable_instructions() {
         optimize_on_demand(f, &[false], SsaBudget::default()).folded_constants,
         1
     );
+}
+
+#[test]
+fn module_child_with_a_live_import_bypasses_propagation() {
+    let source = SourceText::from_utf8(
+        "import {live} from 'dep'; export function f(p){let x=1; if(p)x=1; return x+1+live}",
+    );
+    let lower = || {
+        let tree =
+            compile_module_outline(&source, JsString::try_from_utf8("m.js").unwrap()).unwrap();
+        let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+        let (_, root) =
+            lower_streaming_module_into(&mut runtime.compiler(), tree, DebugInfoMode::Full)
+                .unwrap();
+        runtime
+            .code()
+            .tree(root)
+            .into_iter()
+            .map(|id| runtime.disassemble(id))
+            .find(|s| s.starts_with("f:"))
+            .unwrap()
+    };
+    let off = without(lower);
+    assert!(off.contains("CheckInit"), "{off}");
+    assert_eq!(off, lower());
+}
+
+#[test]
+fn eval_ancestor_survives_a_missing_resolution_cache() {
+    // Pass 2 can fall back to full resolution. This must not change admission.
+    let source = SourceText::from_utf8(
+        "function g(){ eval('0'); return function f(p){let x=1; if(p)x=1; return x+1} }",
+    );
+    let lower = || {
+        let mut tree = compile_script_outline(&source, "eval.js").unwrap();
+        tree.func_mut(2).resolved_refs = Default::default();
+        let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+        let lowered =
+            lower_streaming_tree_into(&mut runtime.compiler(), tree, DebugInfoMode::Full).unwrap();
+        runtime
+            .code()
+            .tree(lowered.root)
+            .into_iter()
+            .map(|id| runtime.disassemble(id))
+            .find(|s| s.starts_with("f:"))
+            .unwrap()
+    };
+    let off = without(lower);
+    assert!(off.contains("Add"));
+    assert_eq!(off, lower());
+}
+
+#[test]
+fn fused_comparison_can_override_a_later_marker() {
+    // Synthetic HIR: unlike today's parser, place a second site after the
+    // comparison. A fused branch resets the emitter to the comparison site.
+    let run = |optimize: bool, tail: bool| {
+        let mut tree = compile_script_for_test(
+            "function f(){var x=1; if(x===1)return missing.foo; return missing.bar}
+             let s;try{f()}catch(e){s=e.stack} s",
+        )
+        .unwrap();
+        let f = tree.func_mut(1);
+        for b in &mut f.blocks {
+            b.term_site = HirInsn::NO_SITE;
+            for i in &mut b.ops {
+                i.site = HirInsn::NO_SITE;
+            }
+        }
+        let b = &mut f.blocks[0];
+        let test = b.ops.last_mut().unwrap();
+        assert!(matches!(test.op, HirOp::Compare { .. }));
+        test.site = 18;
+        if tail {
+            let mut literal = HirInsn::new(VReg(f.next_vreg), None, HirOp::ConstInt(0));
+            f.next_vreg += 1;
+            literal.site = 23;
+            b.ops.push(literal);
+        } else {
+            b.term_site = 23;
+        }
+        verify_function(f).unwrap();
+        if optimize {
+            optimize_on_demand(f, &[false], SsaBudget::default());
+            verify_function(f).unwrap();
+        }
+        let mut runtime = oxide_core::Runtime::new(oxide_core::RuntimeOptions::default()).unwrap();
+        let lowered =
+            backend::lower_hir_tree_into(&mut runtime.compiler(), tree, DebugInfoMode::Full)
+                .unwrap();
+        let value = runtime.run_script(lowered.function).unwrap();
+        runtime.heap().string_text(value.as_string().unwrap())
+    };
+    for tail in [false, true] {
+        let off = run(false, tail);
+        assert!(off.contains("at f (<input>:1:19)"), "{off}");
+        assert_eq!(off, run(true, tail), "tail={tail}");
+    }
 }

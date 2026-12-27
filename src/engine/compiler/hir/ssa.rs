@@ -139,8 +139,20 @@ fn candidates(f: &HirFunction, captured: &[bool]) -> u64 {
             return 0;
         }
         let mut literal = None;
-        for insn in &block.ops {
+        for (index, insn) in block.ops.iter().enumerate() {
             match insn.op {
+                // A fused branch restores the comparison's site. Only
+                // admit it when that is also the block's final marker,
+                // regardless of whether lowering chooses to fuse.
+                HirOp::Compare { .. }
+                | HirOp::Unary {
+                    op: UnaryOp::IsUndefinedOrNull,
+                    ..
+                } if matches!(block.term, HirTerminator::Branch { cond, .. } if cond == insn.dst)
+                    && (index + 1 != block.ops.len() || block.term_site != HirInsn::NO_SITE) =>
+                {
+                    return 0;
+                }
                 HirOp::GetLocal { local, .. } => reads |= 1u64 << local,
                 // Even a dynamic initializer can prove later TDZ checks redundant.
                 HirOp::InitLocal { local, .. } => {

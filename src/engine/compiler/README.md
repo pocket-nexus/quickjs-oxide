@@ -55,6 +55,9 @@ initialized values. The solver meets executable edges, including back edges,
 and revisits all reachable users after changes. Only a fixed point permits
 rewriting primitive operations, branches and redundant TDZ checks. Before
 pruning, inherited source markers are pinned in the original emission order.
+Branches whose comparison could restore a different source marker during
+fusion also bypass the pass. The eval ancestry flag travels with the
+streaming traversal even when resolution falls back to an empty cache.
 
 The default limits are 64 blocks, 32 locals, 512 virtual registers, 768
 operations, 2,048 lattice cells and 8,192 work units per function. Work covers
