@@ -519,3 +519,145 @@ fn throw_internal_names_the_construct() {
     );
     runtime.release(handle);
 }
+
+#[test]
+fn consecutive_planned_calls_preserve_poll_interrupts_and_stack_limits() {
+    // 1. Consecutive GetField+Mov+CallMethod calls still decrement poll per
+    //    call and fire InternalError: interrupted without loop backedges.
+    struct Stop;
+    impl oxide_core::host::Host for Stop {
+        fn interrupt(&mut self) -> bool {
+            true
+        }
+    }
+    let mut rt = runtime();
+    rt.set_host(Box::new(Stop));
+    let m = rt.heap_mut().property_key_pinned("m").unwrap();
+    let leaf = publish(&mut rt, layout(2), |b| {
+        b.a_int(Opcode::LoadInt, 1, 1);
+        b.a(Opcode::Return, 1);
+    });
+    let mut root_layout = layout(6);
+    root_layout.children = vec![leaf];
+    let root = publish(&mut rt, root_layout, |b| {
+        b.a_count(Opcode::NewObject, 1, 1);
+        b.a_child(Opcode::MakeClosure, 2, 0);
+        b.ab_key(Opcode::SetField, 1, 2, m);
+        // 600 pairs = 1200 consecutive CallMethod calls, exceeding INTERRUPT_INTERVAL (1000).
+        for _ in 0..600 {
+            b.ab_key(Opcode::GetField, 4, 1, m);
+            b.ab(Opcode::Mov, 3, 1);
+            b.call(Opcode::CallMethod, 5, 3, 0);
+            b.ab_key(Opcode::GetField, 4, 1, m);
+            b.ab(Opcode::Mov, 3, 1);
+            b.call(Opcode::CallMethod, 5, 3, 0);
+        }
+        b.a(Opcode::Return, 5);
+    });
+    let thrown = run(&mut rt, root).unwrap_err();
+    assert_eq!(rt.display(thrown.0).unwrap(), "InternalError: interrupted");
+
+    // 2. When the second call in a consecutive CallMethod pair exceeds the
+    //    stack limit, Call 1 (a real CallPlan::Update BitXor) must execute
+    //    exactly once: skipping leaves x=10, replaying twice flips x back to
+    //    10, and only exact single execution leaves observable OBS.x == 11.
+    let mut rt = runtime();
+    rt.set_stack_limit(4096);
+    let x = rt.heap_mut().property_key_pinned("x").unwrap();
+    let first_m = rt.heap_mut().property_key_pinned("first").unwrap();
+    let second_m = rt.heap_mut().property_key_pinned("second").unwrap();
+    let mask_key = rt.heap_mut().property_key_pinned("MASK").unwrap();
+    let obs_key = rt.heap_mut().property_key_pinned("OBS").unwrap();
+    // Exact 4-instruction CallPlan::Update body: this.x = this.x ^ MASK.
+    let toggle_x = publish(&mut rt, layout(3), |b| {
+        b.ab_key(Opcode::GetField, 1, 0, x);
+        b.a_key(Opcode::GetGlobal, 2, mask_key);
+        b.abc(Opcode::BitXor, 1, 1, 2);
+        b.ab_key(Opcode::SetField, 0, 1, x);
+        b.op(Opcode::ReturnUndefined);
+    });
+    assert_eq!(
+        rt.units()
+            .get(toggle_x)
+            .instructions()
+            .map(|i| i.op)
+            .collect::<Vec<_>>(),
+        vec![
+            Opcode::GetField,
+            Opcode::GetGlobal,
+            Opcode::BitXor,
+            Opcode::SetField,
+            Opcode::ReturnUndefined,
+        ]
+    );
+    let huge = publish(&mut rt, layout(5000), |b| {
+        b.a_int(Opcode::LoadInt, 1, 7);
+        b.a(Opcode::Return, 1);
+    });
+    let mut root_layout = layout(8);
+    root_layout.children = vec![toggle_x, huge];
+    let root = publish(&mut rt, root_layout, |b| {
+        // MASK = 1
+        b.a_int(Opcode::LoadInt, 2, 1);
+        b.a_key(Opcode::DefineGlobal, 2, mask_key);
+        // OBS = { x: 10, first: toggle_x, second: huge }
+        b.a_count(Opcode::NewObject, 1, 3);
+        b.a_int(Opcode::LoadInt, 2, 10);
+        b.ab_key(Opcode::SetField, 1, 2, x);
+        b.a_child(Opcode::MakeClosure, 2, 0);
+        b.ab_key(Opcode::SetField, 1, 2, first_m);
+        b.a_child(Opcode::MakeClosure, 2, 1);
+        b.ab_key(Opcode::SetField, 1, 2, second_m);
+        b.a_key(Opcode::DefineGlobal, 1, obs_key);
+
+        // Warmup 1 (fills ICs): 10 ^ 1 = 11.
+        b.ab_key(Opcode::GetField, 4, 1, first_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        // Warmup 2 (hits CallPlan::Update): 11 ^ 1 = 10.
+        b.ab_key(Opcode::GetField, 4, 1, first_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        // Tested pair: Call 1 hits CallPlan::Update (10 ^ 1 = 11), Call 2 overflows.
+        b.ab_key(Opcode::GetField, 4, 1, first_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        b.ab_key(Opcode::GetField, 4, 1, second_m);
+        b.ab(Opcode::Mov, 3, 1);
+        b.call(Opcode::CallMethod, 5, 3, 0);
+        b.a(Opcode::Return, 5);
+    });
+    let thrown = run(&mut rt, root).unwrap_err();
+    assert_eq!(
+        rt.display(thrown.0).unwrap(),
+        "InternalError: stack overflow"
+    );
+    // Verify CallPlan::Update actually hit inline ICs during Warmup 2 and Call 1.
+    if let Some(stats) = rt.heap().ics().stats() {
+        use oxide_core::vm::ic::IcKind;
+        assert!(
+            stats.mono_hits[IcKind::Get as usize] >= 2,
+            "expected CallPlan::Update Get hits, got {:?}",
+            stats.mono_hits
+        );
+        assert!(
+            stats.mono_hits[IcKind::Global as usize] >= 2,
+            "expected CallPlan::Update Global hits, got {:?}",
+            stats.mono_hits
+        );
+        assert!(
+            stats.mono_hits[IcKind::Set as usize] >= 2,
+            "expected CallPlan::Update Set hits, got {:?}",
+            stats.mono_hits
+        );
+    }
+    // Read back observable OBS.x after stack-overflow unwind: must be 11
+    // (10 -> 11 -> 10 -> 11). Both skipping Call 1 and replaying Call 1 twice
+    // would produce 10 and fail this assertion.
+    let read_obs = publish(&mut rt, layout(4), |b| {
+        b.a_key(Opcode::GetGlobal, 1, obs_key);
+        b.ab_key(Opcode::GetField, 2, 1, x);
+        b.a(Opcode::Return, 2);
+    });
+    assert_eq!(run(&mut rt, read_obs), Ok(Value::int32(11)));
+}

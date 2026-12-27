@@ -641,6 +641,495 @@ fn read_only_call_plans_fall_back_on_accessor_invalidation_and_coercion() {
     assert_eq!(result, Value::Bool(true));
 }
 
+fn assert_named_unit_opcodes(
+    runtime: &Runtime,
+    name: &str,
+    expected: &[oxide_core::bytecode::Opcode],
+) {
+    // `register-stress` deliberately inserts `NewSpill`/`LoadSlot`/`StoreSlot`
+    // into every function, which changes exact opcode sequences.
+    #[cfg(feature = "register-stress")]
+    {
+        let _ = (runtime, name, expected);
+    }
+    #[cfg(not(feature = "register-stress"))]
+    {
+        let inner = runtime.shared.inner.borrow();
+        let matches: Vec<Vec<oxide_core::bytecode::Opcode>> = inner
+            .core
+            .code()
+            .units()
+            .filter(|(_, unit)| unit.debug_name.as_ref() == name)
+            .map(|(_, unit)| unit.instructions().map(|i| i.op).collect())
+            .collect();
+        assert!(
+            matches.iter().any(|ops| ops.as_slice() == expected),
+            "expected static unit `{name}` with opcodes {expected:?}, found {matches:?}"
+        );
+    }
+}
+
+fn ic_mono_and_fills(runtime: &Runtime) -> Option<([u64; 5], [u64; 5])> {
+    let inner = runtime.shared.inner.borrow();
+    let stats = inner.core.heap().ics().stats()?;
+    Some((stats.mono_hits, stats.fills))
+}
+
+fn line_of(source: &str, needle: &str) -> usize {
+    let matches: Vec<usize> = source
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| line.contains(needle).then_some(idx + 1))
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one line matching `{needle}`, found {matches:?}"
+    );
+    matches[0]
+}
+
+#[test]
+fn call_plan_miss_fallback_recovers_after_method_replacement_and_isolates_sites() {
+    use oxide_core::bytecode::Opcode::*;
+    let runtime = Runtime::new();
+    if Runtime::GC_STRESS_AVAILABLE {
+        runtime.set_gc_stress(Some(1)).unwrap();
+    }
+    let result = runtime
+        .context()
+        .eval(
+            "function Boxed(arr) { this.elms = arr; }
+             Boxed.prototype.take = function take() { return this.elms.pop(); };
+             function Plannable(v) { this.v = v; }
+             Plannable.prototype.pop = function popField() { return this.v; };
+             function siteA(b) { return b.take(); }
+             function siteB(b) { return b.take(); }
+             var failing = new Boxed([]);
+             var working = new Boxed(new Plannable(7));
+             var sum = 0;
+             // Drive siteA through repeated misses on native Array.prototype.pop
+             // while siteB calls the same Delegate callee with a plannable JS method.
+             for (var i = 0; i < 600; ++i) {
+               failing.elms.push(i & 3);
+               sum += siteA(failing) + siteB(working);
+             }
+             // Swap failing.elms to a plannable object and verify siteA recovers.
+             failing.elms = new Plannable(11);
+             var recovered = 0;
+             for (var j = 0; j < 400; ++j) {
+               recovered += siteA(failing);
+             }
+             // Also verify target-switching between accessor and plain receivers.
+             var getterCalls = 0;
+             var acc = { get x() { ++getterCalls; return 5; } };
+             var plain = { x: 2 };
+             function readX(o) { return o.x; }
+             var accSum = 0;
+             for (var k = 0; k < 320; ++k) {
+               accSum += readX(k < 200 ? acc : plain);
+             }
+             sum === (600 / 4) * (0 + 1 + 2 + 3) + 600 * 7
+               && recovered === 400 * 11
+               && getterCalls === 200
+               && accSum === 200 * 5 + 120 * 2;",
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+    assert_named_unit_opcodes(&runtime, "take", &[GetField, GetField, CallMethod, Return]);
+    assert_named_unit_opcodes(&runtime, "popField", &[GetField, Return]);
+    assert_named_unit_opcodes(&runtime, "readX", &[GetField, Return]);
+}
+
+#[test]
+fn call_plan_merged_guards_preserve_replacement_accessors_proxies_and_write_once() {
+    use oxide_core::bytecode::Opcode::*;
+    use oxide_core::vm::ic::IcKind;
+    let runtime = Runtime::new();
+    if Runtime::GC_STRESS_AVAILABLE {
+        runtime.set_gc_stress(Some(1)).unwrap();
+    }
+    let opts = EvalOptions::new("call-plan-guards.js");
+    let setup = "\
+var Dir = { FORWARD: 1, BACKWARD: -1 };
+function Constraint(v1, v2, dir) {
+  this.v1 = v1; this.v2 = v2; this.direction = dir;
+}
+Constraint.prototype.input = function selectInput() {
+  return this.direction == Dir.FORWARD ? this.v1 : this.v2;
+};
+Constraint.prototype.output = function selectOutput() {
+  return this.direction == Dir.FORWARD ? this.v2 : this.v1;
+};
+Constraint.prototype.execute = function execute() {
+  this.output().value = this.input().value;
+};
+function callTwoExecutes(c1, c2) {
+  c1.execute();
+  c2.execute();
+}
+var MASK = 2;
+function runChain(o) {
+  o.step1();
+  return o.step2();
+}
+var H = 4, S = 2, NOT_H = ~H;
+function bitTest(o) {
+  return (o.a & H) != 0 || o.b == S;
+}
+function Flag(s) { this.state = s; }
+Flag.prototype.clear = function flagClear() {
+  this.state = this.state & NOT_H;
+};
+var a = { value: 10 }, b = { value: 0 };
+var c = new Constraint(a, b, Dir.FORWARD);
+var bt = { a: 0, b: 2 };
+var f = new Flag(7);
+var chainObj = {
+  state: 1,
+  step1: function step1Xor() { this.state = this.state ^ MASK; },
+  step2: function step2Read() { return this.state; }
+};
+// Warm all ICs once before measuring hot CallPlan hits.
+function runTransferLoop() {
+  for (var i = 0; i < 20; ++i) { a.value = i; c.execute(); }
+  return b.value === 19;
+}
+function runUpdateLoop() {
+  var okU = true;
+  for (var i = 0; i < 20; ++i) { f.state = 7; f.clear(); okU = okU && f.state === 3; }
+  return okU;
+}
+function runBitTestLoop() {
+  var okB = true;
+  for (var i = 0; i < 20; ++i) { okB = okB && bitTest(bt) === true; }
+  return okB;
+}
+runTransferLoop();
+runUpdateLoop();
+runBitTestLoop();
+runChain(chainObj);
+";
+    let exec_line = line_of(setup, "this.output().value = this.input().value;");
+    let c1_line = line_of(setup, "c1.execute();");
+    let c2_line = line_of(setup, "c2.execute();");
+    let step1_line = line_of(setup, "o.step1();");
+    let step2_line = line_of(setup, "return o.step2();");
+    assert_eq!(c2_line, c1_line + 1);
+    assert_eq!(step2_line, step1_line + 1);
+
+    let ctx = runtime.context();
+    ctx.eval_with_options(setup, &opts).unwrap();
+
+    // Verify every optimized function compiled to the exact recognized CallPlan pattern
+    // (in particular `flagClear` uses `NOT_H` so it matches the 4-instruction Update pattern
+    // rather than emitting `BitNot`).
+    assert_named_unit_opcodes(
+        &runtime,
+        "execute",
+        &[
+            GetField,
+            Mov,
+            CallMethod,
+            GetField,
+            Mov,
+            CallMethod,
+            GetField,
+            SetField,
+            ReturnUndefined,
+        ],
+    );
+    assert_named_unit_opcodes(
+        &runtime,
+        "selectInput",
+        &[
+            GetField, GetGlobal, GetField, JNeq, GetField, Jmp, GetField, Return,
+        ],
+    );
+    assert_named_unit_opcodes(
+        &runtime,
+        "selectOutput",
+        &[
+            GetField, GetGlobal, GetField, JNeq, GetField, Jmp, GetField, Return,
+        ],
+    );
+    assert_named_unit_opcodes(
+        &runtime,
+        "bitTest",
+        &[
+            GetField, GetGlobal, BitAnd, LoadInt, Neq, JTrue, GetField, GetGlobal, Eq, Return,
+        ],
+    );
+    assert_named_unit_opcodes(
+        &runtime,
+        "flagClear",
+        &[GetField, GetGlobal, BitAnd, SetField, ReturnUndefined],
+    );
+    assert_named_unit_opcodes(
+        &runtime,
+        "step1Xor",
+        &[GetField, GetGlobal, BitXor, SetField, ReturnUndefined],
+    );
+
+    // Measure hot CallPlan IC hits with zero new fills to prove the optimized paths ran.
+    let before_transfer = ic_mono_and_fills(&runtime);
+    assert_eq!(ctx.eval("runTransferLoop()").unwrap(), Value::Bool(true));
+    if let (Some((m0, f0)), Some((m1, f1))) = (before_transfer, ic_mono_and_fills(&runtime)) {
+        // Each Transfer(Select, Select) hit records 9 Get, 2 Global, 1 Set mono hits.
+        assert!(m1[IcKind::Get as usize] - m0[IcKind::Get as usize] >= 20 * 9);
+        assert!(m1[IcKind::Global as usize] - m0[IcKind::Global as usize] >= 20 * 2);
+        assert!(m1[IcKind::Set as usize] - m0[IcKind::Set as usize] >= 20);
+        assert_eq!(f1[IcKind::Get as usize], f0[IcKind::Get as usize]);
+        assert_eq!(f1[IcKind::Set as usize], f0[IcKind::Set as usize]);
+    }
+
+    let before_update = ic_mono_and_fills(&runtime);
+    assert_eq!(ctx.eval("runUpdateLoop()").unwrap(), Value::Bool(true));
+    if let (Some((m0, f0)), Some((m1, f1))) = (before_update, ic_mono_and_fills(&runtime)) {
+        assert!(m1[IcKind::Get as usize] - m0[IcKind::Get as usize] >= 20);
+        assert!(m1[IcKind::Global as usize] - m0[IcKind::Global as usize] >= 20);
+        assert!(m1[IcKind::Set as usize] - m0[IcKind::Set as usize] >= 20);
+        assert_eq!(f1[IcKind::Get as usize], f0[IcKind::Get as usize]);
+        assert_eq!(f1[IcKind::Set as usize], f0[IcKind::Set as usize]);
+    }
+
+    let before_bt = ic_mono_and_fills(&runtime);
+    assert_eq!(ctx.eval("runBitTestLoop()").unwrap(), Value::Bool(true));
+    if let (Some((m0, f0)), Some((m1, f1))) = (before_bt, ic_mono_and_fills(&runtime)) {
+        assert!(m1[IcKind::Get as usize] - m0[IcKind::Get as usize] >= 20 * 2);
+        assert!(m1[IcKind::Global as usize] - m0[IcKind::Global as usize] >= 20 * 2);
+        assert_eq!(f1[IcKind::Get as usize], f0[IcKind::Get as usize]);
+    }
+
+    // 1. Replace input() on the prototype and output() on the instance.
+    let checks = format!(
+        "var ok = true;
+         var altCalls = 0;
+         var alt = {{ value: 77 }};
+         Constraint.prototype.input = function () {{ ++altCalls; return alt; }};
+         c.execute();
+         ok = ok && b.value === 77 && altCalls === 1;
+
+         Constraint.prototype.input = function selectInput2() {{
+           return this.direction == Dir.FORWARD ? this.v1 : this.v2;
+         }};
+         for (var i = 0; i < 10; ++i) {{ a.value = 100 + i; c.execute(); }}
+         ok = ok && b.value === 109;
+         var otherOut = {{ value: 0 }};
+         c.output = function () {{ return otherOut; }};
+         a.value = 123;
+         c.execute();
+         ok = ok && otherOut.value === 123 && b.value === 109;
+         delete c.output;
+
+         // 2. Setter on output().value throws on second call in callTwoExecutes:
+         //    verify Call 1 commits once, Call 2 setter runs once, and stack reports
+         //    exact file+line of execute ({exec_line}) and callTwoExecutes's second
+         //    line ({c2_line}), NOT its first line ({c1_line}).
+         var setCalls = 0;
+         var throwingOut = {{}};
+         Object.defineProperty(throwingOut, 'value', {{
+           set: function (v) {{ ++setCalls; throw new RangeError('boom:' + v); }}
+         }});
+         var c2 = new Constraint({{ value: 55 }}, throwingOut, Dir.FORWARD);
+         a.value = 88;
+         try {{ callTwoExecutes(c, c2); ok = false; }} catch (e) {{
+           var st = String(e.stack);
+           ok = ok
+             && e instanceof RangeError
+             && e.message === 'boom:55'
+             && setCalls === 1
+             && b.value === 88
+             && st.indexOf('at execute (call-plan-guards.js:{exec_line}:') !== -1
+             && st.indexOf('at callTwoExecutes (call-plan-guards.js:{c2_line}:') !== -1
+             && st.indexOf('call-plan-guards.js:{c1_line}:') === -1;
+         }}
+
+         // 3. Proxy receiver on delegated/transfer calls observes get traps.
+         var trapLog = [];
+         var target = new Constraint({{ value: 33 }}, {{ value: 0 }}, Dir.FORWARD);
+         var proxy = new Proxy(target, {{
+           get: function (t, prop, r) {{
+             trapLog.push(String(prop));
+             return Reflect.get(t, prop, t);
+           }}
+         }});
+         proxy.execute();
+         ok = ok && target.v2.value === 33 && trapLog.indexOf('execute') !== -1;
+
+         // 4. Consecutive CallMethod calls in runChain:
+         //    (a) Call 1 commits once, Call 2 throws at exact line {step2_line} (not {step1_line}).
+         for (var i = 0; i < 10; ++i) {{
+           chainObj.state = 1;
+           ok = ok && runChain(chainObj) === 3;
+         }}
+         var origStep1 = chainObj.step1;
+         var writeLog = 0;
+         chainObj.state = 0;
+         chainObj.step1 = function () {{ ++writeLog; this.state = 9; }};
+         chainObj.step2 = function () {{ throw new Error('second-failed'); }};
+         try {{ runChain(chainObj); ok = false; }} catch (e) {{
+           var st2 = String(e.stack);
+           ok = ok
+             && e.message === 'second-failed'
+             && writeLog === 1
+             && chainObj.state === 9
+             && st2.indexOf('at runChain (call-plan-guards.js:{step2_line}:') !== -1
+             && st2.indexOf('call-plan-guards.js:{step1_line}:') === -1;
+         }}
+         //    (b) Call 1 = planned Update BitXor (`1 ^ 2 = 3`), Call 2 getter throws:
+         //        skipping or replaying Call 1 twice both leave state === 1; only exact
+         //        single execution leaves state === 3, and stack reports line {step2_line}.
+         chainObj.state = 1;
+         chainObj.step1 = origStep1;
+         var step2Calls = 0;
+         Object.defineProperty(chainObj, 'step2', {{
+           get: function () {{ ++step2Calls; throw new TypeError('getter-step2'); }}
+         }});
+         try {{ runChain(chainObj); ok = false; }} catch (e) {{
+           var st3 = String(e.stack);
+           ok = ok
+             && e instanceof TypeError
+             && e.message === 'getter-step2'
+             && step2Calls === 1
+             && chainObj.state === 3
+             && st3.indexOf('at runChain (call-plan-guards.js:{step2_line}:') !== -1
+             && st3.indexOf('call-plan-guards.js:{step1_line}:') === -1;
+         }}
+
+         // 5. BitTestOrCompare dual-field transitions + Flag.clear Update accessor invalidation.
+         bt.b = 3;
+         ok = ok && bitTest(bt) === false;
+         bt.a = 4;
+         ok = ok && bitTest(bt) === true;
+
+         var updateWrites = 0;
+         Object.defineProperty(f, 'state', {{
+           get: function () {{ return 7; }},
+           set: function (v) {{ ++updateWrites; if (v !== 3) throw new Error('bad:' + v); }}
+         }});
+         f.clear();
+         ok = ok && updateWrites === 1;
+         ok;"
+    );
+    assert_eq!(ctx.eval(&checks).unwrap(), Value::Bool(true));
+
+    // Also verify uncaught structured exception stack via RuntimeError::Exception + thrown_summary.
+    let err = ctx.eval("callTwoExecutes(c, c2);").unwrap_err();
+    let RuntimeError::Exception(exc) = err else {
+        panic!("expected RangeError exception, got {err:?}");
+    };
+    let stack_key =
+        super::PropertyKey::from_js_string(crate::engine::value::JsString::from_static("stack"));
+    let stack = ctx
+        .get_property(exc.as_object().unwrap(), &stack_key)
+        .unwrap();
+    let stack_text = ctx.to_js_string(&stack).unwrap().to_utf8_lossy();
+    assert!(
+        stack_text.contains(&format!("at execute (call-plan-guards.js:{exec_line}:")),
+        "missing execute frame at line {exec_line} in stack:\n{stack_text}"
+    );
+    assert!(
+        stack_text.contains(&format!(
+            "at callTwoExecutes (call-plan-guards.js:{c2_line}:"
+        )),
+        "missing callTwoExecutes frame at line {c2_line} in stack:\n{stack_text}"
+    );
+    assert!(
+        !stack_text.contains(&format!("call-plan-guards.js:{c1_line}:")),
+        "unexpected first-call line {c1_line} in stack:\n{stack_text}"
+    );
+}
+
+#[test]
+fn call_plan_recursion_overflow_recovery_and_reentrancy() {
+    use oxide_core::bytecode::Opcode::*;
+    let mut config = super::RuntimeConfig::default();
+    config.options.stack_limit = 4096;
+    let runtime = Runtime::try_with_config(config).unwrap();
+    if Runtime::GC_STRESS_AVAILABLE {
+        runtime.set_gc_stress(Some(1)).unwrap();
+    }
+    let result = runtime
+        .context()
+        .eval(
+            "function leaf(o) { return o.x; }
+             function Wrap(inner) { this.inner = inner; }
+             Wrap.prototype.get = function wrapGet() { return this.inner.get(); };
+             function Inner(x) { this.x = x; }
+             Inner.prototype.get = function innerGet() { return this.x; };
+
+             var w = new Wrap(new Inner(42));
+             var ok = true;
+             for (var i = 0; i < 20; ++i) { ok = ok && w.get() === 42 && leaf(w.inner) === 42; }
+
+             // 1. Deep recursion triggers stack overflow, catches it, and recovers.
+             function dive(n) {
+               var v = w.get();
+               if (n <= 0) return v;
+               return dive(n - 1) + 0;
+             }
+             var overflowed = false;
+             try { dive(2000); } catch (e) {
+               overflowed = e.name === 'InternalError' && /stack overflow/.test(e.message);
+             }
+             if (!overflowed) throw new Error('expected stack overflow');
+             if (w.get() !== 42 || leaf(w.inner) !== 42) throw new Error('post-overflow recovery');
+
+             // 2. Reentrancy: getter re-enters the exact same planned function with
+             //    a different valid receiver, preserving outer arguments and roots.
+             var reentered = 0;
+             var plain = { x: 9 };
+             var reentrant = {
+               get x() {
+                 ++reentered;
+                 var nested = leaf(plain);
+                 return nested + 1;
+               }
+             };
+             function both(a, b) {
+               return leaf(a) + leaf(b);
+             }
+             for (var i = 0; i < 10; ++i) { ok = ok && both(plain, plain) === 18; }
+             ok = ok && both(reentrant, plain) === 19 && reentered === 1;
+             ok = ok && both(plain, reentrant) === 19 && reentered === 2;
+
+             // 3. Reentrancy during consecutive CallMethod calls.
+             var objA = {
+               x: 5,
+               m1: function () { return this.x; },
+               m2: function () { return this.x; }
+             };
+             function pair(o) {
+               var a = o.m1();
+               var b = o.m2();
+               return a * 10 + b;
+             }
+             for (var i = 0; i < 10; ++i) { ok = ok && pair(objA) === 55; }
+             var reenterCount = 0;
+             var objB = {
+               x: 3,
+               m1: function () { return this.x; },
+               get m2() {
+                 ++reenterCount;
+                 var r = pair(objA);
+                 return function () { return r + this.x; };
+               }
+             };
+             ok = ok && pair(objB) === 3 * 10 + (55 + 3) && reenterCount === 1;
+             ok;",
+        )
+        .unwrap();
+    assert_eq!(result, Value::Bool(true));
+    assert_named_unit_opcodes(&runtime, "leaf", &[GetField, Return]);
+    assert_named_unit_opcodes(
+        &runtime,
+        "wrapGet",
+        &[GetField, GetField, CallMethod, Return],
+    );
+    assert_named_unit_opcodes(&runtime, "innerGet", &[GetField, Return]);
+}
+
 /// Defines a core host function as the global `name`, as the API's host
 /// functions will be.
 fn define_core_host(
