@@ -507,3 +507,81 @@ fn one_uncompiled_closure_pins_one_carrier_until_collection_or_first_call() {
         }
     }
 }
+
+#[test]
+fn a_materialized_callee_reuses_the_same_body_and_template_after_collection() {
+    let [eager, lazy] = [false, true].map(|enabled| {
+        let (runtime, context) = stressed();
+        runtime.set_lazy_parsing(enabled);
+        let value = context
+            .eval("function one(){return 1} function plus(x){return x + one()} one")
+            .unwrap();
+        let object = value.as_object().unwrap().slot.value.as_object().unwrap();
+        let inspect = || {
+            let inner = runtime.shared.inner.borrow();
+            let heap = inner.core.heap();
+            let template = heap.function_bytecode(object).unwrap();
+            let id = heap.bytecode_unit(template);
+            let body = inner
+                .core
+                .units()
+                .get(id)
+                .instructions()
+                .collect::<Vec<_>>();
+            (template, id, body)
+        };
+        let (template, _, original) = inspect();
+        assert_eq!(original.is_empty(), enabled);
+        assert_eq!(context.eval("plus(41)").unwrap(), Value::Int(42));
+        let installed = inspect();
+        assert_eq!(installed.0, template);
+        assert!(!installed.2.is_empty());
+        let ready = parse_work();
+        runtime.run_gc().unwrap();
+        assert_eq!(context.eval("plus(40) + one()").unwrap(), Value::Int(42));
+        assert_eq!(inspect(), installed);
+        assert_eq!(parse_work(), ready);
+        installed
+    });
+    assert_eq!(lazy.2, eager.2);
+    // In this standalone adapter the code owner differs even after first
+    // entry. The exact same instructions can take different VM call paths.
+    assert!(!eager.1.is_dynamic());
+    assert!(lazy.1.is_dynamic());
+    #[cfg(not(feature = "register-stress"))]
+    {
+        use oxide_core::bytecode::Opcode::{LoadInt, Return};
+        let [load, ret] = lazy.2.as_slice() else {
+            panic!("unexpected body: {:?}", lazy.2)
+        };
+        assert_eq!(
+            (load.op, load.int(), ret.op, ret.a),
+            (LoadInt, 1, Return, load.a)
+        );
+    }
+}
+
+#[test]
+fn first_entry_preserves_a_distinct_new_target_and_a_temporary_receiver() {
+    let (runtime, context) = stressed();
+    context
+        .eval(
+            "function read(x) { return this.n + x; }
+         function C(x) { this.n = new.target.n + x; }
+         function other() { throw new Error('wrong constructor'); }",
+        )
+        .unwrap();
+    runtime.run_gc().unwrap();
+    let before = parse_work();
+    assert_eq!(
+        context.eval("read.call({n:40}, 2)").unwrap(),
+        Value::Int(42)
+    );
+    assert_eq!(parse_work().full, before.full + 1);
+    runtime.run_gc().unwrap();
+    assert_eq!(
+        context.eval("other.n=41; var created=Reflect.construct(C,[1],other); created instanceof other && created.n").unwrap(),
+        Value::Int(42)
+    );
+    assert_eq!(parse_work().full, before.full + 2);
+}
