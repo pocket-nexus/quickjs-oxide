@@ -318,9 +318,10 @@ impl Big {
     /// `StringToBigInt` over trimmed text: decimal with an optional sign,
     /// or a `0x`, `0o`, `0b` literal.
     pub fn parse(text: &str) -> Option<Big> {
-        let text = text.trim_matches(|c: char| {
-            c.is_whitespace() || c == '\u{FEFF}' || c == '\u{2028}' || c == '\u{2029}'
-        });
+        Self::parse_trimmed(trim_whitespace(text))
+    }
+
+    fn parse_trimmed(text: &str) -> Option<Big> {
         if text.is_empty() {
             return Some(Big::zero());
         }
@@ -362,9 +363,7 @@ impl Big {
     /// The limits are checked once the text is known to be well formed and
     /// before its digits are converted.
     pub fn parse_checked(text: &str) -> Option<Result<Big, BigError>> {
-        let trimmed = text.trim_matches(|c: char| {
-            c.is_whitespace() || c == '\u{FEFF}' || c == '\u{2028}' || c == '\u{2029}'
-        });
+        let trimmed = trim_whitespace(text);
         let bytes = trimmed.as_bytes();
         let (radix, digits) = if bytes.len() > 2 && bytes[0] == b'0' {
             match bytes[1] {
@@ -382,9 +381,13 @@ impl Big {
         {
             return Some(Err(error));
         }
-        let value = Big::parse(text)?;
+        let value = Self::parse_trimmed(trimmed)?;
         Some(qjs::from_string_check("", radix, &value).map(|()| value))
     }
+}
+
+fn trim_whitespace(text: &str) -> &str {
+    text.trim_matches(|c: char| u16::try_from(c).is_ok_and(super::number::is_space))
 }
 
 /// The QuickJS operations on JavaScript BigInts: the results of the
