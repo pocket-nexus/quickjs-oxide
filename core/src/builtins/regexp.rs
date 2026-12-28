@@ -716,7 +716,11 @@ impl Captures {
 fn exec_error(cx: &mut Cx<'_>, failure: ExecError) -> Throw {
     match failure {
         ExecError::OutOfMemory => error::oom(cx.realm),
-        ExecError::Interrupted => error::throw(cx, ErrorKind::Internal, "interrupted"),
+        ExecError::Interrupted => {
+            cx.heap.vm.interrupted = true;
+            cx.heap.vm.poll = 1;
+            error::throw(cx, ErrorKind::Internal, "interrupted")
+        }
         other => error::throw(cx, ErrorKind::Internal, &other.to_string()),
     }
 }
@@ -757,10 +761,15 @@ fn run_captures(
     start: usize,
 ) -> Result<Option<Captures>, Throw> {
     let compiled = cx.heap.regexps.program(program);
+    let interrupt = &cx.host.interrupt;
     let mut lease = cx.host.regexp_scratch.lease();
     let matched = match cx.heap.string(string).repr() {
-        StringRepr::OneByte(bytes) => lease.exec_latin1(compiled, bytes, start, || false),
-        StringRepr::TwoByte(units) => lease.exec_utf16(compiled, units, start, || false),
+        StringRepr::OneByte(bytes) => lease.exec_latin1(compiled, bytes, start, || {
+            interrupt.load(core::sync::atomic::Ordering::Relaxed)
+        }),
+        StringRepr::TwoByte(units) => lease.exec_utf16(compiled, units, start, || {
+            interrupt.load(core::sync::atomic::Ordering::Relaxed)
+        }),
     };
     let out = match matched {
         Ok(true) => Ok(Some(Captures::from_lease(&lease))),
@@ -1560,6 +1569,7 @@ fn symbol_match_pristine(
     set_last_index(cx, object, Value::int32(0))?;
     let program = cx.heap.header(object).payload;
     let compiled = cx.heap.regexps.program(program);
+    let interrupt = &cx.host.interrupt;
     let mut lease = cx.host.regexp_scratch.lease();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let res: Result<(), ExecError> = (|| {
@@ -1567,8 +1577,15 @@ fn symbol_match_pristine(
             StringRepr::OneByte(bytes) => {
                 let len = bytes.len();
                 let mut pos = 0usize;
-                while let Some(range) = lease.find_latin1_fast(compiled, bytes, pos)? {
+                let mut iters = 0usize;
+                while let Some(range) = lease.find_latin1_fast(compiled, bytes, pos, || {
+                    interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                })? {
                     spans.push((range.start, range.end));
+                    iters = iters.wrapping_add(1);
+                    if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Err(ExecError::Interrupted);
+                    }
                     pos = if range.is_empty() {
                         range.end + 1
                     } else {
@@ -1582,8 +1599,15 @@ fn symbol_match_pristine(
             StringRepr::TwoByte(units) => {
                 let len = units.len();
                 let mut pos = 0usize;
-                while let Some(range) = lease.find_utf16(compiled, units, pos, || false)? {
+                let mut iters = 0usize;
+                while let Some(range) = lease.find_utf16(compiled, units, pos, || {
+                    interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                })? {
                     spans.push((range.start, range.end));
+                    iters = iters.wrapping_add(1);
+                    if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Err(ExecError::Interrupted);
+                    }
                     pos = if range.is_empty() {
                         advance_utf16(units, range.end, unicode)
                     } else {
@@ -1736,6 +1760,7 @@ pub(super) fn symbol_replace(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, T
     let object = this_object(cx, &site)?;
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
+    root(cx, Value::string(string));
     let length = cx.heap.string_len(string);
     let replace_value = site.arg(cx, 1);
     let functional = ops::is_callable(cx.heap, replace_value);
@@ -2109,6 +2134,43 @@ fn substitution_latin1_no_captures(
     Ok(())
 }
 
+/// Polled literal substring search on Latin-1 bytes: uses the unpolled SWAR
+/// fast path directly for slices up to 4096 bytes and checks `interrupt` every
+/// 4096 bytes on longer non-matching scans.
+#[inline]
+fn find_literal_bytes_polled(
+    bytes: &[u8],
+    needle: &[u8],
+    pos: usize,
+    interrupt: &core::sync::atomic::AtomicBool,
+) -> Result<Option<usize>, ExecError> {
+    const CHUNK: usize = 4096;
+    if bytes.len().saturating_sub(pos) <= CHUNK {
+        return Ok(oxide_regexp::find_literal_bytes(bytes, needle, pos));
+    }
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Ok((pos <= bytes.len()).then_some(pos));
+    }
+    let last_start = match bytes.len().checked_sub(nlen) {
+        Some(last) if pos <= last => last,
+        _ => return Ok(None),
+    };
+    let mut scan = pos;
+    while scan <= last_start {
+        let win_last = last_start.min(scan.saturating_add(CHUNK - 1));
+        let win_end = win_last + nlen;
+        if let Some(found) = oxide_regexp::find_literal_bytes(&bytes[..win_end], needle, scan) {
+            return Ok(Some(found));
+        }
+        scan = win_last + 1;
+        if scan <= last_start && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(ExecError::Interrupted);
+        }
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn replace_stream_latin1(
     compiled: &CompiledRegExp,
@@ -2133,14 +2195,8 @@ fn replace_stream_latin1(
         if !has_dollar && let Some(needle) = compiled.exact_literal_latin1_unanchored() {
             let nlen = needle.len();
             let repl_empty = repl_bytes.is_empty();
-            let mut next_poll = pos.saturating_add(4096);
-            while let Some(m_start) = oxide_regexp::find_literal_bytes(bytes, needle, pos) {
-                if m_start >= next_poll {
-                    if interrupt.load(core::sync::atomic::Ordering::Relaxed) {
-                        return Err(ExecError::Interrupted);
-                    }
-                    next_poll = m_start.saturating_add(4096);
-                }
+            let mut iters = 0usize;
+            while let Some(m_start) = find_literal_bytes_polled(bytes, needle, pos, interrupt)? {
                 let m_end = m_start + nlen;
                 if last_end.is_none() {
                     accumulated.reserve(len);
@@ -2155,6 +2211,10 @@ fn replace_stream_latin1(
                 next_position = m_end;
                 if !global {
                     break;
+                }
+                iters = iters.wrapping_add(1);
+                if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                    return Err(ExecError::Interrupted);
                 }
                 pos = if m_start == m_end { m_end + 1 } else { m_end };
                 if pos > len {
@@ -2171,6 +2231,7 @@ fn replace_stream_latin1(
         }
 
         let repl_empty = repl_bytes.is_empty();
+        let mut iters = 0usize;
         while let Some(range) = scratch.find_latin1_atomic(compiled, bytes, pos, interrupt)? {
             let (m_start, m_end) = (range.start, range.end);
             if last_end.is_none() {
@@ -2199,6 +2260,10 @@ fn replace_stream_latin1(
             if !global {
                 break;
             }
+            iters = iters.wrapping_add(1);
+            if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(ExecError::Interrupted);
+            }
             pos = if m_start == m_end { m_end + 1 } else { m_end };
             if pos > len {
                 break;
@@ -2214,6 +2279,7 @@ fn replace_stream_latin1(
     }
 
     let mut lease = scratch.lease();
+    let mut iters = 0usize;
     while lease.exec_latin1(compiled, bytes, pos, || {
         interrupt.load(core::sync::atomic::Ordering::Relaxed)
     })? {
@@ -2240,6 +2306,10 @@ fn replace_stream_latin1(
         if !global {
             break;
         }
+        iters = iters.wrapping_add(1);
+        if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(ExecError::Interrupted);
+        }
         pos = if m_start == m_end { m_end + 1 } else { m_end };
         if pos > len {
             break;
@@ -2254,6 +2324,7 @@ fn replace_stream_latin1(
     Ok((ReplaceOutcome::OneByte, last_end))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replace_stream_utf16(
     compiled: &CompiledRegExp,
     text: &[u16],
@@ -2262,6 +2333,7 @@ fn replace_stream_utf16(
     unicode: bool,
     start_pos: usize,
     lease: &mut ScratchLease<'_>,
+    interrupt: &core::sync::atomic::AtomicBool,
 ) -> Result<(ReplaceOutcome, Option<usize>), ExecError> {
     let dollar = u16::from(b'$');
     let has_dollar = repl.contains(&dollar);
@@ -2271,13 +2343,18 @@ fn replace_stream_utf16(
     let mut next_position = 0usize;
     let mut pos = start_pos;
     let mut last_end: Option<usize> = None;
+    let mut iters = 0usize;
     loop {
         let (m_start, m_end) = if !need_captures {
-            match lease.find_utf16(compiled, text, pos, || false)? {
+            match lease.find_utf16(compiled, text, pos, || {
+                interrupt.load(core::sync::atomic::Ordering::Relaxed)
+            })? {
                 Some(range) => (range.start, range.end),
                 None => break,
             }
-        } else if lease.exec_utf16(compiled, text, pos, || false)? {
+        } else if lease.exec_utf16(compiled, text, pos, || {
+            interrupt.load(core::sync::atomic::Ordering::Relaxed)
+        })? {
             let range = lease.capture(0).unwrap_or(0..0);
             (range.start, range.end)
         } else {
@@ -2309,6 +2386,10 @@ fn replace_stream_utf16(
         next_position = m_end;
         if !global {
             break;
+        }
+        iters = iters.wrapping_add(1);
+        if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+            return Err(ExecError::Interrupted);
         }
         pos = if m_start == m_end {
             advance_utf16(text, m_end, unicode)
@@ -2395,20 +2476,43 @@ fn replace_pristine_string(
         ),
         (StringRepr::TwoByte(text), StringRepr::TwoByte(repl)) => {
             let mut lease = cx.host.regexp_scratch.lease();
-            replace_stream_utf16(compiled, text, repl, global, unicode, start_pos, &mut lease)
+            replace_stream_utf16(
+                compiled,
+                text,
+                repl,
+                global,
+                unicode,
+                start_pos,
+                &mut lease,
+                &cx.host.interrupt,
+            )
         }
         (StringRepr::TwoByte(text), StringRepr::OneByte(repl_bytes)) => {
             let repl: Vec<u16> = repl_bytes.iter().map(|&b| u16::from(b)).collect();
             let mut lease = cx.host.regexp_scratch.lease();
             replace_stream_utf16(
-                compiled, text, &repl, global, unicode, start_pos, &mut lease,
+                compiled,
+                text,
+                &repl,
+                global,
+                unicode,
+                start_pos,
+                &mut lease,
+                &cx.host.interrupt,
             )
         }
         (StringRepr::OneByte(bytes), StringRepr::TwoByte(repl)) => {
             let text: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
             let mut lease = cx.host.regexp_scratch.lease();
             replace_stream_utf16(
-                compiled, &text, repl, global, unicode, start_pos, &mut lease,
+                compiled,
+                &text,
+                repl,
+                global,
+                unicode,
+                start_pos,
+                &mut lease,
+                &cx.host.interrupt,
             )
         }
     };
@@ -2462,16 +2566,26 @@ fn replace_pristine_functional(
         set_last_index(cx, object, Value::int32(0))?;
         let program = cx.heap.header(object).payload;
         let compiled = cx.heap.regexps.program(program);
+        let interrupt = &cx.host.interrupt;
         let mut lease = cx.host.regexp_scratch.lease();
         let res: Result<(), ExecError> = (|| {
             match cx.heap.string(string).repr() {
                 StringRepr::OneByte(bytes) => {
                     let len = bytes.len();
                     let mut pos = 0usize;
-                    while lease.exec_latin1(compiled, bytes, pos, || false)? {
+                    let mut iters = 0usize;
+                    while lease.exec_latin1(compiled, bytes, pos, || {
+                        interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                    })? {
                         let found = Captures::from_lease(&lease);
                         let (m_start, m_end) = found.get(0).unwrap_or((0, 0));
                         matches.push(found);
+                        iters = iters.wrapping_add(1);
+                        if (iters & 63) == 0
+                            && interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                        {
+                            return Err(ExecError::Interrupted);
+                        }
                         pos = if m_start == m_end { m_end + 1 } else { m_end };
                         if pos > len {
                             break;
@@ -2481,10 +2595,19 @@ fn replace_pristine_functional(
                 StringRepr::TwoByte(text) => {
                     let len = text.len();
                     let mut pos = 0usize;
-                    while lease.exec_utf16(compiled, text, pos, || false)? {
+                    let mut iters = 0usize;
+                    while lease.exec_utf16(compiled, text, pos, || {
+                        interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                    })? {
                         let found = Captures::from_lease(&lease);
                         let (m_start, m_end) = found.get(0).unwrap_or((0, 0));
                         matches.push(found);
+                        iters = iters.wrapping_add(1);
+                        if (iters & 63) == 0
+                            && interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                        {
+                            return Err(ExecError::Interrupted);
+                        }
                         pos = if m_start == m_end {
                             advance_utf16(text, m_end, unicode)
                         } else {
@@ -2658,19 +2781,25 @@ fn symbol_split_pristine(
     }
     let compiled = cx.heap.regexps.program(program);
     let has_captures = compiled.capture_count() > 1;
+    let interrupt = &cx.host.interrupt;
     let mut lease = cx.host.regexp_scratch.lease();
     let mut spans: Vec<Option<(usize, usize)>> = Vec::new();
     let (mut p, mut q) = (0usize, 0usize);
+    let mut iters = 0usize;
     let res: Result<(), ExecError> = (|| {
         match cx.heap.string(string).repr() {
             StringRepr::OneByte(bytes) => {
                 while q < size {
                     let (m_start, m_end) = if !has_captures {
-                        match lease.find_latin1_fast(compiled, bytes, q)? {
+                        match lease.find_latin1_fast(compiled, bytes, q, || {
+                            interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                        })? {
                             Some(range) => (range.start, range.end),
                             None => break,
                         }
-                    } else if lease.exec_latin1(compiled, bytes, q, || false)? {
+                    } else if lease.exec_latin1(compiled, bytes, q, || {
+                        interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                    })? {
                         let range = lease.capture(0).unwrap_or(0..0);
                         (range.start, range.end)
                     } else {
@@ -2682,6 +2811,12 @@ fn symbol_split_pristine(
                     }
                     let end = m_end.min(size);
                     if end == p {
+                        iters = iters.wrapping_add(1);
+                        if (iters & 63) == 0
+                            && interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                        {
+                            return Err(ExecError::Interrupted);
+                        }
                         q += 1;
                         continue;
                     }
@@ -2701,17 +2836,25 @@ fn symbol_split_pristine(
                             break;
                         }
                     }
+                    iters = iters.wrapping_add(1);
+                    if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Err(ExecError::Interrupted);
+                    }
                     q = p;
                 }
             }
             StringRepr::TwoByte(units) => {
                 while q < size {
                     let (m_start, m_end) = if !has_captures {
-                        match lease.find_utf16(compiled, units, q, || false)? {
+                        match lease.find_utf16(compiled, units, q, || {
+                            interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                        })? {
                             Some(range) => (range.start, range.end),
                             None => break,
                         }
-                    } else if lease.exec_utf16(compiled, units, q, || false)? {
+                    } else if lease.exec_utf16(compiled, units, q, || {
+                        interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                    })? {
                         let range = lease.capture(0).unwrap_or(0..0);
                         (range.start, range.end)
                     } else {
@@ -2723,6 +2866,12 @@ fn symbol_split_pristine(
                     }
                     let end = m_end.min(size);
                     if end == p {
+                        iters = iters.wrapping_add(1);
+                        if (iters & 63) == 0
+                            && interrupt.load(core::sync::atomic::Ordering::Relaxed)
+                        {
+                            return Err(ExecError::Interrupted);
+                        }
                         q = advance_utf16(units, q, unicode);
                         continue;
                     }
@@ -2741,6 +2890,10 @@ fn symbol_split_pristine(
                         if spans.len() == limit {
                             break;
                         }
+                    }
+                    iters = iters.wrapping_add(1);
+                    if (iters & 63) == 0 && interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Err(ExecError::Interrupted);
                     }
                     q = p;
                 }
@@ -2773,29 +2926,53 @@ fn symbol_split_pristine(
     Ok(Value::object(array))
 }
 
+/// Converts `limit` to `u32` without running JS, throwing, or triggering GC.
+/// Returns `None` for any value whose `ToUint32` conversion may invoke user
+/// code or throw (objects, symbols, bigints, strings).
+#[inline]
+fn pure_uint32_limit(value: Value) -> Option<usize> {
+    if value.is_undefined() {
+        Some(u32::MAX as usize)
+    } else if let Some(n) = value.as_int32() {
+        Some(n as u32 as usize)
+    } else if value.is_double() {
+        Some(crate::vm::number::to_uint32(f64::from_bits(value.bits())) as usize)
+    } else if let Some(b) = value.as_bool() {
+        Some(usize::from(b))
+    } else if value.is_null() {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// `RegExp.prototype[Symbol.split](string, limit)`.
 pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let object = this_object(cx, &site)?;
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
     root(cx, Value::string(string));
-    if let Some(flags) = pristine_exec_flags(cx, object)
+    let limit_value = site.arg(cx, 1);
+    let pure_limit = pure_uint32_limit(limit_value);
+    if let Some(limit) = pure_limit
+        && let Some(flags) = pristine_exec_flags(cx, object)
         && !flags.contains(RegExpFlags::STICKY)
     {
-        let limit = site.arg(cx, 1);
-        let limit = if limit.is_undefined() {
-            u32::MAX
-        } else {
-            crate::vm::number::to_uint32(ops::to_number(cx, limit)?)
-        } as usize;
         return symbol_split_pristine(cx, object, string, flags, limit);
     }
     let mut flags = flags_text(cx, object)?;
     let unicode = has(&flags, b'u') || has(&flags, b'v');
-    // A non-sticky original searches for the next match where the sticky
-    // splitter would try each position.
+    // Only elide the independent sticky splitter when `limit` cannot execute
+    // user JS (no `valueOf`/`@@toPrimitive`, no `compile`, no GC) and
+    // `RegExp.prototype` (`flags` getters + `exec`) is pristine.
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
     let searcher = match cx.realm.regexp_flags.get() {
-        Some(cache) if !has(&flags, b'y') && pristine_flags(cx, object, cache).is_some() => {
+        Some(cache)
+            if pure_limit.is_some()
+                && !has(&flags, b'y')
+                && pristine_flags(cx, object, cache).is_some()
+                && cache.is_proto_pristine(cx.heap, prototype) =>
+        {
             Some(cx.heap.header(object).payload)
         }
         _ => None,
@@ -2803,8 +2980,9 @@ pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
     if !has(&flags, b'y') {
         flags.push(u16::from(b'y'));
     }
-    // The splitter of a pristine expression is unobservable: the search
-    // uses the expression's own program.
+    // Construct and GC-root an independent sticky splitter BEFORE converting
+    // `limit`, so re-entrant `limit.valueOf()` cannot mutate the splitter's
+    // pattern/flags, observe `this === object`, or invalidate a raw program ID.
     let splitter = if searcher.is_some() {
         object
     } else {
@@ -2820,12 +2998,10 @@ pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         root(cx, splitter);
         splitter.as_object().expect("a RegExp")
     };
-    let limit = site.arg(cx, 1);
-    let limit = if limit.is_undefined() {
-        u32::MAX
-    } else {
-        crate::vm::number::to_uint32(ops::to_number(cx, limit)?)
-    } as usize;
+    let limit = match pure_limit {
+        Some(limit) => limit,
+        None => crate::vm::number::to_uint32(ops::to_number(cx, limit_value)?) as usize,
+    };
     let mut parts: Vec<Value> = Vec::new();
     if limit == 0 {
         return internal::array_from_list(cx, &parts).map(Value::object);
@@ -2847,7 +3023,12 @@ pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
         parts.push(value);
     };
     let (mut p, mut q) = (0usize, 0usize);
+    let mut split_iters = 0usize;
     'split: while q < size {
+        split_iters = split_iters.wrapping_add(1);
+        if (split_iters & 63) == 0 {
+            error::poll_interrupts(cx)?;
+        }
         // The splitter is sticky: a match must start at `q`.
         let (end, captures) = if fast {
             let program = cx.heap.header(splitter).payload;
@@ -2992,12 +3173,7 @@ pub(crate) fn delegate(
                     RegExpProtocol::Split
                         if !flags.contains(RegExpFlags::STICKY) && args.len() == 1 =>
                     {
-                        let pure_limit = if args[0].is_undefined() {
-                            Some(u32::MAX as usize)
-                        } else {
-                            args[0].as_int32().map(|n| n as u32 as usize)
-                        };
-                        if let Some(limit) = pure_limit {
+                        if let Some(limit) = pure_uint32_limit(args[0]) {
                             return symbol_split_pristine(cx, arg_object, this_str, flags, limit)
                                 .map(Some);
                         }

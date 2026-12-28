@@ -1194,15 +1194,17 @@ impl ScratchLease<'_> {
         }
     }
 
-    /// Fast uninterrupted span search on Latin-1 input, bypassing `Poller` and
+    /// Fast span search on Latin-1 input, bypassing `Poller` and
     /// `FastProgram` dispatch for `FastPlan` and `Latin1Dfa` programs on inputs
-    /// within `INTERRUPT_POLL_INTERVAL`.
+    /// within `INTERRUPT_POLL_INTERVAL`, and falling back to polled
+    /// [`Self::find_latin1`] on longer inputs.
     #[inline]
-    pub fn find_latin1_fast(
+    pub fn find_latin1_fast<F: FnMut() -> bool>(
         &mut self,
         program: &CompiledRegExp,
         input: &[u8],
         start: usize,
+        interrupted: F,
     ) -> Result<Option<Range<usize>>, ExecError> {
         if start > input.len() {
             return Err(ExecError::StartOutOfBounds {
@@ -1258,7 +1260,7 @@ impl ScratchLease<'_> {
                 return Ok(dfa.find_from_unpolled(input, start, fixed_start, search));
             }
         }
-        self.find_latin1(program, input, start, || false)
+        self.find_latin1(program, input, start, interrupted)
     }
 
     /// Find only the full-match span on UTF-16 input without allocating
@@ -4881,8 +4883,9 @@ mod tests {
                             got_span_l1, expected_span,
                             "Latin-1 find mismatch for /{pattern}/{flags} on {text:?}@{start}"
                         );
-                        let got_fast_l1 =
-                            lease.find_latin1_fast(&opt, &latin1_input, start).unwrap();
+                        let got_fast_l1 = lease
+                            .find_latin1_fast(&opt, &latin1_input, start, || false)
+                            .unwrap();
                         assert_eq!(
                             got_fast_l1, expected_span,
                             "Latin-1 find_fast mismatch for /{pattern}/{flags} on {text:?}@{start}"

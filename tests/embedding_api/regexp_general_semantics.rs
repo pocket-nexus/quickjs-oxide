@@ -266,3 +266,304 @@ fn regexp_proto_watch_invalidation_and_onepass_word_bounds() {
     .join("\n");
     assert_eq!(out, expected);
 }
+
+#[test]
+fn regexp_symbol_split_reentrant_limit_and_splitter_isolation() {
+    let out = eval_str(
+        r#"
+        (() => {
+            const out = [];
+            const emit = (v) => out.push(String(v));
+
+            // 1. Overriding RegExp.prototype.exec inside limit.valueOf() must be observed.
+            {
+                const original = RegExp.prototype.exec;
+                let calls = 0, result;
+                try {
+                    result = "a,b".split(/,/, {
+                        valueOf() {
+                            ++calls;
+                            RegExp.prototype.exec = function () { throw 42; };
+                            return 3;
+                        }
+                    });
+                } catch (e) { result = e; }
+                finally { RegExp.prototype.exec = original; }
+                emit(`T1:${calls}:${result}`);
+            }
+
+            // 2. Recompiling the original RegExp inside limit.valueOf() must NOT change the
+            //    independent splitter constructed before ToUint32(limit).
+            {
+                const r = /,/;
+                let calls = 0;
+                const res = "a,b;c".split(r, {
+                    valueOf() {
+                        ++calls;
+                        r.compile(";");
+                        return 3;
+                    }
+                });
+                emit(`T2:${calls}:${JSON.stringify(res)}:${r.source}`);
+            }
+
+            // 3. Custom exec installed during limit.valueOf() must see `this !== r`
+            //    and must leave `r.lastIndex` untouched.
+            {
+                const original = RegExp.prototype.exec;
+                const r = /,/g;
+                r.lastIndex = 7;
+                let execCalls = 0, sawOriginal = false;
+                try {
+                    const res = "a,b".split(r, {
+                        valueOf() {
+                            RegExp.prototype.exec = function (s) {
+                                ++execCalls;
+                                if (this === r) sawOriginal = true;
+                                return original.call(this, s);
+                            };
+                            return 3;
+                        }
+                    });
+                    emit(`T3:${JSON.stringify(res)}:${execCalls}:${sawOriginal}:${r.lastIndex}`);
+                } finally { RegExp.prototype.exec = original; }
+            }
+
+            // 4. Empty string must still invoke custom exec on the independent splitter.
+            {
+                const original = RegExp.prototype.exec;
+                const r = /,/;
+                let called = 0, sawOriginal = false;
+                try {
+                    const res = "".split(r, {
+                        valueOf() {
+                            RegExp.prototype.exec = function () {
+                                ++called;
+                                if (this === r) sawOriginal = true;
+                                return null;
+                            };
+                            return 3;
+                        }
+                    });
+                    emit(`T4:${JSON.stringify(res)}:${called}:${sawOriginal}`);
+                } finally { RegExp.prototype.exec = original; }
+            }
+
+            // 5. Direct RegExp.prototype[Symbol.split] call, @@toPrimitive, limit=0,
+            //    throwing conversion, single coercion, and primitive numeric fast paths.
+            {
+                const r = /,/;
+                let calls = 0;
+                const res = RegExp.prototype[Symbol.split].call(r, "a,b;c", {
+                    [Symbol.toPrimitive]() {
+                        ++calls;
+                        r.compile(";");
+                        return 2;
+                    }
+                });
+                emit(`T5a:${calls}:${JSON.stringify(res)}`);
+
+                const r0 = /,/;
+                let calls0 = 0;
+                const res0 = RegExp.prototype[Symbol.split].call(r0, "a,b", {
+                    valueOf() {
+                        ++calls0;
+                        r0.compile(";");
+                        return 0;
+                    }
+                });
+                emit(`T5b:${calls0}:${JSON.stringify(res0)}`);
+
+                let threw = "";
+                try {
+                    "a,b".split(/,/, { valueOf() { throw "LIMIT_ERR"; } });
+                } catch (e) { threw = String(e); }
+                emit(`T5c:${threw}`);
+
+                // Primitive fast paths: undefined, int32, float, NaN, bool, null, string.
+                emit(`T5d:${JSON.stringify("a,b,c".split(/,/, undefined))}`);
+                emit(`T5e:${JSON.stringify("a,b,c".split(/,/, 2.9))}`);
+                emit(`T5f:${JSON.stringify("a,b,c".split(/,/, NaN))}`);
+                emit(`T5g:${JSON.stringify("a,b,c".split(/,/, true))}`);
+                emit(`T5h:${JSON.stringify("a,b,c".split(/,/, null))}`);
+                emit(`T5i:${JSON.stringify("a,b,c".split(/,/, "2"))}`);
+            }
+
+            return out.join("\n");
+        })()
+        "#,
+    );
+    let expected = [
+        "T1:1:42",
+        r#"T2:1:["a","b;c"]:;"#,
+        r#"T3:["a","b"]:3:false:7"#,
+        r#"T4:[""]:1:false"#,
+        r#"T5a:1:["a","b;c"]"#,
+        r#"T5b:1:[]"#,
+        "T5c:LIMIT_ERR",
+        r#"T5d:["a","b","c"]"#,
+        r#"T5e:["a","b"]"#,
+        r#"T5f:[]"#,
+        r#"T5g:["a"]"#,
+        r#"T5h:[]"#,
+        r#"T5i:["a","b"]"#,
+    ]
+    .join("\n");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn regexp_fast_paths_poll_interrupts_on_long_scans_and_many_short_matches() {
+    use quickjs_oxide::engine::api::core::{RuntimeError, Scope};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let run_case = |script: &str| -> (Result<Value, RuntimeError>, usize) {
+        let runtime = Runtime::new_with_host_services(SystemHost::default());
+        let handle = runtime.interrupt_handle();
+        let context = runtime.new_context().expect("create context");
+        let global = context.global_object().expect("global");
+        let callback_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&callback_hits);
+        context
+            .define_function(&global, "arm", 0, move |_scope: &mut Scope<'_>| {
+                handle.interrupt();
+                Ok(Value::Undefined)
+            })
+            .expect("define arm");
+        context
+            .define_function(&global, "hit", 0, move |_scope: &mut Scope<'_>| {
+                hits_clone.fetch_add(1, Ordering::Relaxed);
+                Ok(Value::Undefined)
+            })
+            .expect("define hit");
+        let res = context.eval(script);
+        runtime.interrupt_handle().clear();
+        (res, callback_hits.load(Ordering::Relaxed))
+    };
+
+    // Control: arming inside `toString()` on a tiny input (< 4096 bytes, < 64 matches)
+    // does NOT interrupt on return to the top-level script, proving that the cases below
+    // are genuinely interrupted INSIDE the RegExp fast paths themselves.
+    let (ctrl, _) = run_case(
+        r#"
+        const s = { toString() { arm(); return "short"; } };
+        RegExp.prototype[Symbol.match].call(/zzz/g, s)
+        "#,
+    );
+    assert_eq!(ctrl.expect("control should complete"), Value::Null);
+
+    // Every newly added long-scan and many-short-match path must observe the interrupt.
+    let interrupt_cases = [
+        // 1. Long non-matching scans (> 4096 code units)
+        (
+            "match_pristine_long_latin1",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.match].call(/zzz/g, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "match_pristine_long_utf16",
+            r#"const big = "😀".repeat(6000); RegExp.prototype[Symbol.match].call(/zzz/g, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "split_pristine_long_latin1_nocap",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.split].call(/zzz/, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "split_pristine_long_latin1_cap",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.split].call(/(zzz)/, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "split_pristine_long_utf16_nocap",
+            r#"const big = "😀".repeat(6000); RegExp.prototype[Symbol.split].call(/zzz/, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "replace_literal_long_latin1",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.replace].call(/zzz/g, { toString() { arm(); return big; } }, "x")"#,
+        ),
+        (
+            "replace_general_long_latin1",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.replace].call(/z+|q+/g, { toString() { arm(); return big; } }, "x")"#,
+        ),
+        (
+            "replace_captures_long_latin1",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.replace].call(/(zzz)/g, { toString() { arm(); return big; } }, "[$1]")"#,
+        ),
+        (
+            "replace_long_utf16",
+            r#"const big = "😀".repeat(6000); RegExp.prototype[Symbol.replace].call(/zzz/g, { toString() { arm(); return big; } }, "x")"#,
+        ),
+        (
+            "replace_functional_long_latin1",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.replace].call(/zzz/g, { toString() { arm(); return big; } }, () => { hit(); return "x"; })"#,
+        ),
+        (
+            "replace_functional_long_utf16",
+            r#"const big = "😀".repeat(6000); RegExp.prototype[Symbol.replace].call(/zzz/g, { toString() { arm(); return big; } }, () => { hit(); return "x"; })"#,
+        ),
+        (
+            "run_captures_long_latin1_via_sticky_split",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.split].call(/a+z/y, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "sticky_split_outer_loop_many_misses",
+            r#"const big = "a".repeat(20000); RegExp.prototype[Symbol.split].call(/z+/y, { toString() { arm(); return big; } })"#,
+        ),
+        // 2. Many short matches (outer loop polling, <= 4096 per step or tiny match spans)
+        (
+            "match_pristine_many_short_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.match].call(/a/g, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "match_pristine_many_short_utf16",
+            r#"const big = "😀".repeat(500); RegExp.prototype[Symbol.match].call(/😀/g, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "split_pristine_many_short_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.split].call(/a/, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "split_pristine_many_empty_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.split].call(/(?:)/, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "split_pristine_many_short_utf16",
+            r#"const big = "😀".repeat(500); RegExp.prototype[Symbol.split].call(/😀/, { toString() { arm(); return big; } })"#,
+        ),
+        (
+            "replace_literal_many_short_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.replace].call(/a/g, { toString() { arm(); return big; } }, "b")"#,
+        ),
+        (
+            "replace_general_many_short_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.replace].call(/[ab]/g, { toString() { arm(); return big; } }, "b")"#,
+        ),
+        (
+            "replace_captures_many_short_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.replace].call(/(a)/g, { toString() { arm(); return big; } }, "[$1]")"#,
+        ),
+        (
+            "replace_many_short_utf16",
+            r#"const big = "😀".repeat(500); RegExp.prototype[Symbol.replace].call(/😀/g, { toString() { arm(); return big; } }, "x")"#,
+        ),
+        (
+            "replace_functional_many_short_latin1",
+            r#"const big = "a".repeat(2000); RegExp.prototype[Symbol.replace].call(/a/g, { toString() { arm(); return big; } }, () => { hit(); return "b"; })"#,
+        ),
+        (
+            "replace_functional_many_short_utf16",
+            r#"const big = "😀".repeat(500); RegExp.prototype[Symbol.replace].call(/😀/g, { toString() { arm(); return big; } }, () => { hit(); return "b"; })"#,
+        ),
+    ];
+
+    for (name, script) in interrupt_cases {
+        let (res, hits) = run_case(script);
+        assert!(
+            matches!(res, Err(RuntimeError::Interrupted)),
+            "expected RuntimeError::Interrupted for {name}, got {res:?} (callback hits={hits})"
+        );
+        assert_eq!(
+            hits, 0,
+            "functional replace callback should not run after interrupt in {name}"
+        );
+    }
+}
