@@ -15,17 +15,21 @@ extern crate alloc;
 extern crate std;
 
 mod compiler;
+mod dfa;
 mod executor;
+mod fast;
+mod fast_exec;
 mod flags;
 mod group_name;
+mod onepass;
 mod opcode;
 
 pub use compiler::{
     CompileError, CompileErrorKind, CompileErrorSource, CompiledRegExp, ValidatedProgram,
 };
 pub use executor::{
-    ExecError, ProgramError, RegExpMatch, ScratchCache, execute, execute_latin1_with_interrupt,
-    execute_with_interrupt,
+    ExecError, ProgramError, RegExpMatch, ScratchCache, ScratchLease, execute,
+    execute_latin1_with_interrupt, execute_with_interrupt,
 };
 pub use flags::RegExpFlags;
 pub use group_name::GroupName;
@@ -37,6 +41,14 @@ pub mod unicode;
 /// runtime objects or host regular-expression facilities.
 pub fn compile(pattern: &[u16], flags: &[u16]) -> Result<CompiledRegExp, CompileError> {
     compiler::compile_units(pattern, flags)
+}
+
+/// Fast SIMD-vectorizable exact byte-slice search on Latin-1 input starting at `start`.
+#[inline]
+#[must_use]
+pub fn find_literal_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    let last_start = haystack.len().checked_sub(needle.len())?;
+    fast_exec::find_literal_latin1_unpolled(haystack, needle, start, last_start)
 }
 
 /// Return the short diagnostic exposed by pinned QuickJS `lre_compile`.

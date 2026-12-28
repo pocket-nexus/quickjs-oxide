@@ -155,20 +155,17 @@ fn length(cx: &Cx<'_>, string: StringId) -> usize {
 }
 
 /// A copy of `string[start..end]`, keeping the one-byte representation.
+#[inline]
 pub(crate) fn substring_value(
     cx: &mut Cx<'_>,
     string: StringId,
     start: usize,
     end: usize,
 ) -> Result<Value, Throw> {
-    if start == 0 && end == length(cx, string) {
-        return Ok(Value::string(string));
-    }
-    let repr = match &cx.heap.string(string).repr() {
-        StringRepr::OneByte(bytes) => StringRepr::OneByte(bytes[start..end].into()),
-        StringRepr::TwoByte(units) => StringRepr::from_units(&units[start..end]),
-    };
-    string_repr(cx, repr)
+    let empty = cx.realm.names.empty;
+    cx.heap
+        .alloc_substring_value(string, start, end, empty)
+        .map_err(|error| error::heap_error(cx, error))
 }
 
 /// `ToIntegerOrInfinity(arg)` (with the `Int32` case inline).
@@ -720,8 +717,9 @@ pub(super) fn normalize(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw>
 /// `split(separator, limit)`.
 pub(super) fn split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     let limit = site.arg(cx, 1);
-    let symbol = cx.realm.symbols.split;
-    if let Some(result) = super::regexp::delegate(cx, &site, symbol, &[limit])? {
+    if let Some(result) =
+        super::regexp::delegate(cx, &site, super::regexp::RegExpProtocol::Split, &[limit])?
+    {
         return Ok(result);
     }
     let string = this_string(cx, &site)?;
@@ -884,8 +882,12 @@ fn replace_impl(cx: &mut Cx<'_>, site: CallSite, all: bool) -> Result<Value, Thr
         // `replaceAll` with a regular expression requires the `g` flag.
         super::regexp::check_global_flag(cx, object)?;
     }
-    let symbol = cx.realm.symbols.replace;
-    if let Some(result) = super::regexp::delegate(cx, &site, symbol, &[replace_value])? {
+    if let Some(result) = super::regexp::delegate(
+        cx,
+        &site,
+        super::regexp::RegExpProtocol::Replace,
+        &[replace_value],
+    )? {
         return Ok(result);
     }
     let string = this_string(cx, &site)?;
@@ -955,20 +957,17 @@ pub(super) fn replace_all(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thro
 
 /// `match(regexp)`.
 pub(super) fn match_(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
-    let symbol = cx.realm.symbols.match_;
-    super::regexp::string_match(cx, &site, symbol, false)
+    super::regexp::string_match(cx, &site, super::regexp::RegExpProtocol::Match, false)
 }
 
 /// `matchAll(regexp)`: a regular expression must be global.
 pub(super) fn match_all(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
-    let symbol = cx.realm.symbols.match_all;
-    super::regexp::string_match(cx, &site, symbol, true)
+    super::regexp::string_match(cx, &site, super::regexp::RegExpProtocol::MatchAll, true)
 }
 
 /// `search(regexp)`.
 pub(super) fn search(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
-    let symbol = cx.realm.symbols.search;
-    super::regexp::string_match(cx, &site, symbol, false)
+    super::regexp::string_match(cx, &site, super::regexp::RegExpProtocol::Search, false)
 }
 
 // ---- case ----

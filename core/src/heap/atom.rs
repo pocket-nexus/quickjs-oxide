@@ -438,7 +438,9 @@ mod tests {
         heap.roots().push(Value::string(plain_latin1));
         let plain_wide = heap.alloc_string_units(&wide_units).unwrap();
         heap.roots().push(Value::string(plain_wide));
-        let plain_new = heap.alloc_string("unseen_atom_name").unwrap();
+        let plain_new = heap
+            .alloc_string("unseen_atom_name_exceeding_inline")
+            .unwrap();
         heap.roots().push(Value::string(plain_new));
         let rope_left = heap.intern_pinned("un").unwrap();
         let rope_right = heap.intern_pinned("it").unwrap();

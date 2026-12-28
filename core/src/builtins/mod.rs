@@ -796,14 +796,44 @@ pub(crate) fn string_units(cx: &mut Cx<'_>, units: &[u16]) -> Result<Value, Thro
 
 /// A string value from a representation already canonical.
 pub(crate) fn string_repr(cx: &mut Cx<'_>, repr: StringRepr) -> Result<Value, Throw> {
-    if repr.len() <= 1 {
-        let units: Vec<u16> = repr.units().collect();
-        return string_units(cx, &units);
+    match repr.len() {
+        0 => Ok(Value::string(cx.realm.names.empty)),
+        1 => {
+            let result = match &repr {
+                StringRepr::OneByte(bytes) => cx.heap.intern_latin1(&bytes[..1]),
+                StringRepr::TwoByte(units) => cx.heap.intern_units(&units[..1]),
+            };
+            result
+                .map(Value::string)
+                .map_err(|error| vm_error::heap_error(cx, error))
+        }
+        _ => cx
+            .heap
+            .alloc_string_repr(repr)
+            .map(Value::string)
+            .map_err(|error| vm_error::heap_error(cx, error)),
     }
-    cx.heap
-        .alloc_string_repr(repr)
-        .map(Value::string)
-        .map_err(|error| vm_error::heap_error(cx, error))
+}
+
+/// A string value from a Latin-1 byte slice without UTF-16 widening or
+/// intermediate `Vec` reallocation.
+pub(crate) fn string_latin1_slice(cx: &mut Cx<'_>, bytes: &[u8]) -> Result<Value, Throw> {
+    if bytes.len() > string::MAX_STRING {
+        return Err(vm_error::string_too_long(cx));
+    }
+    match bytes.len() {
+        0 => Ok(Value::string(cx.realm.names.empty)),
+        1 => cx
+            .heap
+            .intern_latin1(&bytes[..1])
+            .map(Value::string)
+            .map_err(|error| vm_error::heap_error(cx, error)),
+        _ => cx
+            .heap
+            .alloc_string_repr(StringRepr::OneByte(bytes.into()))
+            .map(Value::string)
+            .map_err(|error| vm_error::heap_error(cx, error)),
+    }
 }
 
 /// A string value from Rust text.
