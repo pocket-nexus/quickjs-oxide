@@ -55,16 +55,18 @@ fn code_compiled_at_run_time_is_freed_with_its_last_function() {
         true
         "#,
     );
-    // Each round's own script is a static unit (one global cache entry);
-    // the code it compiles leaves nothing behind.
+    // The named global round itself can have a dynamic unit. Its calls
+    // (each a static script) must leave no additional dynamic units behind.
+    let live = collected_code(&runtime).0;
     let rounds: Vec<_> = (0..3)
         .map(|_| {
             assert_script_true(&mut context, "round()");
             collected_code(&runtime)
         })
         .collect();
-    assert_eq!(rounds[0].0, 0, "no dynamic unit survives");
-    assert_eq!(rounds[1].0, 0);
+    assert!(rounds.iter().all(|r| r.0 == live), "{rounds:?}");
+    assert_script_true(&mut context, "round = null; true");
+    assert_eq!(collected_code(&runtime).0, 0, "no dynamic unit survives");
     assert_eq!(rounds[1].1 - rounds[0].1, rounds[2].1 - rounds[1].1);
     assert!(rounds[2].1 - rounds[1].1 <= 2, "{rounds:?}");
     assert_eq!(rounds[0].2, rounds[2].2, "atoms");

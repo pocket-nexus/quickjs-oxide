@@ -127,7 +127,7 @@ impl<'source> QuickJsSourceLocator<'source> {
         }
         Ok(QuickJsSourceIndex {
             locator: self,
-            checkpoints,
+            checkpoints: checkpoints.into(),
         })
     }
 }
@@ -141,10 +141,29 @@ const SOURCE_CHECKPOINT_BYTES: usize = 256;
 #[derive(Debug)]
 pub struct QuickJsSourceIndex<'source> {
     locator: QuickJsSourceLocator<'source>,
-    checkpoints: Vec<LineColumn>,
+    checkpoints: std::borrow::Cow<'source, [LineColumn]>,
 }
 
 impl<'source> QuickJsSourceIndex<'source> {
+    pub(crate) fn into_checkpoints(self) -> Vec<LineColumn> {
+        self.checkpoints.into_owned()
+    }
+
+    /// Reborrow the original immutable byte buffer with its prepared index.
+    pub(crate) fn from_checkpoints(
+        source: &'source [u8],
+        checkpoints: &'source [LineColumn],
+    ) -> Self {
+        debug_assert_eq!(
+            checkpoints.len(),
+            source.len() / SOURCE_CHECKPOINT_BYTES + 1
+        );
+        Self {
+            locator: QuickJsSourceLocator::from_bytes(source),
+            checkpoints: checkpoints.into(),
+        }
+    }
+
     pub fn locate(&self, offset: SourceOffset) -> Result<LineColumn, DebugMetadataError> {
         self.locate_byte_offset(offset.as_usize())
     }
@@ -317,7 +336,7 @@ mod tests {
         ] {
             let index = QuickJsSourceIndex {
                 locator: QuickJsSourceLocator::from_bytes(bytes),
-                checkpoints: vec![position],
+                checkpoints: vec![position].into(),
             };
             let mut cursor = index.cursor();
             assert_eq!(cursor.locate_byte_offset(0), Ok(position));

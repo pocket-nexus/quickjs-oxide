@@ -52,11 +52,10 @@ use crate::engine::compiler::hir::{
     IterVar, LexerCheckpoint, ParentCaptureSummary, PrivateSource, RegionId, UnaryOp, VReg,
     VRegRange,
 };
+use crate::engine::compiler::lazy_parse::{self, LazyCompilationState};
 use crate::engine::compiler::module::{
     ModuleExportTarget, ModuleImportName, ModuleLinkInitializerValue, ModuleTables,
 };
-use crate::engine::compiler::parser::context::Parser;
-use crate::engine::compiler::resolution::resolve_single_function_hir;
 use crate::engine::value::{JsString, PrimitiveValue};
 use crate::source::coordinates::QuickJsSourceIndex;
 use crate::source::{QuickJsSourceLocator, SourceOffset};
@@ -143,7 +142,7 @@ pub(crate) fn lower_streaming_tree_into(
     mut tree: HirTree<'_>,
     debug_info: DebugInfoMode,
 ) -> Result<LoweredScript, CompileTreeError> {
-    let (lowered, _) = lower_streaming_tree_inner(runtime, &mut tree, debug_info)?;
+    let (lowered, _) = lower_streaming_tree_inner(runtime, &mut tree, debug_info, None)?;
     Ok(lowered)
 }
 
@@ -154,6 +153,40 @@ pub(crate) fn lower_streaming_module_into(
     runtime: &mut Compiler<'_>,
     mut tree: HirTree<'_>,
     debug_info: DebugInfoMode,
+) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), CompileTreeError> {
+    lower_module(runtime, &mut tree, debug_info, None)
+}
+
+pub(super) fn lower_lazy_script(
+    runtime: &mut Compiler<'_>,
+    state: &Rc<LazyCompilationState>,
+) -> Result<LoweredScript, CompileTreeError> {
+    let (lowered, _) = lower_streaming_tree_inner(
+        &mut runtime.transient(),
+        &mut state.tree.borrow_mut(),
+        DebugInfoMode::Full,
+        Some(state),
+    )?;
+    Ok(lowered)
+}
+
+pub(super) fn lower_lazy_module(
+    runtime: &mut Compiler<'_>,
+    state: &Rc<LazyCompilationState>,
+) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), CompileTreeError> {
+    lower_module(
+        &mut runtime.transient(),
+        &mut state.tree.borrow_mut(),
+        DebugInfoMode::Full,
+        Some(state),
+    )
+}
+
+fn lower_module(
+    runtime: &mut Compiler<'_>,
+    tree: &mut HirTree<'_>,
+    debug_info: DebugInfoMode,
+    lazy: Option<&Rc<LazyCompilationState>>,
 ) -> Result<(oxide_core::vm::module::ModuleSource, CodeUnitId), CompileTreeError> {
     use oxide_core::vm::module as core;
 
@@ -173,13 +206,16 @@ pub(crate) fn lower_streaming_module_into(
         })
         .collect();
 
-    let (lowered, root_child_ids) = lower_streaming_tree_inner(runtime, &mut tree, debug_info)?;
+    let (lowered, root_child_ids) = lower_streaming_tree_inner(runtime, tree, debug_info, lazy)?;
 
     let ir_module = tree.module.take().ok_or_else(|| {
         CompileTreeError::Front(crate::engine::api::error::Error::internal(
             "module compiler produced no module record",
         ))
     })?;
+    if lazy.is_some() {
+        tree.module = Some(ir_module.for_children());
+    }
     let tables =
         crate::engine::compiler::module::finish_module_tables(has_top_level_await, ir_module)
             .map_err(CompileTreeError::Front)?;
@@ -218,7 +254,20 @@ fn lower_streaming_tree_inner(
     runtime: &mut Compiler<'_>,
     tree: &mut HirTree<'_>,
     debug_info: DebugInfoMode,
+    lazy: Option<&Rc<LazyCompilationState>>,
 ) -> Result<(LoweredScript, Vec<FunctionId>), CompileTreeError> {
+    if let Some(state) = lazy {
+        return lower_entry(
+            runtime,
+            tree,
+            &state.source,
+            Some(&state.index()),
+            TreeCache::for_resume(state, 0),
+            false,
+            None,
+            None,
+        );
+    }
     let source = std::mem::replace(
         &mut tree.source,
         std::borrow::Cow::Owned(crate::source::text::SourceText::from_utf8("")),
@@ -237,11 +286,34 @@ fn lower_streaming_tree_inner(
     } else {
         Some(Rc::<str>::from(tree.filename.to_utf8_lossy()))
     };
-    let mut cache = TreeCache {
+    let cache = TreeCache {
         debug_info,
         filename,
         ..TreeCache::default()
     };
+    lower_entry(
+        runtime,
+        tree,
+        &source,
+        source_index.as_ref(),
+        cache,
+        false,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_entry(
+    runtime: &mut Compiler<'_>,
+    tree: &mut HirTree<'_>,
+    source: &crate::source::text::SourceText,
+    source_index: Option<&QuickJsSourceIndex<'_>>,
+    mut cache: TreeCache,
+    ancestor_eval: bool,
+    parent: Option<&ParentCaptureSummary>,
+    inferred_name: Option<JsString>,
+) -> Result<(LoweredScript, Vec<FunctionId>), CompileTreeError> {
     let mark = runtime.heap_mut().roots().mark();
     let result = (|| {
         let mut constants = FxHashMap::default();
@@ -249,12 +321,12 @@ fn lower_streaming_tree_inner(
         let root = lower_streaming_node(
             runtime,
             tree,
-            0,
-            false,
-            None,
-            None,
-            &source,
-            source_index.as_ref(),
+            cache.entry,
+            ancestor_eval,
+            parent,
+            inferred_name,
+            source,
+            source_index,
             &mut cache,
             &mut constants,
             Some(&mut root_child_ids),
@@ -264,6 +336,16 @@ fn lower_streaming_tree_inner(
         let function = runtime
             .instantiate(root, &tables)
             .map_err(|e| CompileTreeError::Lower(LowerError::from(e)))?;
+        // The standalone adapter cannot fail after instantiate succeeds.
+        if let Some(state) = &cache.lazy {
+            #[cfg(test)]
+            if cache.entry != 0 && lazy_parse::FAIL_INSTALL.replace(false) {
+                return Err(CompileTreeError::Lower(LowerError::Heap(
+                    HeapError::OutOfMemory,
+                )));
+            }
+            state.on_commit(tree, &cache.completed);
+        }
         Ok((LoweredScript { root, function }, root_child_ids))
     })();
     runtime.heap_mut().roots().truncate(mark);
@@ -655,11 +737,42 @@ struct DirectChildState {
 /// Shared string/key cache and reusable scratch buffers across one tree.
 #[derive(Default)]
 struct TreeCache {
+    lazy: Option<Rc<LazyCompilationState>>,
+    entry: FunctionId,
+    completed: Vec<FunctionId>,
     keys: FxHashMap<usize, (JsString, PropertyKey)>,
     atoms: FxHashMap<usize, (JsString, StringId)>,
     debug_info: DebugInfoMode,
     filename: Option<Rc<str>>,
     scratch: LowerScratch,
+}
+
+impl TreeCache {
+    fn atom_value(
+        &mut self,
+        runtime: &mut Compiler<'_>,
+        string: &JsString,
+    ) -> Result<CoreValue, LowerError> {
+        if let Some(&(_, atom)) = self.atoms.get(&string.address()) {
+            return Ok(CoreValue::string(atom));
+        }
+        let heap = runtime.heap_mut();
+        let atom = match string.flat_latin1() {
+            Some(bytes) => heap.intern_latin1(bytes)?,
+            None => heap.intern_units(&string_units(string))?,
+        };
+        self.atoms.insert(string.address(), (string.clone(), atom));
+        Ok(CoreValue::string(atom))
+    }
+
+    fn for_resume(state: &Rc<LazyCompilationState>, entry: FunctionId) -> Self {
+        Self {
+            lazy: Some(state.clone()),
+            entry,
+            filename: Some(state.filename.clone()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Streaming child-first lowering: inspects ONLY `func_id`'s Pass-1 outline
@@ -680,6 +793,79 @@ fn lower_streaming_node(
     constants: &mut FxHashMap<CodeUnitId, Vec<CoreValue>>,
     mut out_child_ids: Option<&mut Vec<FunctionId>>,
 ) -> Result<CodeUnitId, CompileTreeError> {
+    if let Some(state) = &cache.lazy
+        && func_id != cache.entry
+        && lazy_parse::can_defer(tree.func(func_id))
+    {
+        let parent = parent_summary.expect("a deferred child has a parent");
+        let function = tree.functions[func_id]
+            .as_deref()
+            .expect("uncommitted child");
+        let flags = FuncOpFlags {
+            has_pseudo_ops: function.outline.as_ref().is_some_and(|o| o.has_pseudo_ops),
+            has_new_target: function.new_target_local.is_some()
+                || function.outline.as_ref().is_some_and(|o| o.has_new_target),
+            has_arguments_or_rest: function.arguments_local.is_some()
+                || function.rest_parameter.is_some(),
+            ..Default::default()
+        };
+        let state = state.clone();
+        let layout = function_header(
+            runtime,
+            function,
+            &mut tree.names,
+            source,
+            cache,
+            Some(parent),
+            inferred_name.as_ref(),
+            false,
+            flags,
+        )
+        .map_err(CompileTreeError::Lower)?;
+        let mut header = CodeBuilder::new().finish(layout);
+        let definition = source_index
+            .expect("lazy compilation retains source positions")
+            .locate(function.source.definition)
+            .map_err(|e| CompileTreeError::Lower(LowerError::Internal(e.to_string())))?;
+        header.metadata_mut().definition = definition.one_based();
+        let parent = parent.clone();
+        let id = runtime
+            .publish_lazy_placeholder(
+                header,
+                Box::new(move |runtime| {
+                    use crate::engine::api::core::compile::{
+                        front_compile_error, lower_compile_error,
+                    };
+                    let mut tree = state.tree.try_borrow_mut().map_err(|_| {
+                        oxide_core::vm::compile::CompileError::new(
+                            oxide_core::ErrorKind::Internal,
+                            "reentrant function compilation",
+                        )
+                    })?;
+                    lower_entry(
+                        runtime,
+                        &mut tree,
+                        &state.source,
+                        Some(&state.index()),
+                        TreeCache::for_resume(&state, func_id),
+                        ancestor_eval,
+                        Some(&parent),
+                        inferred_name.clone(),
+                    )
+                    .map(|(result, _)| result.function)
+                    .map_err(|error| match error {
+                        CompileTreeError::Front(e) => {
+                            front_compile_error(&e, state.source.raw_bytes(), &state.filename)
+                        }
+                        CompileTreeError::Lower(e) => lower_compile_error(runtime, e),
+                    })
+                }),
+            )
+            .map_err(|e| CompileTreeError::Lower(e.into()))?;
+        constants.insert(id, Vec::new());
+        return Ok(id);
+    }
+
     // 1. Extract compact outline metadata & direct-child summaries (0 parent HIR blocks).
     let (
         spec,
@@ -855,27 +1041,7 @@ fn lower_streaming_node(
     let materialize_and_resolve = |tree: &mut HirTree<'_>,
                                    skip_pairs: Vec<(FunctionId, Option<LexerCheckpoint>)>|
      -> Result<Box<HirFunction>, CompileTreeError> {
-        let module_has_import_meta =
-            func_id == 0 && tree.module.as_ref().is_some_and(|m| m.has_import_meta);
-        let skeleton = tree.take_func(func_id);
-        let mat_res = Parser::materialize_function_hir(
-            source,
-            &mut tree.names,
-            in_module,
-            module_has_import_meta,
-            &skeleton,
-            skip_pairs,
-        );
-        tree.functions[func_id] = Some(skeleton);
-        let (hir_fn, parsed_module) = mat_res.map_err(CompileTreeError::Front)?;
-        resolve_single_function_hir(
-            tree,
-            func_id,
-            hir_fn,
-            parsed_module.as_ref(),
-            &captured_locals,
-        )
-        .map_err(CompileTreeError::Front)
+        lazy_parse::materialize(tree, func_id, source, skip_pairs, &captured_locals)
     };
 
     // 2. Fast path (`fast_prefix.is_some()`, no children, or no child captures
@@ -898,7 +1064,7 @@ fn lower_streaming_node(
             let child_inferred = tree.functions[child.id]
                 .as_mut()
                 .and_then(|f| f.outline.as_deref_mut())
-                .and_then(|o| o.inferred_name.take());
+                .and_then(|o| o.inferred_name.clone());
             let uid = lower_streaming_node(
                 runtime,
                 tree,
@@ -958,7 +1124,7 @@ fn lower_streaming_node(
             let child_inferred = tree.functions[child.id]
                 .as_mut()
                 .and_then(|f| f.outline.as_deref_mut())
-                .and_then(|o| o.inferred_name.take());
+                .and_then(|o| o.inferred_name.clone());
             let uid = lower_streaming_node(
                 runtime,
                 tree,
@@ -1030,7 +1196,15 @@ fn lower_streaming_node(
     )
     .map_err(CompileTreeError::Lower)?;
     drop(function);
-    tree.functions[func_id] = None;
+    #[cfg(any(test, feature = "test-support"))]
+    if func_id != 0 {
+        lazy_parse::diagnostics::generated(std::mem::size_of_val(&*unit.code));
+    }
+    if cache.lazy.is_some() {
+        cache.completed.push(func_id);
+    } else {
+        tree.functions[func_id] = None;
+    }
 
     let id = runtime
         .publish(unit)
@@ -2112,18 +2286,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
     }
 
     fn atom_value(&mut self, string: &JsString) -> Result<CoreValue, LowerError> {
-        if let Some(&(_, atom)) = self.cache.atoms.get(&string.address()) {
-            return Ok(CoreValue::string(atom));
-        }
-        let heap = self.runtime.heap_mut();
-        let atom = match string.flat_latin1() {
-            Some(bytes) => heap.intern_latin1(bytes)?,
-            None => heap.intern_units(&string_units(string))?,
-        };
-        self.cache
-            .atoms
-            .insert(string.address(), (string.clone(), atom));
-        Ok(CoreValue::string(atom))
+        self.cache.atom_value(self.runtime, string)
     }
 
     fn pool_slot(&mut self, idx: u32) -> Result<u32, LowerError> {
@@ -4331,131 +4494,29 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         let local_count =
             u16::try_from(layout.total_locals + u32::from(layout.new_target.is_some()))
                 .map_err(|_| LowerError::unsupported("functions with more than 65535 locals"))?;
-        let parameter_count = u16::try_from(self.function.parameters.len())
-            .map_err(|_| LowerError::unsupported("too many parameters"))?;
-
-        let class_constructor = flags_scan.has_check_ctor;
-        let constructor_kind = if self.function.execution_kind != ExecutionKind::Normal {
-            ConstructorKind::None
-        } else if self.function.derived_class_constructor {
-            ConstructorKind::Derived
-        } else if matches!(self.function.kind, FunctionKind::Ordinary)
-            || self.function.class_constructor
-        {
-            ConstructorKind::Base
-        } else {
-            ConstructorKind::None
-        };
-        let has_prototype = matches!(
-            (self.function.kind, self.function.execution_kind),
-            (FunctionKind::Ordinary, ExecutionKind::Normal)
-                | (_, ExecutionKind::Generator | ExecutionKind::AsyncGenerator)
-        );
-        let mut unit_flags = 0u16;
-        if self.function.strict {
-            unit_flags |= flags::STRICT;
+        let mut header = function_header(
+            self.runtime,
+            self.function,
+            self.names,
+            self.source,
+            self.cache,
+            parent,
+            self.inferred_name.as_ref(),
+            self.is_script,
+            FuncOpFlags {
+                has_new_target: layout.new_target.is_some(),
+                ..flags_scan
+            },
+        )?;
+        if header.flags & (flags::CONSTRUCTOR | flags::DERIVED) == flags::CONSTRUCTOR {
+            header.this_slots = self.this_keys.len() as u16;
         }
-        match constructor_kind {
-            ConstructorKind::Base => unit_flags |= flags::CONSTRUCTOR,
-            ConstructorKind::Derived => unit_flags |= flags::CONSTRUCTOR | flags::DERIVED,
-            ConstructorKind::None => {}
-        }
-        if class_constructor {
-            unit_flags |= flags::CLASS_CONSTRUCTOR;
-        }
-        if layout.new_target.is_some() {
-            unit_flags |= flags::NEW_TARGET;
-        }
-        match self.function.execution_kind {
-            ExecutionKind::Normal => {}
-            ExecutionKind::Generator => unit_flags |= flags::GENERATOR,
-            ExecutionKind::Async => unit_flags |= flags::ASYNC,
-            ExecutionKind::AsyncGenerator => unit_flags |= flags::GENERATOR | flags::ASYNC,
-        }
-        if has_prototype && !class_constructor {
-            unit_flags |= flags::PROTOTYPE;
-        }
-        if self.is_script {
-            unit_flags |= flags::SCRIPT;
-        }
-        if matches!(self.function.kind, FunctionKind::Module) {
-            unit_flags |= flags::MODULE;
-        }
-        if self.is_script && matches!(self.function.kind, FunctionKind::Eval(_)) {
-            unit_flags |= flags::EVAL;
-        }
-        if flags_scan.has_arguments_or_rest {
-            unit_flags |= flags::ARGUMENTS;
-        }
-        if self.function.class_private_brand {
-            unit_flags |= flags::BRAND;
-        }
-
-        let this_slots = if constructor_kind == ConstructorKind::Base {
-            self.this_keys.len() as u16
-        } else {
-            0
-        };
-
-        let length = if self.function.rest_pattern_start == Some(0)
-            && self.function.parameters.is_empty()
-            && self.function.locals.is_empty()
-            && !flags_scan.has_pseudo_ops
-        {
-            0
-        } else {
-            u16::try_from(self.function.defined_argument_count)
-                .map_err(|_| LowerError::unsupported("too many arguments"))?
-        };
-
-        let authored_name = self
-            .function
-            .function_name
-            .map(|id| {
-                self.names
-                    .js_string(id)
-                    .map_err(|e| LowerError::Internal(e.to_string()))
-            })
-            .transpose()?;
-        let name_for_atom = match authored_name.as_ref() {
-            Some(s) if !s.is_empty() => Some(s.clone()),
-            _ => self.inferred_name.clone(),
-        };
-        let name_atom =
-            match name_for_atom {
-                Some(s) => Some(self.atom_value(&s)?.as_string().ok_or_else(|| {
-                    LowerError::Internal("function name atom is not string".into())
-                })?),
-                None => None,
-            };
-        let debug_name = authored_name
-            .as_ref()
-            .map(|s| match s.flat_latin1() {
-                Some(bytes) if bytes.is_ascii() => {
-                    String::from_utf8(bytes.to_vec()).expect("ASCII is UTF-8")
-                }
-                _ => String::from_utf16_lossy(&string_units(s)),
-            })
-            .unwrap_or_default();
-
-        let source_bytes = if self.cache.debug_info == DebugInfoMode::Full && !self.is_script {
-            self.function.source.range.as_ref().map(|r| {
-                Box::<[u8]>::from(&self.source.raw_bytes()[r.start.as_usize()..r.end.as_usize()])
-            })
-        } else {
-            None
-        };
-
-        let captures = self.build_captures(parent)?;
         let (positions, definition) = self.build_positions()?;
         self.builder.mark_back_edges();
 
         let mut unit = self.builder.finish(UnitLayout {
             register_count,
-            parameter_count,
             local_count,
-            flags: unit_flags,
-            this_slots,
             constant_count: self.pool.len() as u32,
             spill_register: layout.spill.map(|(r, _)| r as u16),
             spill_slots: match layout.spill {
@@ -4465,12 +4526,7 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
                 None => 0,
             },
             children,
-            captures,
-            name: debug_name,
-            name_atom,
-            length,
-            source: source_bytes,
-            filename: self.cache.filename.clone(),
+            ..header
         });
         if !positions.is_empty() || definition.is_some() || !self.direct_eval_sites.is_empty() {
             let meta = unit.metadata_mut();
@@ -4540,42 +4596,6 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
             }
         }
         false
-    }
-
-    fn build_captures(
-        &self,
-        parent: Option<&ParentCaptureSummary>,
-    ) -> Result<Vec<Capture>, LowerError> {
-        let mut captures = Vec::with_capacity(self.function.closure_variables.len());
-        let r16 = |idx: u32| {
-            u16::try_from(idx)
-                .map_err(|_| LowerError::unsupported("functions with more than 65535 registers"))
-        };
-        for var in &self.function.closure_variables {
-            let capture = match var.source {
-                ClosureSource::ParentLocal(local) => {
-                    let parent = parent
-                        .ok_or_else(|| LowerError::Internal("script local captured".into()))?;
-                    let loc = parent.local_location(local);
-                    if loc >= SPILLED {
-                        Capture::Slot(r16(loc - SPILLED)?)
-                    } else {
-                        Capture::Register(r16(loc)?)
-                    }
-                }
-                ClosureSource::ParentArgument(arg) => Capture::Register(r16(1 + u32::from(arg))?),
-                ClosureSource::ParentClosure(idx) => Capture::Outer(idx),
-                ClosureSource::Global
-                | ClosureSource::GlobalDeclaration
-                | ClosureSource::ParentGlobal(_)
-                | ClosureSource::ModuleDeclaration
-                | ClosureSource::ModuleImport
-                | ClosureSource::ModuleImportCollision
-                | ClosureSource::ModuleImportMeta => Capture::None,
-            };
-            captures.push(capture);
-        }
-        Ok(captures)
     }
 
     fn emit_handlers(&mut self) {
@@ -4702,6 +4722,185 @@ impl<'a, 'c> HirLowerer<'a, 'c> {
         };
         Ok((boxed, definition))
     }
+}
+
+/// The observable closure metadata is identical before and after the first call.
+#[allow(clippy::too_many_arguments)]
+fn function_header(
+    runtime: &mut Compiler<'_>,
+    function: &HirFunction,
+    names: &mut crate::engine::compiler::names::NameTable,
+    source: &crate::source::text::SourceText,
+    cache: &mut TreeCache,
+    parent: Option<&ParentCaptureSummary>,
+    inferred_name: Option<&JsString>,
+    is_script: bool,
+    flags_scan: FuncOpFlags,
+) -> Result<UnitLayout, LowerError> {
+    let parameter_count = u16::try_from(function.parameters.len())
+        .map_err(|_| LowerError::unsupported("too many parameters"))?;
+
+    let class_constructor = flags_scan.has_check_ctor;
+    let constructor_kind = if function.execution_kind != ExecutionKind::Normal {
+        ConstructorKind::None
+    } else if function.derived_class_constructor {
+        ConstructorKind::Derived
+    } else if matches!(function.kind, FunctionKind::Ordinary) || function.class_constructor {
+        ConstructorKind::Base
+    } else {
+        ConstructorKind::None
+    };
+    let has_prototype = matches!(
+        (function.kind, function.execution_kind),
+        (FunctionKind::Ordinary, ExecutionKind::Normal)
+            | (_, ExecutionKind::Generator | ExecutionKind::AsyncGenerator)
+    );
+    let mut unit_flags = 0u16;
+    if function.strict {
+        unit_flags |= flags::STRICT;
+    }
+    match constructor_kind {
+        ConstructorKind::Base => unit_flags |= flags::CONSTRUCTOR,
+        ConstructorKind::Derived => unit_flags |= flags::CONSTRUCTOR | flags::DERIVED,
+        ConstructorKind::None => {}
+    }
+    if class_constructor {
+        unit_flags |= flags::CLASS_CONSTRUCTOR;
+    }
+    if flags_scan.has_new_target {
+        unit_flags |= flags::NEW_TARGET;
+    }
+    match function.execution_kind {
+        ExecutionKind::Normal => {}
+        ExecutionKind::Generator => unit_flags |= flags::GENERATOR,
+        ExecutionKind::Async => unit_flags |= flags::ASYNC,
+        ExecutionKind::AsyncGenerator => unit_flags |= flags::GENERATOR | flags::ASYNC,
+    }
+    if has_prototype && !class_constructor {
+        unit_flags |= flags::PROTOTYPE;
+    }
+    if is_script {
+        unit_flags |= flags::SCRIPT;
+    }
+    if matches!(function.kind, FunctionKind::Module) {
+        unit_flags |= flags::MODULE;
+    }
+    if is_script && matches!(function.kind, FunctionKind::Eval(_)) {
+        unit_flags |= flags::EVAL;
+    }
+    if flags_scan.has_arguments_or_rest {
+        unit_flags |= flags::ARGUMENTS;
+    }
+    if function.class_private_brand {
+        unit_flags |= flags::BRAND;
+    }
+
+    let length = if function.rest_pattern_start == Some(0)
+        && function.parameters.is_empty()
+        && function.locals.is_empty()
+        && !flags_scan.has_pseudo_ops
+    {
+        0
+    } else {
+        u16::try_from(function.defined_argument_count)
+            .map_err(|_| LowerError::unsupported("too many arguments"))?
+    };
+
+    let authored_name = function
+        .function_name
+        .map(|id| {
+            names
+                .js_string(id)
+                .map_err(|e| LowerError::Internal(e.to_string()))
+        })
+        .transpose()?;
+    let name_for_atom = match authored_name.as_ref() {
+        Some(s) if !s.is_empty() => Some(s.clone()),
+        _ => inferred_name.cloned(),
+    };
+    let name_atom = match name_for_atom {
+        Some(s) => Some(
+            cache
+                .atom_value(runtime, &s)?
+                .as_string()
+                .ok_or_else(|| LowerError::Internal("function name atom is not string".into()))?,
+        ),
+        None => None,
+    };
+    let debug_name = authored_name
+        .as_ref()
+        .map(|s| match s.flat_latin1() {
+            Some(bytes) if bytes.is_ascii() => {
+                String::from_utf8(bytes.to_vec()).expect("ASCII is UTF-8")
+            }
+            _ => String::from_utf16_lossy(&string_units(s)),
+        })
+        .unwrap_or_default();
+
+    let source_bytes =
+        if cache.debug_info == DebugInfoMode::Full && !is_script {
+            function.source.range.as_ref().map(|r| {
+                Box::<[u8]>::from(&source.raw_bytes()[r.start.as_usize()..r.end.as_usize()])
+            })
+        } else {
+            None
+        };
+
+    let captures = build_captures(function, parent)?;
+
+    Ok(UnitLayout {
+        register_count: parameter_count.saturating_add(1),
+        parameter_count,
+        local_count: 0,
+        flags: unit_flags,
+        this_slots: 0,
+        constant_count: 0,
+        spill_register: None,
+        spill_slots: 0,
+        children: Vec::new(),
+        captures,
+        name: debug_name,
+        name_atom,
+        length,
+        source: source_bytes,
+        filename: cache.filename.clone(),
+    })
+}
+
+fn build_captures(
+    function: &HirFunction,
+    parent: Option<&ParentCaptureSummary>,
+) -> Result<Vec<Capture>, LowerError> {
+    let mut captures = Vec::with_capacity(function.closure_variables.len());
+    let r16 = |idx: u32| {
+        u16::try_from(idx)
+            .map_err(|_| LowerError::unsupported("functions with more than 65535 registers"))
+    };
+    for var in &function.closure_variables {
+        let capture = match var.source {
+            ClosureSource::ParentLocal(local) => {
+                let parent =
+                    parent.ok_or_else(|| LowerError::Internal("script local captured".into()))?;
+                let loc = parent.local_location(local);
+                if loc >= SPILLED {
+                    Capture::Slot(r16(loc - SPILLED)?)
+                } else {
+                    Capture::Register(r16(loc)?)
+                }
+            }
+            ClosureSource::ParentArgument(arg) => Capture::Register(r16(1 + u32::from(arg))?),
+            ClosureSource::ParentClosure(idx) => Capture::Outer(idx),
+            ClosureSource::Global
+            | ClosureSource::GlobalDeclaration
+            | ClosureSource::ParentGlobal(_)
+            | ClosureSource::ModuleDeclaration
+            | ClosureSource::ModuleImport
+            | ClosureSource::ModuleImportCollision
+            | ClosureSource::ModuleImportMeta => Capture::None,
+        };
+        captures.push(capture);
+    }
+    Ok(captures)
 }
 
 fn cmp_value_op(op: CmpOp) -> Opcode {

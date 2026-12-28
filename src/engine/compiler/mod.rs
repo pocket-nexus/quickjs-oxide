@@ -12,6 +12,9 @@ pub use options::{CompileOptions, DEFAULT_EVAL_FILENAME, EvalCompileContext};
 
 pub(crate) mod backend;
 pub(crate) mod hir;
+mod lazy_parse;
+#[cfg(any(test, feature = "test-support"))]
+pub use lazy_parse::diagnostics::{ParseWork, parse_work};
 mod model;
 pub(crate) mod module;
 mod names;
@@ -35,6 +38,7 @@ mod tests;
 use oxide_core::CodeUnitId;
 use oxide_core::vm::compile::Compiler;
 use oxide_core::vm::module::ModuleSource;
+use std::rc::Rc;
 
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::value::JsString;
@@ -79,6 +83,8 @@ fn compile_script_outline<'a>(
 ) -> Result<HirTree<'a>, Error> {
     let mut tree = Parser::parse_script_outline(source, JsString::try_from_utf8(filename)?)?;
     resolve_outline_tree(&mut tree)?;
+    #[cfg(any(test, feature = "test-support"))]
+    lazy_parse::diagnostics::outline(&mut tree);
     if let Some(error) = tree.pending_unsupported.take() {
         return Err(error);
     }
@@ -93,6 +99,8 @@ fn compile_eval_outline<'a>(
 ) -> Result<HirTree<'a>, Error> {
     let mut tree = Parser::parse_eval_outline(source, JsString::try_from_utf8(filename)?, context)?;
     resolve_outline_tree(&mut tree)?;
+    #[cfg(any(test, feature = "test-support"))]
+    lazy_parse::diagnostics::outline(&mut tree);
     if let Some(error) = tree.pending_unsupported.take() {
         return Err(error);
     }
@@ -106,6 +114,8 @@ fn compile_module_outline<'a>(
 ) -> Result<HirTree<'a>, Error> {
     let mut tree = Parser::parse_module_outline(source, name)?;
     resolve_outline_tree(&mut tree)?;
+    #[cfg(any(test, feature = "test-support"))]
+    lazy_parse::diagnostics::outline(&mut tree);
     if let Some(error) = tree.pending_unsupported.take() {
         return Err(error);
     }
@@ -190,16 +200,47 @@ pub(crate) fn compile_script_source_into(
     lower_streaming_tree_into(compiler, tree, debug_info)
 }
 
-/// Compile an eval [`SourceText`] directly through streaming per-function Register HIR into `compiler`.
-pub(crate) fn compile_eval_source_into(
+/// Executing source may defer pass two. Disassembly and image generation
+/// deliberately call the eager entry above, even with debug info enabled.
+pub(crate) fn compile_runtime_source_into(
     compiler: &mut Compiler<'_>,
-    source: &SourceText,
+    source: &Rc<SourceText>,
     filename: &str,
     debug_info: DebugInfoMode,
-    context: EvalCompileContext,
+    context: Option<EvalCompileContext>,
+    allow_lazy: bool,
 ) -> Result<LoweredScript, CompileTreeError> {
-    let tree = compile_eval_outline(source, filename, context).map_err(CompileTreeError::Front)?;
-    lower_streaming_tree_into(compiler, tree, debug_info)
+    let tree = match context {
+        Some(context) => compile_eval_outline(source, filename, context),
+        None => compile_script_outline(source, filename),
+    }
+    .map_err(CompileTreeError::Front)?;
+    if allow_lazy && lazy_parse::admit(compiler, &tree, debug_info) {
+        let state = lazy_parse::LazyCompilationState::new(tree, source.clone())?;
+        backend::lower_lazy_script(compiler, &state)
+    } else {
+        lower_streaming_tree_into(compiler, tree, debug_info)
+    }
+}
+
+pub(crate) fn compile_runtime_script(
+    compiler: &mut Compiler<'_>,
+    source: &[u8],
+    filename: &str,
+    debug_info: DebugInfoMode,
+    allow_lazy: bool,
+) -> Result<LoweredScript, CompileTreeError> {
+    validate_source_length(source.len()).map_err(CompileTreeError::Front)?;
+    let source = SourceText::try_from_raw_bytes(source)
+        .map_err(|e| CompileTreeError::Front(Error::from(e)))?;
+    compile_runtime_source_into(
+        compiler,
+        &Rc::new(source),
+        filename,
+        debug_info,
+        None,
+        allow_lazy,
+    )
 }
 
 /// Compile a module byte slice directly through streaming per-function Register HIR into `compiler`.
@@ -208,12 +249,20 @@ pub(crate) fn compile_module_bytes_into(
     source: &[u8],
     name: JsString,
     debug_info: DebugInfoMode,
+    allow_lazy: bool,
 ) -> Result<(ModuleSource, CodeUnitId), CompileTreeError> {
     validate_source_length(source.len()).map_err(CompileTreeError::Front)?;
     let source = SourceText::try_from_raw_bytes(source)
         .map_err(|e| CompileTreeError::Front(Error::from(e)))?;
+    let source = Rc::new(source);
     let tree = compile_module_outline(&source, name).map_err(CompileTreeError::Front)?;
-    lower_streaming_module_into(compiler, tree, debug_info)
+    // The Test262 harness inspects every unit for dynamic imports before execution.
+    if allow_lazy && lazy_parse::admit(compiler, &tree, debug_info) {
+        let state = lazy_parse::LazyCompilationState::new(tree, source.clone())?;
+        backend::lower_lazy_module(compiler, &state)
+    } else {
+        lower_streaming_module_into(compiler, tree, debug_info)
+    }
 }
 
 // QuickJS 2026-06-04 `JS_MAX_LOCAL_VARS` and `JS_STACK_SIZE_MAX` are both

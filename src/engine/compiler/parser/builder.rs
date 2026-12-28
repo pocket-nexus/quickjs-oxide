@@ -462,9 +462,10 @@ impl<'source> Parser<'source> {
                     f.hir.has_direct_eval = true;
                     f.context.summary_last_make_closure = None;
                 }
-                HirOp::NewTarget => {
+                HirOp::NewTarget | HirOp::This | HirOp::ActiveFunction | HirOp::HomeObject => {
                     if let Some(outline) = f.hir.outline.as_deref_mut() {
-                        outline.has_new_target = true;
+                        outline.has_new_target |= matches!(op, HirOp::NewTarget);
+                        outline.has_pseudo_ops = true;
                     }
                     f.context.summary_last_make_closure = None;
                 }

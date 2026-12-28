@@ -30,6 +30,7 @@ COMMANDS = {
         ("compile probe", "compile_probe", "build one compile probe against a checkout"),
         ("compile probes", "compile_probes", "build the Oxide and QuickJS compile probes"),
         ("compile matrix", "compile_matrix", "compile-only time across probes"),
+        ("compile lazy", "compile_lazy", "load, first and repeated calls, compilation work and retention"),
     ],
     "Explain": [
         ("probes", "probes", "Callgrind per-iteration Ir and per-function self cost"),

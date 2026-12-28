@@ -166,6 +166,7 @@ mod closures;
 mod debug;
 mod eval;
 mod hir_tests;
+mod lazy_parse_tests;
 mod limits;
 mod literals;
 mod modules;

@@ -63,6 +63,8 @@ def main(argv=None):
     parser.add_argument("--probe", type=Path, default=Path(__file__).resolve().parents[3] / "apps/cli/examples/compile_probe.rs",
                         help="probe source copied in as src/main.rs")
     parser.add_argument("--name", default="oxide-compile-probe", help="generated crate and binary name")
+    parser.add_argument("--test-support", action="store_true",
+                        help="enable the probe and engine test-support feature for diagnostic counters")
     args = parser.parse_args(argv)
     repo, output = args.repo.resolve(), args.output.resolve()
     source = args.probe.resolve()
@@ -85,7 +87,8 @@ def main(argv=None):
     probe_source_sha256 = digest(output / "src/main.rs")
     manifest = '\n'.join([
         '[package]', f'name={json.dumps(args.name)}', 'version="0.0.0"', 'edition="2024"',
-        '[workspace]', '[dependencies]',
+        '[workspace]', '[features]', 'test-support=["quickjs-oxide/test-support"]',
+        'default=["test-support"]' if args.test_support else 'default=[]', '[dependencies]',
         f'quickjs-oxide={{path={json.dumps(str(repo))},default-features=false}}',
         f'quickjs-oxide-host={{path={json.dumps(str(repo / "adapters/native"))}}}', '',
     ])
@@ -121,7 +124,7 @@ def main(argv=None):
         dependency_commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
         source_patch_sha256 = digest(output / "source.patch")
         source_identity = dict(kind="git-checkout", note="patch covers tracked files; stage receipt must additionally hash untracked implementation files")
-    metadata = dict(command=command, repository=str(repo), binary=str(binary), binary_sha256=digest(binary),
+    metadata = dict(command=command, test_support=args.test_support, repository=str(repo), binary=str(binary), binary_sha256=digest(binary),
                     source_sha256=probe_source_sha256, cargo_lock_sha256=digest(output / "Cargo.lock"),
                     dependency_commit=dependency_commit, source_identity=source_identity,
                     source_patch_sha256=source_patch_sha256,

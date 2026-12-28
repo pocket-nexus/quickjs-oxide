@@ -44,6 +44,8 @@ pub use crate::engine::api::{declare_thread_stack, number_to_string, quickjs_det
 pub use crate::engine::compiler::{
     CompileOptions, DebugInfoMode, ModuleImportAttribute, ModuleImportAttributes,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::engine::compiler::{ParseWork, parse_work};
 pub use crate::engine::value::bigint::{BigIntError, JsBigInt};
 pub use crate::engine::value::{JsString, JsStringError};
 /// The core's value, which [`Host::promise_rejection`] receives.
