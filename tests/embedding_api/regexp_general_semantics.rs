@@ -567,3 +567,368 @@ fn regexp_fast_paths_poll_interrupts_on_long_scans_and_many_short_matches() {
         );
     }
 }
+
+#[test]
+fn regexp_flags_getter_inplace_redefinition_side_effects_and_dictionary_mode() {
+    use quickjs_oxide::engine::api::core::RuntimeConfig;
+
+    let script = r#"
+    (() => {
+        const out = [];
+        const proto = RegExp.prototype;
+        const origFlags = Object.getOwnPropertyDescriptor(proto, "flags");
+
+        function checkThrow42(name, fn) {
+            let calls = 0, res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() { ++calls; throw 42; }
+                });
+                res = fn();
+            } catch (e) {
+                res = e;
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`${name}:${calls}:${JSON.stringify(res)}`);
+        }
+
+        checkThrow42("split_lim", () => "a,b".split(/,/, 3));
+        checkThrow42("split_nolim", () => "a,b".split(/,/));
+        checkThrow42("sym_split", () => RegExp.prototype[Symbol.split].call(/,/, "a,b", 3));
+        checkThrow42("match_nonglob", () => "a,b".match(/,/));
+        checkThrow42("sym_match_nonglob", () => RegExp.prototype[Symbol.match].call(/,/, "a,b"));
+        checkThrow42("match_glob", () => "a,b".match(/,/g));
+        checkThrow42("sym_match_glob", () => RegExp.prototype[Symbol.match].call(/,/g, "a,b"));
+        checkThrow42("replace_nonglob", () => "a,b".replace(/,/, ";"));
+        checkThrow42("replace_glob", () => "a,b".replace(/,/g, ";"));
+        checkThrow42("sym_replace", () => RegExp.prototype[Symbol.replace].call(/,/, "a,b", ";"));
+        checkThrow42("matchAll", () => Array.from("a,b".matchAll(/,/g)).length);
+        // search MUST NOT read flags
+        checkThrow42("search", () => "a,b".search(/,/));
+        checkThrow42("sym_search", () => RegExp.prototype[Symbol.search].call(/,/, "a,b"));
+
+        // Side-effecting flags + limit order & count, returning different flags
+        {
+            const log = [];
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() { log.push("flags"); return "i"; }
+                });
+                res = "aXbXc".split(/x/, { valueOf() { log.push("limit"); return 2; } });
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`order_i:${JSON.stringify(log)}:${JSON.stringify(res)}`);
+        }
+        {
+            const log = [];
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() { log.push("flags"); return "i"; }
+                });
+                res = "aXbXc".split(/x/, 2);
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`int_lim_i:${JSON.stringify(log)}:${JSON.stringify(res)}`);
+        }
+        {
+            const log = [];
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() { log.push("flags"); return "u"; }
+                });
+                res = "\uD83D\uDE00".split(/(?:)/);
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`split_u:${JSON.stringify(log)}:${res.length}`);
+        }
+        {
+            const log = [];
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() { log.push("flags"); return "g"; }
+                });
+                res = "a,b,c".match(/z/);
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`match_g:${JSON.stringify(log)}:${JSON.stringify(res)}`);
+        }
+        {
+            const log = [];
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() { log.push("flags"); return ""; }
+                });
+                res = "a,b,c".match(/,/g);
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`match_empty:${JSON.stringify(log)}:${JSON.stringify(res)}`);
+        }
+
+        // Self-restoring flags getter: restores original descriptor inside get()
+        // and returns "i" — split must still use the read "i" flag!
+        for (const [label, fn] of [
+            ["restore_i_lim", () => "aXbXc".split(/x/, 2)],
+            ["restore_i_nolim", () => "aXbXc".split(/x/)],
+            ["restore_i_sym", () => RegExp.prototype[Symbol.split].call(/x/, "aXbXc", 2)],
+            ["restore_i_named", () => "aXbXc".split(/(?<c>x)/, 3)],
+        ]) {
+            let calls = 0;
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    get() {
+                        ++calls;
+                        Object.defineProperty(proto, "flags", origFlags);
+                        return "i";
+                    }
+                });
+                res = fn();
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`${label}:${calls}:${JSON.stringify(res)}`);
+        }
+
+        // Dictionary-mode / data-property / deleted-symbol mutations must not hijack slots
+        {
+            const origSplit = Object.getOwnPropertyDescriptor(proto, Symbol.split);
+            let res;
+            try {
+                delete proto[Symbol.split];
+                proto.dummyProp = () => "HIJACKED_FROM_DUMMY";
+                res = "a,b".split(/,/);
+            } finally {
+                delete proto.dummyProp;
+                Object.defineProperty(proto, Symbol.split, origSplit);
+            }
+            out.push(`del_split_dummy:${JSON.stringify(res)}`);
+        }
+        {
+            let res;
+            try {
+                Object.defineProperty(proto, "flags", {
+                    configurable: true,
+                    enumerable: false,
+                    writable: true,
+                    value: "i"
+                });
+                res = "aXbXc".split(/x/, 2);
+            } finally {
+                Object.defineProperty(proto, "flags", origFlags);
+            }
+            out.push(`data_flags_i:${JSON.stringify(res)}`);
+        }
+        {
+            const origReplace = Object.getOwnPropertyDescriptor(proto, Symbol.replace);
+            let calls = 0, res;
+            try {
+                Object.defineProperty(proto, Symbol.replace, {
+                    configurable: true,
+                    get() { ++calls; throw 99; }
+                });
+                proto.dummyProp2 = () => "HIJACKED_REPLACE";
+                res = "a,b".replace(/,/, ";");
+            } catch (e) {
+                res = e;
+            } finally {
+                delete proto.dummyProp2;
+                Object.defineProperty(proto, Symbol.replace, origReplace);
+            }
+            out.push(`accessor_replace:${calls}:${JSON.stringify(res)}`);
+        }
+
+        return out.join("\n");
+    })()
+    "#;
+
+    let expected = [
+        "split_lim:1:42",
+        "split_nolim:1:42",
+        "sym_split:1:42",
+        "match_nonglob:1:42",
+        "sym_match_nonglob:1:42",
+        "match_glob:1:42",
+        "sym_match_glob:1:42",
+        "replace_nonglob:1:42",
+        "replace_glob:1:42",
+        "sym_replace:1:42",
+        "matchAll:1:42",
+        "search:0:1",
+        "sym_search:0:1",
+        r#"order_i:["flags","limit"]:["a","b"]"#,
+        r#"int_lim_i:["flags"]:["a","b"]"#,
+        r#"split_u:["flags"]:1"#,
+        r#"match_g:["flags"]:null"#,
+        r#"match_empty:["flags"]:[","]"#,
+        r#"restore_i_lim:1:["a","b"]"#,
+        r#"restore_i_nolim:1:["a","b","c"]"#,
+        r#"restore_i_sym:1:["a","b"]"#,
+        r#"restore_i_named:1:["a","X","b"]"#,
+        r#"del_split_dummy:["a,b"]"#,
+        r#"data_flags_i:["a","b"]"#,
+        "accessor_replace:1:99",
+    ]
+    .join("\n");
+
+    let configs = [
+        ("default", RuntimeConfig::default()),
+        ("low_memory", RuntimeConfig::low_memory()),
+        (
+            "low_memory_eager",
+            RuntimeConfig::low_memory().with_lazy_builtins(false),
+        ),
+    ];
+    for (name, config) in configs {
+        let runtime = Runtime::try_with_config(config).expect("create runtime");
+        let context = runtime.new_context().expect("create context");
+        let got = match context.eval(script) {
+            Ok(Value::String(s)) => s.to_utf8_lossy(),
+            Ok(other) => panic!("{name}: expected string, got {other:?}"),
+            Err(err) => panic!("{name}: script failed: {err}"),
+        };
+        assert_eq!(got, expected, "mismatch under config={name}");
+    }
+}
+
+#[test]
+fn regexp_replaced_protocol_and_accessors_never_collide_after_gc() {
+    // Under gc-stress every allocation triggers GC; in normal mode 30_000
+    // closure allocations cross the GC threshold (historically colliding at
+    // iter 3943..24341 before fixed roots were added).
+    #[cfg(feature = "gc-stress")]
+    let iters = 200usize;
+    #[cfg(not(feature = "gc-stress"))]
+    let iters = 30_000usize;
+
+    let cases = [
+        (
+            "Symbol.replace",
+            r#"
+            RegExp.prototype[Symbol.replace] = null;
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                RegExp.prototype[Symbol.replace] = function() { hit++; return "CUSTOM"; };
+                const res = "a,b".replace(/,/, ";");
+                if (hit !== 1 || res !== "CUSTOM") throw new Error("replace collision at " + i);
+            }
+            "ok"
+            "#,
+        ),
+        (
+            "Symbol.split",
+            r#"
+            RegExp.prototype[Symbol.split] = null;
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                RegExp.prototype[Symbol.split] = function() { hit++; return "CUSTOM"; };
+                const res = "a,b".split(/,/);
+                if (hit !== 1 || res !== "CUSTOM") throw new Error("split collision at " + i);
+            }
+            "ok"
+            "#,
+        ),
+        (
+            "Symbol.match",
+            r#"
+            RegExp.prototype[Symbol.match] = null;
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                RegExp.prototype[Symbol.match] = function() { hit++; return "CUSTOM"; };
+                const res = "a,b".match(/,/);
+                if (hit !== 1 || res !== "CUSTOM") throw new Error("match collision at " + i);
+            }
+            "ok"
+            "#,
+        ),
+        (
+            "Symbol.search",
+            r#"
+            RegExp.prototype[Symbol.search] = null;
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                RegExp.prototype[Symbol.search] = function() { hit++; return "CUSTOM"; };
+                const res = "a,b".search(/,/);
+                if (hit !== 1 || res !== "CUSTOM") throw new Error("search collision at " + i);
+            }
+            "ok"
+            "#,
+        ),
+        (
+            "exec",
+            r#"
+            RegExp.prototype.exec = null;
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                RegExp.prototype.exec = function() { hit++; return null; };
+                const res = /a/.test("a");
+                if (hit !== 1 || res !== false) throw new Error("exec collision at " + i);
+            }
+            "ok"
+            "#,
+        ),
+        (
+            "flags",
+            r#"
+            const proto = RegExp.prototype;
+            Object.defineProperty(proto, "flags", { configurable: true, enumerable: false, get: undefined });
+            const desc = { configurable: true, enumerable: false, get: undefined };
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                desc.get = function() { hit++; return "i"; };
+                Object.defineProperty(proto, "flags", desc);
+                const res = "aXb".split(/x/, 2);
+                if (hit !== 1 || res.length !== 2 || res[0] !== "a" || res[1] !== "b") {
+                    throw new Error("flags collision at " + i);
+                }
+            }
+            "ok"
+            "#,
+        ),
+        (
+            "global",
+            r#"
+            const proto = RegExp.prototype;
+            Object.defineProperty(proto, "global", { configurable: true, enumerable: false, get: undefined });
+            const desc = { configurable: true, enumerable: false, get: undefined };
+            for (let i = 0; i < ITERS; i++) {
+                let hit = 0;
+                desc.get = function() { hit++; return false; };
+                Object.defineProperty(proto, "global", desc);
+                const res = /a/g.flags;
+                if (hit !== 1 || res !== "") throw new Error("global collision at " + i);
+            }
+            "ok"
+            "#,
+        ),
+    ];
+
+    for (name, template) in cases {
+        let script = template.replace("ITERS", &iters.to_string());
+        assert_eq!(eval_str(&script), "ok", "failed for {name}");
+    }
+}

@@ -198,9 +198,10 @@ pub struct Heap {
     /// `callee`), sloppy then strict: learned from the first of each and
     /// marked as roots.
     pub(crate) arguments_shapes: [Option<ShapeId>; 2],
-    /// Cached shapes for RegExp instances (`lastIndex`) and RegExp match arrays
-    /// (`index`, `input`, `groups`): learned lazily and marked as roots.
-    pub(crate) regexp_shapes: [Option<ShapeId>; 2],
+    /// Cached shapes for RegExp instances (`lastIndex`), RegExp match arrays
+    /// (`index`, `input`, `groups`), and pristine `%RegExp.prototype%`:
+    /// learned lazily or at install and marked as roots.
+    pub(crate) regexp_shapes: [Option<ShapeId>; 3],
     /// The job queue: roots until each runs.
     pub(crate) jobs: alloc::collections::VecDeque<crate::vm::jobs::Job>,
 }
@@ -272,7 +273,7 @@ impl Heap {
             closure_shapes: [None; CLOSURE_SHAPES],
             pending_closure_shapes: [None; CLOSURE_SHAPES],
             arguments_shapes: [None; 2],
-            regexp_shapes: [None; 2],
+            regexp_shapes: [None; 3],
             jobs: alloc::collections::VecDeque::new(),
         };
         let cell = heap

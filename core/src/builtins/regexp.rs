@@ -363,8 +363,11 @@ pub(super) fn source(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Throw> {
     string_units(cx, &text)
 }
 
-/// `%RegExp.prototype%`'s eight flag accessors as installed: its shape,
-/// each accessor's slot and getter, and the keys.
+/// `%RegExp.prototype%`'s flag accessors, `exec`, and protocol methods as
+/// installed: its non-dictionary shape (rooted in `heap.regexp_shapes[2]`, or
+/// `ShapeId(NONE)` if `%RegExp.prototype%` started as a dictionary), each
+/// accessor's slot and getter (rooted in `heap.roots.fixed` when non-dictionary
+/// so GC can never recycle their `ObjectId`s), and the keys.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RegExpFlagCache {
     shape: crate::value::ShapeId,
@@ -374,9 +377,10 @@ pub(crate) struct RegExpFlagCache {
     /// `exec`'s slot and the intrinsic `exec`.
     exec_slot: u32,
     exec: ObjectId,
-    /// Combined `(slot, expected_object)` table for `exec` + the 8 flag getters
-    /// for a single tight inline loop without closure overhead.
-    pristine_slots: [(u32, ObjectId); 9],
+    /// Combined `(slot, expected_object)` table for `exec`, `flags`, and the
+    /// 8 individual flag getters for a single tight inline loop without
+    /// closure overhead.
+    pristine_slots: [(u32, ObjectId); 10],
     /// The slots and intrinsic methods of `@@match`, `@@matchAll`,
     /// `@@replace`, `@@search` and `@@split`.
     symbol_slots: [(crate::SymbolId, u32, ObjectId); 5],
@@ -422,6 +426,17 @@ impl RegExpFlagCache {
         heap.shape_of(prototype) == self.shape
             && self.proto_is_pristine(heap.slots_slice(prototype))
     }
+
+    #[inline(always)]
+    fn proto_exec_is_pristine(&self, proto_slots: &[Value]) -> bool {
+        proto_slots[self.exec_slot as usize] == Value::object(self.exec)
+    }
+
+    #[inline(always)]
+    fn is_proto_exec_pristine(&self, heap: &crate::heap::Heap, prototype: ObjectId) -> bool {
+        heap.shape_of(prototype) == self.shape
+            && self.proto_exec_is_pristine(heap.slots_slice(prototype))
+    }
 }
 
 /// Records the flag accessors once every builtin is installed.
@@ -441,6 +456,15 @@ pub(super) fn record_flag_cache(cx: &mut Cx<'_>) -> Result<(), HeapError> {
             .expect("a getter");
         keys[index] = key;
     }
+    let (flags_slot, _) = cx
+        .heap
+        .lookup_own(prototype, Names::key(cx.realm.names.flags))
+        .expect("RegExp.prototype.flags");
+    let flags_getter = cx
+        .heap
+        .get_slot(prototype, flags_slot)
+        .as_object()
+        .expect("flags getter");
     let (exec_slot, _) = cx
         .heap
         .lookup_own(prototype, Names::key(cx.realm.names.exec))
@@ -473,12 +497,31 @@ pub(super) fn record_flag_cache(cx: &mut Cx<'_>) -> Result<(), HeapError> {
             .expect("a RegExp protocol method");
         symbol_slots[index] = (symbol, slot, method);
     }
-    let mut pristine_slots = [(exec_slot, exec); 9];
+    let mut pristine_slots = [(exec_slot, exec); 10];
+    pristine_slots[1] = (flags_slot, flags_getter);
     for index in 0..8 {
-        pristine_slots[index + 1] = (slots[index], getters[index]);
+        pristine_slots[index + 2] = (slots[index], getters[index]);
     }
+    // Dictionary prototypes keep the same ShapeId across mutations and slot
+    // reuse, so disable raw-slot shortcuts when `%RegExp.prototype%` starts in
+    // dictionary mode (e.g. `--low-memory` / `--lazy-builtins`). Otherwise
+    // root the shape and every cached intrinsic function so GC can never
+    // recycle their ShapeId or ObjectIds.
+    let shape = if cx.heap.is_dictionary(prototype) {
+        crate::value::ShapeId(crate::heap::object::NONE)
+    } else {
+        let shape = cx.heap.shape_of(prototype);
+        cx.heap.regexp_shapes[2] = Some(shape);
+        for &(_, id) in &pristine_slots {
+            cx.heap.add_fixed_root(Value::object(id));
+        }
+        for &(_, _, id) in &symbol_slots {
+            cx.heap.add_fixed_root(Value::object(id));
+        }
+        shape
+    };
     let _ = cx.realm.regexp_flags.set(RegExpFlagCache {
-        shape: cx.heap.shape_of(prototype),
+        shape,
         slots,
         getters,
         keys,
@@ -1916,6 +1959,24 @@ fn pristine_exec_flags(cx: &Cx<'_>, object: ObjectId) -> Option<RegExpFlags> {
     pristine_exec_flags_with(cx, object, cache)
 }
 
+/// Whether `object` is an unmodified `%RegExp%` instance whose `exec` is the
+/// intrinsic one. Unlike `pristine_exec_flags`, this does not depend on
+/// `RegExp.prototype.flags` or the individual flag getters (used by
+/// `@@search`, which never reads `flags`).
+#[inline]
+fn pristine_exec_only(cx: &Cx<'_>, object: ObjectId) -> bool {
+    let Some(cache) = cx.realm.regexp_flags.get() else {
+        return false;
+    };
+    let heap = &*cx.heap;
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let header = heap.header(object);
+    header.kind == ObjectKind::RegExp
+        && Some(header.shape) == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+        && heap.prototype_of(object) == Some(prototype)
+        && cache.is_proto_exec_pristine(heap, prototype)
+}
+
 #[inline]
 fn append_bytes(out: &mut Vec<u8>, slice: &[u8]) -> Result<(), ()> {
     if out
@@ -2737,7 +2798,7 @@ pub(super) fn symbol_search(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Th
     let object = this_object(cx, &site)?;
     let string = site.arg(cx, 0);
     let string = to_string_id(cx, string)?;
-    if pristine_exec_flags(cx, object).is_some() {
+    if pristine_exec_only(cx, object) {
         return symbol_search_pristine(cx, object, string);
     }
     let key = Names::key(cx.realm.names.last_index);
@@ -2954,28 +3015,35 @@ pub(super) fn symbol_split(cx: &mut Cx<'_>, site: CallSite) -> Result<Value, Thr
     root(cx, Value::string(string));
     let limit_value = site.arg(cx, 1);
     let pure_limit = pure_uint32_limit(limit_value);
+    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+    let pristine_before_flags = cx.realm.regexp_flags.get().is_some_and(|cache| {
+        let heap = &*cx.heap;
+        let header = heap.header(object);
+        header.kind == ObjectKind::RegExp
+            && Some(header.shape) == cx.realm.regexp_instance_shape.get().map(|(shape, _)| shape)
+            && heap.prototype_of(object) == Some(prototype)
+            && cache.is_proto_pristine(heap, prototype)
+    });
     if let Some(limit) = pure_limit
-        && let Some(flags) = pristine_exec_flags(cx, object)
-        && !flags.contains(RegExpFlags::STICKY)
+        && pristine_before_flags
     {
-        return symbol_split_pristine(cx, object, string, flags, limit);
+        let compiled = cx.heap.regexps.program(cx.heap.header(object).payload);
+        let flags = compiled.flags();
+        if compiled.group_names().is_none() && !flags.contains(RegExpFlags::STICKY) {
+            return symbol_split_pristine(cx, object, string, flags, limit);
+        }
     }
     let mut flags = flags_text(cx, object)?;
     let unicode = has(&flags, b'u') || has(&flags, b'v');
-    // Only elide the independent sticky splitter when `limit` cannot execute
-    // user JS (no `valueOf`/`@@toPrimitive`, no `compile`, no GC) and
-    // `RegExp.prototype` (`flags` getters + `exec`) is pristine.
-    let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
-    let searcher = match cx.realm.regexp_flags.get() {
-        Some(cache)
-            if pure_limit.is_some()
-                && !has(&flags, b'y')
-                && pristine_flags(cx, object, cache).is_some()
-                && cache.is_proto_pristine(cx.heap, prototype) =>
-        {
-            Some(cx.heap.header(object).payload)
-        }
-        _ => None,
+    // Only elide the independent sticky splitter when `object` and
+    // `RegExp.prototype` (`exec`, `flags`, and all 8 flag getters) were
+    // ALREADY pristine before `flags_text` ran (so a custom `flags` getter
+    // that restores the original descriptor and returns different flags cannot
+    // reuse `object`'s original program) and `limit` cannot execute user JS.
+    let searcher = if pristine_before_flags && pure_limit.is_some() && !has(&flags, b'y') {
+        Some(cx.heap.header(object).payload)
+    } else {
+        None
     };
     if !has(&flags, b'y') {
         flags.push(u16::from(b'y'));
@@ -3241,20 +3309,19 @@ pub(crate) fn string_match(
                 let method = proto_slots[slot as usize];
                 if method == Value::object(intrinsic_method)
                     && let Some(this_str) = this.as_string()
-                    && cache.proto_is_pristine(proto_slots)
                 {
-                    let compiled = heap.regexps.program(header.payload);
-                    if compiled.group_names().is_none() {
-                        let flags = compiled.flags();
-                        match protocol {
-                            RegExpProtocol::Match => {
+                    match protocol {
+                        RegExpProtocol::Match if cache.proto_is_pristine(proto_slots) => {
+                            let compiled = heap.regexps.program(header.payload);
+                            if compiled.group_names().is_none() {
+                                let flags = compiled.flags();
                                 return symbol_match_pristine(cx, object, this_str, flags);
                             }
-                            RegExpProtocol::Search => {
-                                return symbol_search_pristine(cx, object, this_str);
-                            }
-                            _ => {}
                         }
+                        RegExpProtocol::Search if cache.proto_exec_is_pristine(proto_slots) => {
+                            return symbol_search_pristine(cx, object, this_str);
+                        }
+                        _ => {}
                     }
                 }
                 if ops::is_callable(cx.heap, method) {
@@ -3307,4 +3374,122 @@ pub(crate) fn check_global_flag(cx: &mut Cx<'_>, object: ObjectId) -> Result<(),
         return Err(error::type_error(cx, "regexp must have the 'g' flag"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{Runtime, RuntimeConfig};
+
+    #[test]
+    fn regexp_flag_cache_roots_cached_objects_and_prototype_shape_across_gc() {
+        let mut runtime = Runtime::with_config(RuntimeConfig::default()).unwrap();
+        let prototype = runtime.realm().intrinsic(Intrinsic::RegExpPrototype);
+        assert!(!runtime.heap.is_dictionary(prototype));
+        let cache = *runtime
+            .realm()
+            .regexp_flags
+            .get()
+            .expect("RegExpFlagCache installed");
+        assert_eq!(cache.shape, runtime.heap.shape_of(prototype));
+        assert_eq!(runtime.heap.regexp_shapes[2], Some(cache.shape));
+
+        let mut cached_ids = Vec::with_capacity(15);
+        for &(slot, id) in &cache.pristine_slots {
+            cached_ids.push(id);
+            runtime.heap.set_slot(prototype, slot, Value::UNDEFINED);
+        }
+        for &(_, slot, id) in &cache.symbol_slots {
+            cached_ids.push(id);
+            runtime.heap.set_slot(prototype, slot, Value::NULL);
+        }
+
+        // Force RegExp.prototype off its original shape (transition + delete -> dictionary).
+        let extra_key = runtime.heap.property_key("temp_gc_probe").unwrap();
+        runtime
+            .heap
+            .add_property(
+                prototype,
+                extra_key,
+                PropertyFlags::data(true, true, true),
+                Value::int32(1),
+            )
+            .unwrap();
+        assert_ne!(runtime.heap.shape_of(prototype), cache.shape);
+        let _ = runtime.heap.delete_property(prototype, extra_key).unwrap();
+        assert!(runtime.heap.is_dictionary(prototype));
+        assert_ne!(runtime.heap.shape_of(prototype), cache.shape);
+
+        // Collect twice (clearing even gc-stress quarantine) and verify heap invariants.
+        runtime.heap.collect();
+        runtime.heap.collect();
+        runtime.heap.verify();
+
+        // Both the cached prototype ShapeId and all 15 cached intrinsic ObjectIds must stay live.
+        assert!(
+            runtime.heap.shapes.is_live(cache.shape.0),
+            "cached RegExp.prototype ShapeId must remain rooted across GC"
+        );
+        for &id in &cached_ids {
+            assert!(
+                runtime.heap.is_live(Value::object(id)),
+                "cached intrinsic ObjectId {id:?} must remain rooted across GC"
+            );
+        }
+
+        // Fresh function and shape allocations must never collide with any cached ID.
+        let mark = runtime.heap.roots().mark();
+        for i in 0..64u32 {
+            let func = runtime.heap.alloc_function(None, None).unwrap();
+            runtime.heap.roots().push(Value::object(func));
+            assert!(
+                !cached_ids.contains(&func),
+                "newly allocated JS function collided with cached intrinsic ObjectId {func:?}"
+            );
+            let obj = runtime
+                .heap
+                .alloc_object(ObjectKind::Ordinary, None, 0)
+                .unwrap();
+            runtime.heap.roots().push(Value::object(obj));
+            let key = runtime.heap.property_key(&format!("probe_{i}")).unwrap();
+            runtime
+                .heap
+                .add_property(
+                    obj,
+                    key,
+                    PropertyFlags::data(true, true, true),
+                    Value::int32(i as i32),
+                )
+                .unwrap();
+            assert_ne!(
+                runtime.heap.shape_of(obj),
+                cache.shape,
+                "newly allocated ShapeId collided with cached RegExp.prototype ShapeId"
+            );
+        }
+        runtime.heap.roots().truncate(mark);
+        runtime.heap.collect();
+        runtime.heap.verify();
+    }
+
+    #[test]
+    fn regexp_flag_cache_disables_raw_slot_shortcuts_for_dictionary_prototype() {
+        let mut runtime = Runtime::with_config(RuntimeConfig::low_memory()).unwrap();
+        let prototype = runtime.realm().intrinsic(Intrinsic::RegExpPrototype);
+        assert!(runtime.heap.is_dictionary(prototype));
+        let cache = *runtime
+            .realm()
+            .regexp_flags
+            .get()
+            .expect("RegExpFlagCache installed");
+        assert_eq!(
+            cache.shape,
+            crate::value::ShapeId(crate::heap::object::NONE)
+        );
+        assert_eq!(runtime.heap.regexp_shapes[2], None);
+        assert_ne!(runtime.heap.shape_of(prototype), cache.shape);
+        runtime.heap.collect();
+        runtime.heap.collect();
+        runtime.heap.verify();
+    }
 }
