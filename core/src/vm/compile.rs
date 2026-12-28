@@ -512,6 +512,7 @@ pub(super) fn materialize(
     function: ObjectId,
     bytecode: BytecodeId,
     id: CodeUnitId,
+    receiver_or_target: Value,
 ) -> Result<(), Throw> {
     let Some(mut resume) = cx.heap.code.resume(id).take() else {
         return Err(error::throw(
@@ -522,6 +523,7 @@ pub(super) fn materialize(
     };
     let mark = cx.heap.roots().mark();
     cx.heap.roots().push(Value::object(function));
+    cx.heap.roots().push(receiver_or_target);
     let result = resume(&mut Compiler::new(cx.heap, cx.static_code, cx.realm));
     cx.heap.roots().truncate(mark);
     let fresh = match result {

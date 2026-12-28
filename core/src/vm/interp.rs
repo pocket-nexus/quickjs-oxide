@@ -906,18 +906,20 @@ fn write_new_target(cx: &mut Cx<'_>, base: usize, unit: &CodeUnit, new_target: V
 /// Lazy children are always dynamic. Ordinary static calls still bypass
 /// this path. Drop the header reference before a callback can collect.
 #[inline]
-fn executable<'a>(
+fn executable<'a, const CONSTRUCT: bool>(
     cx: &mut Cx<'a>,
     object: ObjectId,
     bytecode: BytecodeId,
     id: CodeUnitId,
+    receiver_or_target: Value,
 ) -> Result<UnitRef<'a>, Throw> {
     let unit = cx.unit(id);
-    if !unit.code.is_empty() {
+    // Reject non-constructors from the header before any fallible work.
+    if !unit.code.is_empty() || (CONSTRUCT && !unit.has(flags::CONSTRUCTOR)) {
         return Ok(unit);
     }
     drop(unit);
-    super::compile::materialize(cx, object, bytecode, id)?;
+    super::compile::materialize(cx, object, bytecode, id, receiver_or_target)?;
     Ok(cx.unit(id))
 }
 
@@ -933,7 +935,8 @@ pub(super) fn call_from_rust(
         Callee::Bytecode(object, bytecode) => {
             cx.heap.vm.frameless_native = false;
             let unit_id = cx.heap.bytecode_unit(bytecode);
-            let unit = executable(cx, object, bytecode, unit_id)?;
+            let unit =
+                executable::<false>(cx, object, bytecode, unit_id, cx.heap.vm.registers[base])?;
             let frame = Frame {
                 unit: unit_id,
                 function: object,
@@ -1045,7 +1048,7 @@ pub(super) fn construct_from_rust(
     match callee(cx.heap, function) {
         Callee::Bytecode(object, bytecode) => {
             let unit_id = cx.heap.bytecode_unit(bytecode);
-            let unit = executable(cx, object, bytecode, unit_id)?;
+            let unit = executable::<true>(cx, object, bytecode, unit_id, new_target)?;
             if !unit.has(flags::CONSTRUCTOR) {
                 return Err(error::not_a_constructor(cx, function));
             }
@@ -1995,10 +1998,16 @@ fn invoke<'a, const CONSTRUCT: bool, const TAIL: bool>(
                 argc: argc as u32,
                 flags,
             };
-            let next = match executable(cx, object, bytecode, unit_id) {
-                Ok(unit) => unit,
-                Err(throw) => return Called::Threw(throw),
+            let receiver_or_target = if CONSTRUCT {
+                cx.heap.vm.registers[base + window]
+            } else {
+                this
             };
+            let next =
+                match executable::<CONSTRUCT>(cx, object, bytecode, unit_id, receiver_or_target) {
+                    Ok(unit) => unit,
+                    Err(throw) => return Called::Threw(throw),
+                };
             match enter_callee::<CONSTRUCT, TAIL>(cx, &next, &next_frame, function, this, site) {
                 Entry::Entered => {
                     *frame = next_frame;
