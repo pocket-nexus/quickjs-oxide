@@ -431,3 +431,79 @@ fn spilled_parent_layout_survives_a_delayed_child() {
     assert_eq!(context.eval("read()").unwrap(), Value::Int(43));
     assert_eq!(parse_work().full, before.full + 1);
 }
+
+#[test]
+fn eval_and_function_check_early_but_defer_the_created_functions() {
+    let (runtime, context) = stressed();
+    for program in [
+        "eval('function unused(){let x; let x;}')",
+        "(0,eval)('function unused(){return /[/;}')",
+        "Function('a','a',\"'use strict'; return a;\")",
+    ] {
+        let check = format!("try {{ {program}; false }} catch(e) {{ e instanceof SyntaxError }}");
+        assert_eq!(
+            context.eval(&check).unwrap(),
+            Value::Bool(true),
+            "{program}"
+        );
+    }
+    // TARGET-DIRECT-EVAL-001 applies to both modes. Even the direct call
+    // sees the global tag. The constructor also starts in the global realm.
+    let before = parse_work();
+    context
+        .eval(
+            r#"
+        var tag=14;
+        function make(tag) {
+            return [eval('(function direct(){return tag})'),
+                    (0,eval)('(function indirect(){return tag})'),
+                    Function('return tag')];
+        }
+        var forms = make(0);
+    "#,
+        )
+        .unwrap();
+    let created = parse_work();
+    assert_eq!(created.preparsed - before.preparsed, 4);
+    assert_eq!(created.full - before.full, 1);
+    runtime.run_gc().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            context
+                .eval("forms[0]() + forms[1]() + forms[2]()")
+                .unwrap(),
+            Value::Int(42)
+        );
+        assert_eq!(parse_work().generated - before.generated, 4);
+    }
+}
+
+#[test]
+fn one_uncompiled_closure_pins_one_carrier_until_collection_or_first_call() {
+    let (runtime, context) = test_context();
+    let body = "a".repeat(2048);
+    let mut source = String::from("var fs = [");
+    for i in 0..512 {
+        source.push_str(&format!("function f{i}(){{/*{body}*/return {i}}},"));
+    }
+    source.push_str("];var survivor=fs[511]; fs=null;");
+    for release in ["survivor=null;", "survivor()"] {
+        let before = parse_work();
+        context.eval(&source).unwrap();
+        runtime.run_gc().unwrap();
+        assert_eq!(
+            parse_work().retained_source - before.retained_source,
+            source.len()
+        );
+        assert_eq!(parse_work().full, before.full);
+        let value = context.eval(release).unwrap();
+        runtime.run_gc().unwrap();
+        assert_eq!(parse_work().retained_source, before.retained_source);
+        if release == "survivor()" {
+            assert_eq!(value, Value::Int(511));
+            assert_eq!(parse_work().full, before.full + 1);
+        } else {
+            assert_eq!(parse_work().full, before.full);
+        }
+    }
+}

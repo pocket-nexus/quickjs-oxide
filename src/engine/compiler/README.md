@@ -6,7 +6,7 @@ Scripts, ES modules, `eval`, the `Function` constructor, and `qjsc` (`.oxc` and
 
 ```text
 source -> lexer -> Pass 1 outline & capture summary (zero HIR blocks)
-       -> Pass 2 per-function HIR -> resolution -> backend -> oxide_core::CodeUnit (immediate drop)
+       -> Pass 2 now or on first entry -> HIR -> resolution -> backend -> oxide_core::CodeUnit
 ```
 
 There is no legacy stack-IR representation or stack-to-HIR conversion path.
@@ -42,6 +42,60 @@ optimizations, register allocation, or emitted VM bytecode live in
   propagation over SSA values and uncaptured locals ([`ssa.rs`](hir/ssa.rs)), and
   a structural + SSA dominance verifier (`verify.rs`, invoked under
   `#[cfg(test)]`).
+
+## Deferred source functions
+
+Runtime source compilation uses the same grammar in both passes. As in
+[V8's lazy parser](https://v8.dev/blog/preparser), the first pass visits
+unused bodies and records bindings and captures before any code runs.
+Pass 2 starts at the original function checkpoint, restores the lexical
+context and skips each direct child using its resume checkpoint. The parent
+still needs a child header with its name, length, source range, location,
+function kind and exact capture locations. A wide parent computes its
+register and spill layout before creating the header.
+
+The entry script, eval or module runs through both passes immediately.
+Ordinary functions, methods and arrows with a source range and resume
+checkpoint can defer, including async and generator forms. A body spanning
+32,767 or more bytes stays eager for the reachable stack-limit check, as
+do class constructors and synthetic initializers. Their ordinary children
+may still defer. The entire source stays eager in these cases.
+
+- The embedder turned off deferral with `Runtime::set_lazy_parsing(false)`,
+  selected stripped debug or source information, or used a heap cap or
+  compact growth. Previously created closures retain their policy.
+- A `with` statement requires the backend's early error. The engine's
+  existing direct eval deviation still applies (TARGET-DIRECT-EVAL-001).
+- The source exceeds 8 MiB or 32,768 functions including the root, or
+  candidate ranges cover less than one eighth of an input over 64 KiB.
+  A script under 512 bytes with just one anonymous function also stays eager.
+- Disassembly, source inspection for Test262 and offline image generation
+  require complete trees. The image encoder rejects an unresolved header.
+  The runtime-only CLI has no parser dependency.
+
+`lazy_parse::materialize` borrows the resolved tree, function ID, carrier,
+child checkpoints and captured locals and returns a single boxed HIR
+function. A shared source unit owns the carrier, the coordinate index,
+interned names, module bindings and lexical skeletons. A failed attempt
+may consume optional lookup hints. The existing uncached resolver can
+retry because the checkpoints, names and ancestor scopes remain available.
+Only after the final fallible step may `on_commit` release the outline
+and any scopes without outstanding children. Calling a sibling or returning
+through a host callback happens outside the mutable tree borrow.
+
+On this branch the standalone adapter publishes these trees in the
+GC-managed code store. The first call stages a complete function using
+`Compiler::instantiate`. Successful staging leaves only an infallible swap
+of the unit, constants and child tables under the original bytecode ID.
+All instances then share the result, keeping their own captured cells.
+On failure the callback is restored before the exception escapes.
+Ordinary static call plans do not apply to this dynamic store.
+
+One escaping unused function can hold the entire input and remaining
+outline arena until it is called or collected. This host allocation is
+outside the engine heap budget. Debug copies for `toString` are separate.
+See [compile lazy](../../../scripts/benchmark/README.md#compile-lazy) for
+the phase counters and the single-survivor experiment.
 
 ## Backend lowering
 

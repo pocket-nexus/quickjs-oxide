@@ -12,8 +12,8 @@ use super::value::Value;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalOptions {
     pub filename: String,
-    /// The code is freed once nothing names it (a REPL's line), instead of
-    /// living as long as the runtime.
+    /// Allow collection once no function references the code (a REPL's line).
+    /// Trees with deferred bodies are always collectible, even if false.
     pub transient: bool,
 }
 
