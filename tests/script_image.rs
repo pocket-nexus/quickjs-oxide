@@ -723,7 +723,9 @@ mod firmware {
                         assert!(firmware);
                         assert!(image.metadata.as_ptr_range().contains(&bytes.as_ptr()));
                     }
-                    StringRepr::OneByte(Latin1::Owned(_)) => assert!(!firmware),
+                    StringRepr::OneByte(Latin1::Owned(_) | Latin1::Inline { .. }) => {
+                        assert!(!firmware)
+                    }
                     _ => panic!("Latin-1 text"),
                 }
             }
