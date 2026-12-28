@@ -22,7 +22,7 @@ use crate::bytecode::{CodeStore, CodeUnit, CodeUnitId, Units, ValidateError, val
 use crate::heap::hash::FxHashMap;
 use crate::heap::{AtomMode, BytecodeTemplate, Heap, HeapError};
 use crate::runtime::{Intrinsic, Realm};
-use crate::value::{ObjectId, Value};
+use crate::value::{BytecodeId, ObjectId, Value};
 
 /// The code store a compilation publishes into: owned before the program
 /// runs (units go in the static store), shared while it runs (units go in
@@ -243,8 +243,52 @@ impl<'a> Compiler<'a> {
     /// the heap (pinned until the compilation ends, its bytes charged to the
     /// collection trigger) while it runs. Its children must be published
     /// first. A cap check may collect before the unit is installed.
-    pub fn publish(&mut self, mut unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
+    pub fn publish(&mut self, unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         validate::validate(&unit, &|id| self.units().lookup(id))?;
+        self.publish_checked(unit)
+    }
+
+    /// A hard heap cap or the compact growth policy opts out of retaining
+    /// source compiler state, which lives outside the value heap.
+    pub fn allows_deferred(&self) -> bool {
+        !self.heap.gc.room.compact_growth && self.heap.gc.limits.max_bytes == usize::MAX
+    }
+
+    /// A heap-owned publication scope even when compiling between VM entries.
+    /// Every unit in a tree with deferred children must have a GC lifetime.
+    pub fn transient(&mut self) -> Compiler<'_> {
+        let store = match &self.code {
+            Store::Owned(code) => &**code,
+            Store::Shared(code) => *code,
+        };
+        Compiler::new(self.heap, store, self.realm)
+    }
+
+    /// A child header is never executable. Its parent validates its captures
+    /// exactly as for a compiled child. Only the dynamic store can resume it.
+    pub fn publish_lazy_placeholder(
+        &mut self,
+        unit: CodeUnit,
+        resume: LazyCompileFn,
+    ) -> Result<CodeUnitId, ValidateError> {
+        if !matches!(self.code, Store::Shared(_))
+            || !unit.code.is_empty()
+            || !unit.children.is_empty()
+            || unit.constant_count != 0
+            || unit.ic_count != 0
+            || unit.has(crate::bytecode::flags::SCRIPT | crate::bytecode::flags::MODULE)
+        {
+            return Err(ValidateError {
+                at: None,
+                kind: validate::ValidateErrorKind::Flags,
+            });
+        }
+        let id = self.publish_checked(unit)?;
+        *self.heap.code.resume(id) = Some(resume);
+        Ok(id)
+    }
+
+    fn publish_checked(&mut self, mut unit: CodeUnit) -> Result<CodeUnitId, ValidateError> {
         let dynamic = matches!(self.code, Store::Shared(_));
         if dynamic {
             // A transient clone needs a private, resolved copy. Measure
@@ -453,6 +497,62 @@ pub(crate) fn throw_failure(cx: &mut Cx<'_>, failure: CompileError) -> Throw {
         }
         (None, None) => error::throw(cx, failure.kind, &failure.message),
     }
+}
+
+/// Produce a fresh, fully instantiated function tree in this compiler. The
+/// callback owns no GC references. A failure leaves it installed for retry.
+pub type LazyCompileFn = Box<dyn FnMut(&mut Compiler<'_>) -> Result<ObjectId, CompileError>>;
+
+/// Called before preparing registers, including for Rust calls, construction,
+/// spread, call/apply rewrites and tail calls. No guest code runs here.
+#[cold]
+#[inline(never)]
+pub(super) fn materialize(
+    cx: &mut Cx<'_>,
+    function: ObjectId,
+    bytecode: BytecodeId,
+    id: CodeUnitId,
+) -> Result<(), Throw> {
+    let Some(mut resume) = cx.heap.code.resume(id).take() else {
+        return Err(error::throw(
+            cx,
+            ErrorKind::Internal,
+            "recursive function compilation",
+        ));
+    };
+    let mark = cx.heap.roots().mark();
+    cx.heap.roots().push(Value::object(function));
+    let result = resume(&mut Compiler::new(cx.heap, cx.static_code, cx.realm));
+    cx.heap.roots().truncate(mark);
+    let fresh = match result {
+        Ok(object) => cx
+            .heap
+            .function_bytecode(object)
+            .expect("a fresh function tree"),
+        Err(failure) => {
+            *cx.heap.code.resume(id) = Some(resume);
+            return Err(throw_failure(cx, failure));
+        }
+    };
+    // instantiate was the last fallible step. Swap the code and both tables
+    // together, without allocating or reaching another safepoint. Closures
+    // retain their own scope and the same shared BytecodeId.
+    let fresh_id = cx.heap.bytecode_unit(fresh);
+    debug_assert_eq!(
+        cx.heap.code.get(id).captures,
+        cx.heap.code.get(fresh_id).captures
+    );
+    cx.heap.code.install(id, fresh_id);
+    let records = &mut cx.heap.payloads.bytecode;
+    let original = *records.get(bytecode.0);
+    let mut body = *records.get(fresh.0);
+    body.unit = id.0;
+    *records.get_mut(bytecode.0) = body;
+    *records.get_mut(fresh.0) = crate::heap::object::FunctionBytecode {
+        unit: fresh_id.0,
+        ..original
+    };
+    Ok(())
 }
 
 /// The embedder's compiler: the root function of the compiled code, to be

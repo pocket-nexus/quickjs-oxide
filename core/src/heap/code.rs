@@ -18,6 +18,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use crate::bytecode::{CodeUnit, CodeUnitId, DYNAMIC};
+use crate::vm::compile::LazyCompileFn;
 
 use super::HeapError;
 use super::arena::{Arena, Record};
@@ -28,20 +29,27 @@ use super::growth::{Growth, shared_storage};
 // live in the same allocation and remain until the last reference dies.
 const COUNTERS: usize = shared_storage::<CodeUnit>() - size_of::<CodeUnit>();
 
-impl Record for Option<Rc<CodeUnit>> {
+#[derive(Default)]
+struct Slot {
+    unit: Option<Rc<CodeUnit>>,
+    // No heap values. Captures the source compiler's recovery record.
+    resume: Option<LazyCompileFn>,
+}
+
+impl Record for Slot {
     fn vacant() -> Self {
-        None
+        Self::default()
     }
 
     fn extra_bytes(&self) -> usize {
-        self.as_ref().map_or(0, |unit| unit.bytes())
+        self.unit.as_ref().map_or(0, |unit| unit.bytes())
     }
 }
 
 #[derive(Default)]
 pub struct DynamicUnits {
     /// By slot, the index of a dynamic [`CodeUnitId`] without its tag.
-    slots: Arena<Option<Rc<CodeUnit>>>,
+    slots: Arena<Slot>,
     /// Published units not yet instantiated, a stack the compilations
     /// truncate when they end.
     pinned: Vec<u32>,
@@ -62,9 +70,29 @@ impl DynamicUnits {
 
     /// Stores and pins an admitted unit.
     pub(crate) fn publish(&mut self, unit: CodeUnit, room: &mut Room) -> CodeUnitId {
-        let index = self.slots.alloc(Some(Rc::new(unit)), room);
+        let index = self.slots.alloc(
+            Slot {
+                unit: Some(Rc::new(unit)),
+                resume: None,
+            },
+            room,
+        );
         self.pinned.push(index);
         CodeUnitId(index | DYNAMIC)
+    }
+
+    pub(crate) fn resume(&mut self, id: CodeUnitId) -> &mut Option<LazyCompileFn> {
+        &mut self.slots.get_mut(id.0 & !DYNAMIC).resume
+    }
+
+    /// Preserve references in the parent's child table. Both slots are live
+    /// and their combined charge is unchanged. The temporary slot now holds
+    /// the empty header and will be reclaimed by the next collection.
+    pub(crate) fn install(&mut self, id: CodeUnitId, fresh: CodeUnitId) {
+        debug_assert!(id.is_dynamic() && fresh.is_dynamic() && id != fresh);
+        let header = self.slots.get_mut(id.0 & !DYNAMIC).unit.take();
+        let unit = core::mem::replace(&mut self.slots.get_mut(fresh.0 & !DYNAMIC).unit, header);
+        self.slots.get_mut(id.0 & !DYNAMIC).unit = unit;
     }
 
     /// The live unit `id`.
@@ -86,14 +114,17 @@ impl DynamicUnits {
         if !self.slots.is_live(index) {
             return None;
         }
-        self.slots.get(index).as_ref()
+        self.slots.get(index).unit.as_ref()
     }
 
     /// The live units with their ids, by slot.
     pub fn units(&self) -> impl Iterator<Item = (CodeUnitId, &CodeUnit)> {
         self.slots.live_indices().map(|index| {
             let id = CodeUnitId(index | DYNAMIC);
-            (id, self.slots.get(index).as_deref().expect("a live unit"))
+            (
+                id,
+                self.slots.get(index).unit.as_deref().expect("a live unit"),
+            )
         })
     }
 
@@ -146,12 +177,12 @@ impl DynamicUnits {
         if !self.slots.mark(index) {
             return None;
         }
-        self.slots.get(index).as_deref()
+        self.slots.get(index).unit.as_deref()
     }
 
     pub(crate) fn sweep(&mut self, room: &Room, mut dead: impl FnMut(CodeUnitId, &CodeUnit)) {
         self.slots.sweep_in(room, |index, unit| {
-            let unit = unit.expect("a live dynamic unit");
+            let unit = unit.unit.expect("a live dynamic unit");
             debug_assert_eq!(
                 Rc::strong_count(&unit),
                 1,

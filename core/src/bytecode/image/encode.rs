@@ -55,6 +55,9 @@ fn encode(
             return Err(ImageError::UnsupportedScript);
         }
         let unit = runtime.units().get(id);
+        if unit.code.is_empty() {
+            return Err(ImageError::UnsupportedScript);
+        }
         pending.extend((0..unit.children.len()).map(|i| heap.bytecode_child(record, i as u32)));
         units.push((id, record));
     }
