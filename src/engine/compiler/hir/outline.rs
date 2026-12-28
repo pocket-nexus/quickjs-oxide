@@ -181,6 +181,8 @@ pub(in crate::engine::compiler) enum FunctionBodyKind {
 /// cross-function capture resolution) and Pass 2 (per-function HIR lowering).
 #[derive(Debug)]
 pub(in crate::engine::compiler) struct FunctionOutline {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::engine::compiler) own_bytes: usize,
     pub(in crate::engine::compiler) body_kind: FunctionBodyKind,
     /// Where the parent's `SingleFunction` pass resumes after skipping this child.
     pub(in crate::engine::compiler) resume_checkpoint: Option<LexerCheckpoint>,
@@ -198,6 +200,8 @@ pub(in crate::engine::compiler) struct FunctionOutline {
     pub(in crate::engine::compiler) summary_refs: Vec<SummaryRef>,
     /// Whether Pass 1 saw `HirOp::NewTarget` in this function.
     pub(in crate::engine::compiler) has_new_target: bool,
+    /// Pseudo reads affect QuickJS length for empty rest patterns.
+    pub(in crate::engine::compiler) has_pseudo_ops: bool,
     /// Whether Pass 1 saw `HirOp::Await` in this function (for module TLA).
     pub(in crate::engine::compiler) has_await: bool,
     /// Number of `locals` owned by this function immediately after Pass 1 parse
@@ -224,6 +228,8 @@ pub(in crate::engine::compiler) struct FunctionOutline {
 impl FunctionOutline {
     pub(in crate::engine::compiler) fn new(body_kind: FunctionBodyKind) -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            own_bytes: 0,
             body_kind,
             resume_checkpoint: None,
             direct_children: Vec::new(),
@@ -232,6 +238,7 @@ impl FunctionOutline {
             inferred_name_conflict: false,
             summary_refs: Vec::new(),
             has_new_target: false,
+            has_pseudo_ops: false,
             has_await: false,
             parsed_local_count: 0,
             parsed_binding_count: 0,

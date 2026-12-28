@@ -80,6 +80,7 @@ pub(crate) struct Shared {
     pub(crate) loader: RefCell<Option<Box<dyn ModuleLoader>>>,
     pub(crate) modules: RefCell<HashMap<String, Preloaded>>,
     pub(crate) debug_info: Cell<DebugInfoMode>,
+    pub(crate) lazy_parsing: Cell<bool>,
     /// Execution turns in progress (`with_execution_turn`).
     turns: Cell<u32>,
 }
@@ -295,6 +296,7 @@ impl Runtime {
                 loader: RefCell::new(None),
                 modules: RefCell::new(HashMap::new()),
                 debug_info: Cell::new(DebugInfoMode::Full),
+                lazy_parsing: Cell::new(true),
                 turns: Cell::new(0),
             }),
         })
@@ -372,6 +374,13 @@ impl Runtime {
     pub fn set_can_block(&self, can_block: bool) -> Result<(), RuntimeError> {
         self.enter()?.core.set_can_block(can_block);
         Ok(())
+    }
+
+    /// Allow deferred function bodies in subsequent source compilations.
+    /// Already compiled scripts keep their original policy. Turning this off
+    /// also keeps resolution and compilation costs out of the first call.
+    pub fn set_lazy_parsing(&self, enabled: bool) {
+        self.shared.lazy_parsing.set(enabled);
     }
 
     /// The debug information functions compiled from now on keep.

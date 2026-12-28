@@ -3,6 +3,7 @@ use crate::engine::compiler::resolution::reuse_stats;
 
 fn compile_streaming_script_checked(source: &str) -> reuse_stats::ReuseStats {
     let runtime = Runtime::new();
+    runtime.set_lazy_parsing(false); // Exercise pass two for every function.
     let context = runtime.new_context().expect("create context");
     let (res, stats) = reuse_stats::track(true, || {
         context.compile_with_filename(source, "reuse_test.js")
@@ -256,6 +257,7 @@ fn reuse_covers_modules_and_import_meta_and_releases_cache() {
                 source.as_bytes(),
                 JsString::from_static(name),
                 DebugInfoMode::Full,
+                false,
             )
         });
         assert!(
@@ -514,6 +516,7 @@ fn reuse_preserves_streaming_peak_one_hir_function() {
         ));
     }
     let runtime = Runtime::new();
+    runtime.set_lazy_parsing(false); // Exercise pass two for every function.
     let context = runtime.new_context().expect("create context");
     let ((res, reuse), life) = lifecycle::track(|| {
         reuse_stats::track(true, || {
@@ -550,6 +553,7 @@ fn audit_external_files() {
     let diff = std::env::var("OXIDE_REUSE_DIFF").map_or(true, |v| v != "0");
     let list = std::fs::read_to_string(&list_path).expect("read file list");
     let runtime = Runtime::new();
+    runtime.set_lazy_parsing(false); // Exercise pass two for every function.
     let context = runtime.new_context().expect("create context");
 
     for raw in list.lines() {

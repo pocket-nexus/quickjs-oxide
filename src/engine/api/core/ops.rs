@@ -10,7 +10,7 @@ use oxide_core::{Intrinsic, NativeCx, RootMark};
 
 use super::RuntimeError;
 use super::buffer::{TypedArrayKind, TypedArrayView};
-use super::compile::{ScriptCompileError, compile_script, syntax_location};
+use super::compile::{ScriptCompileError, syntax_location};
 use super::context::{Context, EvalOptions, FunctionBytecodeRef, ModuleBytecodeRef, QjsHelpers};
 use super::function::{FunctionOptions, HostFunction, Raw, Scope, host_body};
 use super::promise::PromiseCapability;
@@ -401,7 +401,14 @@ impl View<'_> {
         let debug_info = self.shared.debug_info.get();
         let lowered = {
             let mut compiler = self.core.compiler(transient);
-            compile_script(&mut compiler, source, filename, debug_info)
+            crate::engine::compiler::compile_runtime_script(
+                &mut compiler,
+                source,
+                filename,
+                debug_info,
+                self.shared.lazy_parsing.get(),
+            )
+            .map_err(ScriptCompileError::from)
         };
         match lowered {
             Ok(lowered) => Ok(FunctionBytecodeRef::new(self.lift_object(lowered.function))),

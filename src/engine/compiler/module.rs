@@ -239,6 +239,15 @@ pub(super) struct IrModule {
 }
 
 impl IrModule {
+    /// Deferred children only need the resolved bindings for lexical lookup.
+    pub(super) fn for_children(&self) -> Self {
+        Self {
+            bindings: self.bindings.clone(),
+            has_import_meta: self.has_import_meta,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn binding_id(&self, name: NameId) -> Option<ModuleBindingId> {
         self.bindings
             .iter()

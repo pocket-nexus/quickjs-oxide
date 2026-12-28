@@ -693,6 +693,7 @@ fn line_of(source: &str, needle: &str) -> usize {
 fn call_plan_miss_fallback_recovers_after_method_replacement_and_isolates_sites() {
     use oxide_core::bytecode::Opcode::*;
     let runtime = Runtime::new();
+    runtime.set_lazy_parsing(false); // Static units exercise the call-plan fast path.
     if Runtime::GC_STRESS_AVAILABLE {
         runtime.set_gc_stress(Some(1)).unwrap();
     }
@@ -746,6 +747,7 @@ fn call_plan_merged_guards_preserve_replacement_accessors_proxies_and_write_once
     use oxide_core::bytecode::Opcode::*;
     use oxide_core::vm::ic::IcKind;
     let runtime = Runtime::new();
+    runtime.set_lazy_parsing(false); // Static units exercise the call-plan fast path.
     if Runtime::GC_STRESS_AVAILABLE {
         runtime.set_gc_stress(Some(1)).unwrap();
     }
@@ -1047,6 +1049,7 @@ fn call_plan_recursion_overflow_recovery_and_reentrancy() {
     let mut config = super::RuntimeConfig::default();
     config.options.stack_limit = 4096;
     let runtime = Runtime::try_with_config(config).unwrap();
+    runtime.set_lazy_parsing(false); // Static units exercise the call-plan fast path.
     if Runtime::GC_STRESS_AVAILABLE {
         runtime.set_gc_stress(Some(1)).unwrap();
     }

@@ -261,7 +261,8 @@ fn streaming_hir_lifecycle_bounds_peak_across_scaling_siblings() {
             sibling_count - 1
         ));
 
-        let (_, context) = test_context();
+        let (runtime, context) = test_context();
+        runtime.set_lazy_parsing(false); // Measure all eager siblings.
         let (compile_res, snap) = lifecycle::track(|| context.compile(&source));
         let script =
             compile_res.unwrap_or_else(|e| panic!("compile {sibling_count} failed: {e:?}"));
@@ -369,6 +370,7 @@ fn streaming_hir_lifecycle_nested_closures_classes_modules_eval_and_function_cto
             mod_src.as_bytes(),
             JsString::from_static("stream.mjs"),
             DebugInfoMode::Full,
+            false,
         )
     });
     mod_res.unwrap();
@@ -421,6 +423,7 @@ fn streaming_hir_lifecycle_releases_cleanly_on_error_and_early_exit_paths() {
             b"export function a() {} export const a = 1;",
             JsString::from_static("err.mjs"),
             DebugInfoMode::Full,
+            false,
         )
     });
     assert!(mod_err.is_err());
@@ -464,7 +467,8 @@ fn streaming_hir_lifecycle_wide_parent_bounds_sibling_children() {
         .join(",");
     let source = format!("function wide({params}) {{\n{body}}}\nwide({args});");
 
-    let (_, context) = test_context();
+    let (runtime, context) = test_context();
+    runtime.set_lazy_parsing(false); // Measure all eager siblings.
     let (res, snap) = lifecycle::track(|| context.eval(&source));
     // c0() = 10+32+59+0 = 101, c19() = 10+32+59+19 = 120 -> 221
     assert_eq!(res.unwrap(), Value::number(221.0));
@@ -1066,6 +1070,7 @@ fn streaming_module_child_import_meta_keeps_bindings_aligned_and_releases_hir() 
                 source.as_bytes(),
                 JsString::from_static(name),
                 crate::engine::compiler::hir::DebugInfoMode::Full,
+                false,
             )
         });
         assert!(

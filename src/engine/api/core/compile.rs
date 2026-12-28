@@ -8,8 +8,8 @@ use oxide_core::vm::module::ModuleSource;
 use crate::engine::api::error::{Error, ErrorKind};
 use crate::engine::compiler::backend::{LowerError, LoweredScript};
 use crate::engine::compiler::{
-    CompileTreeError, DebugInfoMode, EvalCompileContext, compile_eval_source_into,
-    compile_module_bytes_into, compile_script_bytes_into, compile_script_source_into,
+    CompileTreeError, DebugInfoMode, EvalCompileContext, compile_module_bytes_into,
+    compile_runtime_source_into, compile_script_bytes_into,
 };
 use crate::source::SourceText;
 
@@ -48,7 +48,7 @@ pub(crate) fn front_compile_error(error: &Error, source: &[u8], filename: &str) 
 }
 
 /// A lowering failure as the error the core throws.
-fn lower_compile_error(compiler: &Compiler<'_>, error: LowerError) -> CompileError {
+pub(crate) fn lower_compile_error(compiler: &Compiler<'_>, error: LowerError) -> CompileError {
     match error {
         LowerError::Heap(oxide_core::HeapError::OutOfMemory) => {
             let oom = compiler.intrinsic(oxide_core::Intrinsic::OutOfMemoryError);
@@ -102,18 +102,19 @@ pub(crate) fn compile_for_core(
     let source = SourceText::try_from_utf16(request.source.iter().copied())
         .map_err(|error| CompileError::new(oxide_core::ErrorKind::Range, error.to_string()))?;
     let debug_info = eval_debug_info();
-    let lowered = match request.kind {
-        CompileKind::Script => {
-            compile_script_source_into(compiler, &source, request.filename, debug_info)
-        }
-        CompileKind::IndirectEval => compile_eval_source_into(
-            compiler,
-            &source,
-            request.filename,
-            debug_info,
-            EvalCompileContext::indirect(),
-        ),
+    let source = std::rc::Rc::new(source);
+    let context = match request.kind {
+        CompileKind::Script => None,
+        CompileKind::IndirectEval => Some(EvalCompileContext::indirect()),
     };
+    let lowered = compile_runtime_source_into(
+        compiler,
+        &source,
+        request.filename,
+        debug_info,
+        context,
+        super::runtime::current().is_none_or(|rt| rt.lazy_parsing.get()),
+    );
     let lowered = lowered.map_err(|error| match error {
         CompileTreeError::Front(e) => front_compile_error(&e, source.raw_bytes(), request.filename),
         CompileTreeError::Lower(e) => lower_compile_error(compiler, e),
@@ -177,14 +178,17 @@ pub(crate) fn compile_module(
     };
     let module_name = crate::engine::value::JsString::try_from_utf8(name)
         .map_err(|error| failure(oxide_core::ErrorKind::Internal, error.to_string()))?;
-    compile_module_bytes_into(compiler, source, module_name, debug_info).map_err(
-        |error| match error {
-            CompileTreeError::Front(e) => ModuleCompileError::Front(e),
-            CompileTreeError::Lower(e) => {
-                ModuleCompileError::Core(lower_compile_error(compiler, e))
-            }
-        },
+    compile_module_bytes_into(
+        compiler,
+        source,
+        module_name,
+        debug_info,
+        super::runtime::current().is_some_and(|rt| rt.lazy_parsing.get()),
     )
+    .map_err(|error| match error {
+        CompileTreeError::Front(e) => ModuleCompileError::Front(e),
+        CompileTreeError::Lower(e) => ModuleCompileError::Core(lower_compile_error(compiler, e)),
+    })
 }
 
 /// `$262.agent.start`'s runner: an agent's script and then its jobs.
