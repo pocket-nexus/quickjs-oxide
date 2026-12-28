@@ -15,12 +15,99 @@ use super::object::NONE;
 use super::{Heap, HeapError, Need};
 use crate::value::{StringId, Value};
 
+/// Length tag (`0..=22`) for [`Latin1::Inline`], exposing 233 niche values so
+/// `OnceCell<StringRepr>` stays 24 bytes and `StringRecord` stays `<= 40` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InlineLen {
+    L0 = 0,
+    L1 = 1,
+    L2 = 2,
+    L3 = 3,
+    L4 = 4,
+    L5 = 5,
+    L6 = 6,
+    L7 = 7,
+    L8 = 8,
+    L9 = 9,
+    L10 = 10,
+    L11 = 11,
+    L12 = 12,
+    L13 = 13,
+    L14 = 14,
+    L15 = 15,
+    L16 = 16,
+    L17 = 17,
+    L18 = 18,
+    L19 = 19,
+    L20 = 20,
+    L21 = 21,
+    L22 = 22,
+}
+
+impl InlineLen {
+    #[inline(always)]
+    const fn from_usize(len: usize) -> Self {
+        match len {
+            0 => Self::L0,
+            1 => Self::L1,
+            2 => Self::L2,
+            3 => Self::L3,
+            4 => Self::L4,
+            5 => Self::L5,
+            6 => Self::L6,
+            7 => Self::L7,
+            8 => Self::L8,
+            9 => Self::L9,
+            10 => Self::L10,
+            11 => Self::L11,
+            12 => Self::L12,
+            13 => Self::L13,
+            14 => Self::L14,
+            15 => Self::L15,
+            16 => Self::L16,
+            17 => Self::L17,
+            18 => Self::L18,
+            19 => Self::L19,
+            20 => Self::L20,
+            21 => Self::L21,
+            22 => Self::L22,
+            _ => panic!("inline Latin-1 length exceeds 22"),
+        }
+    }
+}
+
+/// Maximum byte length stored inline inside [`Latin1::Inline`] without heap
+/// allocation.
+pub const MAX_INLINE_LATIN1: usize = 22;
+
 /// Flat Latin-1 bytes. Builtin names and firmware strings already have
-/// permanent storage. A run-time byte slice is copied on construction.
+/// permanent storage; short runtime strings (`<= 22` bytes) live inline in the
+/// string record without a separate heap allocation.
 #[derive(Clone, Debug, Eq)]
 pub enum Latin1 {
+    Inline {
+        len: InlineLen,
+        bytes: [u8; MAX_INLINE_LATIN1],
+    },
     Owned(Box<[u8]>),
     Static(&'static [u8]),
+}
+
+impl Latin1 {
+    #[inline]
+    pub fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= MAX_INLINE_LATIN1 {
+            let mut bytes = [0u8; MAX_INLINE_LATIN1];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: InlineLen::from_usize(src.len()),
+                bytes,
+            }
+        } else {
+            Self::Owned(src.into())
+        }
+    }
 }
 
 impl Deref for Latin1 {
@@ -29,6 +116,7 @@ impl Deref for Latin1 {
     #[inline]
     fn deref(&self) -> &[u8] {
         match self {
+            Self::Inline { len, bytes } => &bytes[..(*len as usize)],
             Self::Owned(bytes) => bytes,
             Self::Static(bytes) => bytes,
         }
@@ -42,14 +130,20 @@ impl PartialEq for Latin1 {
 }
 
 impl From<&[u8]> for Latin1 {
+    #[inline]
     fn from(bytes: &[u8]) -> Self {
-        Self::Owned(bytes.into())
+        Self::from_slice(bytes)
     }
 }
 
 impl From<Vec<u8>> for Latin1 {
+    #[inline]
     fn from(bytes: Vec<u8>) -> Self {
-        Self::Owned(bytes.into())
+        if bytes.len() <= MAX_INLINE_LATIN1 {
+            Self::from_slice(&bytes)
+        } else {
+            Self::Owned(bytes.into())
+        }
     }
 }
 
@@ -104,6 +198,16 @@ impl StringRepr {
 
     #[inline(always)]
     fn one_byte_from_units(units: &[u16]) -> StringRepr {
+        if units.len() <= MAX_INLINE_LATIN1 {
+            let mut bytes = [0u8; MAX_INLINE_LATIN1];
+            for (dst, &unit) in bytes.iter_mut().zip(units.iter()) {
+                *dst = unit as u8;
+            }
+            return StringRepr::OneByte(Latin1::Inline {
+                len: InlineLen::from_usize(units.len()),
+                bytes,
+            });
+        }
         StringRepr::OneByte(Latin1::Owned(
             units.iter().map(|&unit| unit as u8).collect(),
         ))
@@ -141,6 +245,7 @@ impl StringRepr {
     /// Payload to admit and charge to the arena, excluding read-only data.
     pub(super) fn owned_bytes(&self) -> usize {
         match self {
+            Self::OneByte(Latin1::Inline { .. }) => 0,
             Self::OneByte(Latin1::Owned(bytes)) => bytes.len(),
             Self::OneByte(Latin1::Static(_)) => 0,
             Self::TwoByte(units) => core::mem::size_of_val(&**units),
@@ -409,13 +514,22 @@ mod tests {
     #[test]
     fn storage_does_not_change_string_or_atom_identity() {
         const TEXT: &str = "readOnlyName";
+        const LONG_TEXT: &str = "readOnlyNameLongEnoughForHeap";
         let borrowed = StringRepr::from_static(TEXT);
         let owned = StringRepr::from_text(TEXT);
         assert_eq!(borrowed, owned);
         assert_eq!(borrowed.content_hash(), owned.content_hash());
         assert_eq!(borrowed.content_bytes(), TEXT.len());
         assert_eq!(StringRecord::new(borrowed).extra_bytes(), 0);
-        assert_eq!(StringRecord::new(owned).extra_bytes(), TEXT.len());
+        // Short Latin-1 strings (<= MAX_INLINE_LATIN1) are stored inline.
+        assert_eq!(StringRecord::new(owned).extra_bytes(), 0);
+        let borrowed_long = StringRepr::from_static(LONG_TEXT);
+        let owned_long = StringRepr::from_text(LONG_TEXT);
+        assert_eq!(borrowed_long, owned_long);
+        assert_eq!(borrowed_long.content_hash(), owned_long.content_hash());
+        assert_eq!(borrowed_long.content_bytes(), LONG_TEXT.len());
+        assert_eq!(StringRecord::new(borrowed_long).extra_bytes(), 0);
+        assert_eq!(StringRecord::new(owned_long).extra_bytes(), LONG_TEXT.len());
         for text in ["café", "音乐", "🎼"] {
             assert_eq!(StringRepr::from_static(text), StringRepr::from_text(text));
         }

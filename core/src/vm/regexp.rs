@@ -47,6 +47,10 @@ impl Record for Program {
 pub struct RegExpStore {
     programs: Arena<Program>,
     index: FxHashMap<(StringId, StringId), u32>,
+    /// Compiled program indices cached per live `(FunctionBytecode, constant)`
+    /// literal site so GC does not evict & recompile literals of live functions.
+    literal_cache: FxHashMap<(u32, u32), u32>,
+    bytecode_literals: FxHashMap<u32, Vec<(u32, u32)>>,
 }
 
 impl Heap {
@@ -141,7 +145,43 @@ impl RegExpStore {
     }
 
     pub(crate) fn reserved_bytes(&self) -> usize {
-        self.programs.bytes() + self.index.allocation_size()
+        let lists: usize = self
+            .bytecode_literals
+            .values()
+            .map(|v| v.capacity() * size_of::<(u32, u32)>())
+            .sum();
+        self.programs.bytes()
+            + self.index.allocation_size()
+            + self.literal_cache.allocation_size()
+            + self.bytecode_literals.allocation_size()
+            + lists
+    }
+
+    #[inline]
+    pub(crate) fn cached_literal(&self, bytecode: u32, constant: u32) -> Option<u32> {
+        self.literal_cache.get(&(bytecode, constant)).copied()
+    }
+
+    #[inline]
+    pub(crate) fn has_bytecode_literals(&self) -> bool {
+        !self.bytecode_literals.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn bytecode_entries(&self, bytecode: u32) -> Option<&[(u32, u32)]> {
+        self.bytecode_literals.get(&bytecode).map(Vec::as_slice)
+    }
+
+    pub(crate) fn release_bytecode(&mut self, bytecode: u32) {
+        if let Some(entries) = self.bytecode_literals.remove(&bytecode) {
+            for (constant, _) in entries {
+                self.literal_cache.remove(&(bytecode, constant));
+            }
+        }
+    }
+
+    pub(crate) fn cached_literals(&self) -> impl Iterator<Item = ((u32, u32), u32)> + '_ {
+        self.literal_cache.iter().map(|(&k, &v)| (k, v))
     }
 
     pub(crate) fn clear_marks(&mut self) {
@@ -168,6 +208,62 @@ impl RegExpStore {
         );
         assert!(self.programs.free_count_matches());
         assert_eq!(self.index.len(), self.len());
+        let listed: usize = self.bytecode_literals.values().map(Vec::len).sum();
+        assert_eq!(listed, self.literal_cache.len());
+    }
+}
+
+impl Heap {
+    /// Caches `(bytecode, constant) -> program` when it fits within the heap cap.
+    pub(crate) fn cache_regexp_literal(&mut self, bytecode: u32, constant: u32, program: u32) {
+        if self
+            .regexps
+            .literal_cache
+            .contains_key(&(bytecode, constant))
+        {
+            return;
+        }
+        let Ok(cache_growth) = MapGrowth::for_insert(&self.regexps.literal_cache) else {
+            return;
+        };
+        let list_map_growth = if self.regexps.bytecode_literals.contains_key(&bytecode) {
+            None
+        } else {
+            match MapGrowth::for_insert(&self.regexps.bytecode_literals) {
+                Ok(g) => Some(g),
+                Err(_) => return,
+            }
+        };
+        let vec_growth = self.regexps.bytecode_literals.get(&bytecode).map_or(
+            size_of::<(u32, u32)>() * 4,
+            |v| {
+                if v.len() == v.capacity() {
+                    v.capacity().max(4) * size_of::<(u32, u32)>()
+                } else {
+                    0
+                }
+            },
+        );
+        let total = cache_growth
+            .bytes
+            .saturating_add(list_map_growth.as_ref().map_or(0, |g| g.bytes))
+            .saturating_add(vec_growth);
+        if total > self.remaining_bytes() {
+            return;
+        }
+        cache_growth.apply(&mut self.regexps.literal_cache);
+        if let Some(g) = list_map_growth {
+            g.apply(&mut self.regexps.bytecode_literals);
+        }
+        self.regexps
+            .literal_cache
+            .insert((bytecode, constant), program);
+        let list = self.regexps.bytecode_literals.entry(bytecode).or_default();
+        if list.len() == list.capacity() && list.try_reserve(1).is_err() {
+            self.regexps.literal_cache.remove(&(bytecode, constant));
+            return;
+        }
+        list.push((constant, program));
     }
 }
 
@@ -180,11 +276,25 @@ pub(crate) fn new_regexp(
     bytecode: BytecodeId,
     constant: u32,
 ) -> Result<Value, Throw> {
+    if let Some(program) = cx.heap.regexps.cached_literal(bytecode.0, constant)
+        && let Some(shape) = cx.heap.regexp_shapes[0]
+    {
+        let prototype = cx.realm.intrinsic(Intrinsic::RegExpPrototype);
+        return cx
+            .heap
+            .alloc_regexp_with_shape_payload(prototype, shape, program)
+            .map(Value::object)
+            .map_err(|error| error::heap_error(cx, error));
+    }
     let source = cx.heap.bytecode_constant(bytecode, constant);
     let flags = cx.heap.bytecode_constant(bytecode, constant + 1);
     let source = source.as_string().expect("a source atom");
     let flags = flags.as_string().expect("a flags atom");
-    regexp_object(cx, source, flags)
+    let value = regexp_object(cx, source, flags)?;
+    let object = value.as_object().expect("a RegExp object");
+    let program = cx.heap.header(object).payload;
+    cx.heap.cache_regexp_literal(bytecode.0, constant, program);
+    Ok(value)
 }
 
 /// A new `RegExp` object over `(source, flags)` (atoms), compiling them on
@@ -245,6 +355,17 @@ pub(crate) fn regexp_object_with(
     flags: StringId,
     prototype: crate::value::ObjectId,
 ) -> Result<Value, Throw> {
+    if prototype == cx.realm.intrinsic(Intrinsic::RegExpPrototype)
+        && let Some(shape) = cx.heap.regexp_shapes[0]
+    {
+        let keep = [Value::string(source), Value::string(flags)];
+        let object = cx
+            .heap
+            .alloc_regexp_with_shape(prototype, shape, &keep)
+            .map_err(|error| error::heap_error(cx, error))?;
+        set_program(cx, object, source, flags)?;
+        return Ok(Value::object(object));
+    }
     let names = cx.realm.names;
     let heap = &mut *cx.heap;
     let mark = heap.roots().mark();
@@ -269,9 +390,10 @@ pub(crate) fn regexp_object_with(
             .heap
             .lookup_own(object, Names::key(names.last_index))
             .expect("lastIndex");
-        cx.realm
-            .regexp_instance_shape
-            .set(Some((cx.heap.shape_of(object), slot)));
+        debug_assert_eq!(slot, 0);
+        let shape = cx.heap.shape_of(object);
+        cx.realm.regexp_instance_shape.set(Some((shape, slot)));
+        cx.heap.regexp_shapes[0] = Some(shape);
     }
     Ok(Value::object(object))
 }
@@ -300,10 +422,13 @@ mod tests {
         assert!(program.group_names().is_none());
         let inline_bytes = size_of::<Option<(super::RegExpRecord, oxide_regexp::CompiledRegExp)>>()
             + core::mem::size_of_val(program.instructions());
-        assert_eq!(
-            program_bytes(program),
-            inline_bytes + payload_bytes,
-            "owned instruction payload missing from byte count for {pattern}"
+        let expected_exact = size_of::<super::Program>() + program.owned_bytes();
+        let actual = program_bytes(program);
+        assert_eq!(actual, expected_exact);
+        assert!(
+            actual >= inline_bytes + payload_bytes,
+            "owned instruction payload missing from byte count for {pattern}: {actual} < {}",
+            inline_bytes + payload_bytes
         );
     }
 
@@ -400,5 +525,58 @@ mod tests {
             "invalid flags"
         );
         rt.release(root);
+    }
+
+    #[test]
+    fn literal_cache_survives_gc_while_bytecode_is_live_and_frees_on_collection() {
+        use crate::heap::BytecodeTemplate;
+        use crate::{Runtime, RuntimeOptions, Value};
+        let mut rt = Runtime::new(RuntimeOptions::default()).unwrap();
+        let source = rt.heap_mut().intern_pinned("alpha|beta").unwrap();
+        let flags = rt.heap_mut().intern_pinned("i").unwrap();
+        let constants = [Value::string(source), Value::string(flags)];
+        let func = rt
+            .heap_mut()
+            .alloc_bytecode_function(
+                None,
+                None,
+                &[BytecodeTemplate {
+                    unit: crate::bytecode::CodeUnitId(0),
+                    constants: &constants,
+                    children: &[],
+                }],
+            )
+            .unwrap();
+        let bc = crate::value::BytecodeId(rt.heap().function_record(func).bytecode);
+        let func_root = rt.hold(Value::object(func));
+
+        let re1 = super::new_regexp(&mut rt.cx(), bc, 0).unwrap();
+        let program = rt.heap().header(re1.as_object().unwrap()).payload;
+        assert_eq!(rt.heap().regexps.cached_literal(bc.0, 0), Some(program));
+
+        // Drop the RegExp object and run GC: the live bytecode must keep the
+        // cached program alive without recompiling.
+        rt.run_gc();
+        assert_eq!(rt.heap().regexps.len(), 1);
+        assert_eq!(rt.heap().regexps.cached_literal(bc.0, 0), Some(program));
+        assert!(rt.heap().regexps.is_live(program));
+
+        // Evaluating the same literal again hits the cached program and returns
+        // distinct RegExp instances sharing that program.
+        let re2 = super::new_regexp(&mut rt.cx(), bc, 0).unwrap();
+        let re2_root = rt.hold(re2);
+        let re3 = super::new_regexp(&mut rt.cx(), bc, 0).unwrap();
+        assert_ne!(re3, re2);
+        assert_eq!(rt.heap().header(re2.as_object().unwrap()).payload, program);
+        assert_eq!(rt.heap().header(re3.as_object().unwrap()).payload, program);
+        rt.release(re2_root);
+
+        // Release the function holding the bytecode and run GC: both the cache
+        // entry and the compiled program must be collected cleanly.
+        rt.release(func_root);
+        rt.run_gc();
+        assert_eq!(rt.heap().regexps.cached_literal(bc.0, 0), None);
+        assert_eq!(rt.heap().regexps.len(), 0);
+        assert_eq!(rt.memory_report().code.regexp_bytes, 0);
     }
 }

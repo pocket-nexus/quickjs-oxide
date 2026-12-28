@@ -392,6 +392,24 @@ impl Heap {
         }
         assert_eq!(self.deferred_ropes.get(), deferred);
         assert_eq!(self.rope_bytes.get(), contents);
+        for (byte, &index) in self.ascii_atoms.iter().enumerate() {
+            if index != NONE {
+                record(
+                    &self.strings,
+                    "string",
+                    index,
+                    format_args!("ascii_atoms[{byte}]"),
+                );
+                let rec = self.strings.get(index);
+                assert!(rec.is_atom, "gc verify: ascii_atoms[{byte}] is not an atom");
+                assert_eq!(
+                    rec.flat(),
+                    Some(&super::string::StringRepr::OneByte(
+                        super::string::Latin1::from_slice(&[byte as u8])
+                    ))
+                );
+            }
+        }
         for &index in self.ropes.keys() {
             record(
                 &self.strings,
@@ -415,6 +433,18 @@ impl Heap {
 
     /// The weak side tables, which a collection prunes.
     fn verify_tables(&self) {
+        for ((bc, _), program) in self.regexps.cached_literals() {
+            record(
+                &self.payloads.bytecode,
+                "bytecode",
+                bc,
+                format_args!("cached regexp literal bytecode {bc}"),
+            );
+            assert!(
+                self.regexps.is_live(program),
+                "gc verify: cached regexp literal program {program} for bytecode {bc} is freed"
+            );
+        }
         for &index in self.holey.keys() {
             value(
                 self,
@@ -553,6 +583,7 @@ impl Heap {
             .iter()
             .chain(&self.pending_closure_shapes)
             .chain(&self.arguments_shapes)
+            .chain(&self.regexp_shapes)
             .flatten()
         {
             record(

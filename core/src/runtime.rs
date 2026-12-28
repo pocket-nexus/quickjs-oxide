@@ -289,7 +289,7 @@ pub struct Realm {
     pub(crate) brand: SymbolId,
     /// `%RegExp.prototype%`'s flag accessors as installed, for the `flags`
     /// getter's fast path.
-    pub(crate) regexp_flags: core::cell::Cell<Option<crate::builtins::RegExpFlagCache>>,
+    pub(crate) regexp_flags: core::cell::OnceCell<crate::builtins::RegExpFlagCache>,
     /// The shape of a fresh `%RegExp%` instance (only `lastIndex`) and the
     /// slot of `lastIndex`.
     pub(crate) regexp_instance_shape: core::cell::Cell<Option<(crate::value::ShapeId, u32)>>,
@@ -564,7 +564,7 @@ impl Runtime {
             names,
             symbols,
             brand,
-            regexp_flags: core::cell::Cell::new(None),
+            regexp_flags: core::cell::OnceCell::new(),
             regexp_instance_shape: core::cell::Cell::new(None),
         };
         let mut services = Services::default();

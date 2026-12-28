@@ -341,17 +341,28 @@ fn case_conversion(code_point: u32, to_lower: bool) -> CaseMapping {
 /// Apply QuickJS's RegExp-specific canonicalization using the checksum-pinned
 /// Unicode 17 tables. Legacy expressions use the single-code-point uppercase
 /// rule; `u`/`v` expressions use Unicode simple case folding.
+#[inline]
 pub fn regexp_canonicalize(code_point: u32, unicode: bool) -> u32 {
-    if code_point < 128 {
-        if unicode && (u32::from(b'A')..=u32::from(b'Z')).contains(&code_point) {
-            return code_point + u32::from(b'a' - b'A');
+    if code_point < 256 {
+        if unicode {
+            return match code_point {
+                0x41..=0x5a | 0xc0..=0xd6 | 0xd8..=0xde => code_point + 0x20,
+                0xb5 => 0x03bc,
+                _ => code_point,
+            };
         }
-        if !unicode && (u32::from(b'a')..=u32::from(b'z')).contains(&code_point) {
-            return code_point - u32::from(b'a' - b'A');
-        }
-        return code_point;
+        return match code_point {
+            0x61..=0x7a | 0xe0..=0xf6 | 0xf8..=0xfe => code_point - 0x20,
+            0xb5 => 0x039c,
+            0xff => 0x0178,
+            _ => code_point,
+        };
     }
+    regexp_canonicalize_table(code_point, unicode)
+}
 
+#[inline(never)]
+fn regexp_canonicalize_table(code_point: u32, unicode: bool) -> u32 {
     let mut lower = 0;
     let mut upper = tables::CASE_CONV_TABLE1.len();
     while lower < upper {
